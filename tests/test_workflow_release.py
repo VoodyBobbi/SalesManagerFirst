@@ -57,6 +57,16 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, monkeypat
         assert request.url.path.endswith('/chat/completions')
         payload = json.loads(request.content)
         card = json.loads(payload['messages'][-1]['content'])
+        if 'results' in payload['response_format']['schema']['properties']:
+            completion_calls.append('market')
+            product_id, group = next(iter(card.items()))
+            fact = group['facts'][0]
+            content = {'results': [{'product_id': int(product_id), 'direction': 'unclear',
+                                    'reason': 'Данных по динамике пока недостаточно.',
+                                    'source_ids': [fact['source_id']], 'evidence_quote': fact['excerpt'][:72]}]}
+            return httpx.Response(200, json={
+                'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(content, ensure_ascii=False)}}],
+                'usage': {'prompt_tokens': 200, 'completion_tokens': 100}})
         source_ids = [source['id'] for source in card['sources']]
         is_fit = 'evidence_quote' in payload['response_format']['schema']['properties']
         completion_calls.append('fit' if is_fit else 'offer')
@@ -73,12 +83,14 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, monkeypat
 
     client = httpx.Client(transport=httpx.MockTransport(completion))
     ai = AIService(store, secrets, client)
+    research.ai = ai
     try:
         assert research.research_market(['Россия'])['status'] == 'complete'
         ranking = research.market_ranking(['Россия'])['rows']
         assert len(ranking) == 10
         assert {row['name'] for row in ranking} == set(goods)
         assert all(row['source_ids'] for row in ranking)
+        assert any(row.get('trend', {}).get('direction') == 'unclear' for row in ranking)
         product = (next(row for row in ranking if row['name'] == 'офисное кресло') if selection == 'market'
                    else store.ensure_product('Стол для учебной аудитории'))
         pid = product['id']
@@ -145,7 +157,7 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, monkeypat
             pid, cid, 'new@buyer.ru', offer['body'])
         assert store.one('SELECT status FROM outbound_attempts')['status'] == 'sent'
         assert store.one("SELECT email FROM permissions WHERE email='old@buyer.ru'")
-        assert completion_calls == (['fit', 'offer'] if fit_method == 'ai' else ['offer'])
+        assert completion_calls == (['market', 'fit', 'offer'] if fit_method == 'ai' else ['market', 'offer'])
 
         reply = EmailMessage()
         reply['Message-ID'] = '<workflow-reply@buyer.ru>'

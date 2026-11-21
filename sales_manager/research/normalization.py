@@ -89,6 +89,32 @@ ALIASES = {
 }
 UNSAFE = re.compile(r'\b(?:алкогол\w*|табак\w*|сигарет\w*|вейп\w*|оруж\w*|боеприпас\w*|наркот\w*|взрывчат\w*|пестицид\w*|лекарств\w*)\b', re.I)
 
+_WORD = re.compile(r'[а-я]+(?:-[а-я]+)*')
+_PURPOSE = {'для': 'gent', 'к': 'datv', 'ко': 'datv', 'с': 'ablt', 'со': 'ablt'}
+_GENERAL_MODIFIER = {'новый', 'популярный', 'востребованный', 'дорогой', 'дешевый',
+                     'лучший', 'разный', 'отечественный', 'импортный', 'российский', 'китайский'}
+_MARKET_MODIFIER = {'мужской', 'женский', 'детский'}
+_GOODS_HEAD = re.compile(
+    r'(?:\w*(?:итель|атель|матор|изатор|ометр|тчик|тер|прессор)|'
+    r'чехол|насадка|крышка|фильтр|комплект|модуль|аксессуар|робот|станция|установка|машина|устройство|'
+    r'система|оборудование|аппарат|прибор|камера|фен|маска|сумка|щетка|зажим|крепление|'
+    r'микросхема|материал|концентрат|реагент|пластина|смазка|пленка)$')
+_NON_GOODS = {'товар', 'изделие', 'продукция', 'решение', 'интерес', 'рынок', 'услуга',
+              'акция', 'облигация', 'кредит', 'цена', 'день', 'год', 'месяц', 'перевод',
+              'работа', 'проект', 'квартира', 'реклама', 'внимание', 'период', 'поставка',
+              'компания', 'продавец', 'покупатель', 'магазин', 'организация',
+              'литр', 'метр', 'километр', 'килограмм', 'единица'}
+_PRODUCT_LEAD = re.compile(
+    r'\b(?:(?:спрос|интерес)[а-я]*\s+на\s+|(?:продаж|закупк|поставк|заказ)[а-я]*\s+|'
+    r'(?:закупил|закуплен|приобрел|приобретен|купил|продал|продан|'
+    r'закупаем|покупаем|продаем|поставляем|используем|эксплуатируем)[а-я]*\s+|'
+    r'(?:тендер|аукцион)[а-я]*\s+на\s+|(?:выпустил|представил|выпускает)[а-я]*\s+)',
+    re.I)
+_PRODUCT_END = re.compile(
+    r'[,.;:!?…«»]|\s+(?:в|во|на|по|из|за)\s+|'
+    r'\s+(?:вырос|увелич|раст|состав|сниз|сократ|упал|подня|достиг|подорож|'
+    r'пользу|стал|сдел|оказ|превыс|появ|начал|отмет|продаж|закупк|состав)[а-я]*\b')
+
 # Explicit inflections for short stems and words with irregular stem changes.
 SHORT_PRODUCT_FORMS = {
     'стол': r'стол(?:а|у|ом|е|ы|ов|ам|ами|ах)?',
@@ -141,12 +167,87 @@ SHORT_PRODUCT_FORMS = {
 def clean_text(value):
     return ' '.join(unicodedata.normalize('NFKC', str(value)).casefold().replace('ё', 'е').split())
 
-def normalize_product(name):
-    text = clean_text(name).strip(' .,;:!?')
-    if not text or len(text) > 160:
-        raise ValueError('Введите название товара до 160 символов.')
-    if UNSAFE.search(text):
-        raise ValueError('Эта категория не поддерживается: выберите обычный гражданский товар.')
+
+@lru_cache(maxsize=1)
+def _morphology():
+    from pymorphy3 import MorphAnalyzer
+    from pymorphy3_dicts_ru import get_path
+    return MorphAnalyzer(path=get_path(), lang='ru')
+
+
+@lru_cache(maxsize=4096)
+def _word_forms(word):
+    return tuple(form for form in _morphology().parse(word) if form.is_known)
+
+
+def _form(word, part, case=None):
+    return next((p for p in _word_forms(word) if p.tag.POS == part
+                 and (case is None or p.tag.case == case)), None)
+
+
+@lru_cache(maxsize=1024)
+def _product_noun_phrase(text, *, require_goods=False):
+    """Read a bounded nominal group with a material, species or purpose qualifier."""
+    words = text.split()
+    if not 1 <= len(words) <= 8:
+        return ''
+    modifiers = []
+    for index, word in enumerate(words):
+        if index >= 4 or not _WORD.fullmatch(word):
+            return ''
+        adjective = _form(word, 'ADJF')
+        noun = _form(word, 'NOUN')
+        if adjective and (not noun or adjective.score > noun.score):
+            if (adjective.normal_form not in _GENERAL_MODIFIER
+                    and (not require_goods or adjective.normal_form not in _MARKET_MODIFIER)):
+                modifiers.append(adjective)
+            continue
+        if (not noun or (noun.tag.animacy == 'anim' and noun.normal_form != 'робот')
+                or noun.normal_form in _NON_GOODS):
+            return ''
+        head = noun
+        break
+    else:
+        return ''
+    tail = words[index + 1:]
+    if require_goods and head.normal_form not in PRODUCTS and not _GOODS_HEAD.fullmatch(head.normal_form):
+        return ''
+    if tail:
+        case = _PURPOSE.get(tail[0], 'gent')
+        descriptors = tail[1:] if tail[0] in _PURPOSE else tail
+        if require_goods and tail[0] == 'для' and descriptors:
+            audience = _form(descriptors[-1], 'NOUN', 'gent')
+            if audience and audience.normal_form in {'сотрудник', 'работник', 'клиент', 'покупатель', 'нужда'}:
+                return ''
+        # A named device can qualify an accessory without becoming its head.
+        model = (tail[0] in _PURPOSE and descriptors and re.search(r'[a-z]', ' '.join(descriptors))
+                 and all(re.fullmatch(r'[a-z0-9-]+', word) for word in descriptors))
+        grammatical = (descriptors and not {'и', 'или', 'либо'}.intersection(descriptors)
+                       and all(_WORD.fullmatch(word) for word in descriptors)
+                       and _form(descriptors[-1], 'NOUN', case)
+                       and all(_form(word, 'NOUN', case) or _form(word, 'ADJF', case) for word in descriptors))
+        if not (model or grammatical):
+            return ''
+    if not modifiers and not tail and not require_goods:
+        return ''
+    agreement = {head.tag.gender, 'sing', 'nomn'} if head.tag.gender else {'plur', 'nomn'}
+    adjectives = [clean_text((adj.inflect(agreement) or adj).word) for adj in modifiers]
+    return ' '.join([*adjectives, clean_text(head.normal_form), *tail])
+
+
+@lru_cache(maxsize=2048)
+def _exact_kind(text):
+    if text in PRODUCTS:
+        return text
+    for kind, patterns in ALIASES.items():
+        if any(re.fullmatch(pattern, text) for pattern in patterns):
+            return kind
+    return next((kind for kind in PRODUCTS if product_phrase(kind).fullmatch(text)), '')
+
+
+@lru_cache(maxsize=2048)
+def _broad_kind(text):
+    """Previous canonical keys remain discoverable for existing workspaces."""
     # Specific aliases (e.g. бумажные полотенца) precede broad nouns.
     for canonical, expressions in ALIASES.items():
         if canonical != 'смартфон' and any(re.search(r'(?<!\w)' + p + r'(?!\w)', text) for p in expressions):
@@ -161,7 +262,24 @@ def normalize_product(name):
     for product in sorted(PRODUCTS, key=len, reverse=True):
         if matches_product(product, text):
             return product
-    return text
+    return ''
+
+
+def normalize_product(name):
+    text = clean_text(name).strip(' .,;:!?')
+    if not text or len(text) > 160:
+        raise ValueError('Введите название товара до 160 символов.')
+    if UNSAFE.search(text):
+        raise ValueError('Эта категория не поддерживается: выберите обычный гражданский товар.')
+    if exact := _exact_kind(text):
+        return exact
+    precise = _product_noun_phrase(text) if ' ' in text else ''
+    return precise or _broad_kind(text) or text
+
+
+def legacy_product_key(name):
+    text = clean_text(name).strip(' .,;:!?')
+    return _broad_kind(text) or text
 
 def branch_identity(name):
     """Keep explicit electronics models in their own workspaces."""
@@ -183,7 +301,7 @@ def electronics_group(kind):
 
 @lru_cache(maxsize=4096)
 def product_phrase(product):
-    words = re.findall(r'[a-zа-я0-9]+', product)
+    words = re.findall(r'[a-zа-я0-9]+(?:[-][a-zа-я0-9]+)*', product)
     if not words:
         return re.compile(r'(?!)')
     # Strip only a possible inflection, never a final consonant:
@@ -195,26 +313,106 @@ def product_phrase(product):
             return re.escape(word)
         stem = word[:-1] if word[-1] in 'аоеыуяиьй' else word
         return re.escape(stem) + r'[а-яa-z]*'
-    phrase = r'\s+'.join(expression(word) for word in words)
+    def inflections(word, case):
+        forms = _word_forms(word) if _WORD.fullmatch(word) else ()
+        parsed = next((p for p in forms if p.tag.POS in ('NOUN', 'ADJF') and
+                       (case is None or p.tag.case == case)), None)
+        if not parsed:
+            return re.escape(word)
+        options = {clean_text(p.word) for p in parsed.lexeme if case is None or p.tag.case == case}
+        return '(?:' + '|'.join(map(re.escape, sorted(options | {word}, key=lambda item: (-len(item), item)))) + ')'
+    if product in PRODUCTS:
+        phrase = r'\s+'.join(expression(word) for word in words)
+    else:
+        parts, case = [], None
+        for word in words:
+            if word in _PURPOSE:
+                case = _PURPOSE[word]
+                parts.append(re.escape(word))
+            else:
+                parts.append(inflections(word, case))
+        phrase = r'\s+'.join(parts)
     return re.compile(r'(?<!\w)' + phrase + r'(?!\w)', re.I)
 
 
 def matches_product(product, text):
-    return bool(product_phrase(product).search(clean_text(text)))
+    return bool(product_phrase(clean_text(product)).search(clean_text(text)))
 
-def product_candidates(text):
-    value = clean_text(text)
-    found = {p for p in PRODUCTS if matches_product(p, value)}
-    for canonical, expressions in ALIASES.items():
-        if any(re.search(r'(?<!\w)' + pattern + r'(?!\w)', value) for pattern in expressions):
-            found.add(canonical)
+def _discovered_products(value):
+    for match in _PRODUCT_LEAD.finditer(value[:100000]):
+        fragment = value[match.end():match.end() + 160].lstrip(' «"')
+        fragment = re.sub(r'^\d+(?:\s+\d{3})*\s+(?:штук\s+|единиц\s+)?', '', fragment)
+        end = _PRODUCT_END.search(fragment)
+        name = fragment[:end.start() if end else None].strip(' -—–"')
+        if end and end[0] == ',' and any(' ' + word + ' ' in name for word in _PURPOSE):
+            following = _WORD.search(fragment, end.end())
+            if following and following.start() - end.end() <= 2 and _form(following[0], 'NOUN', 'gent'):
+                continue  # A shared qualifier cannot name only the first item of a list.
+        if name and not UNSAFE.search(name):
+            yield name
+
+
+@lru_cache(maxsize=len(PRODUCTS))
+def _alias_patterns(kind):
+    aliases = tuple(re.compile(r'(?<!\w)' + pattern + r'(?!\w)', re.I) for pattern in ALIASES.get(kind, ()))
+    return (product_phrase(kind), *aliases)
+
+
+@lru_cache(maxsize=128)
+def _catalog_candidates(value):
+    found = {kind for kind in PRODUCTS if any(pattern.search(value) for pattern in _alias_patterns(kind))}
     if 'бумажное полотенце' in found:
         remainder = re.sub(ALIASES['бумажное полотенце'][0], '', value)
         if not matches_product('полотенце', remainder):
             found.discard('полотенце')
     if found.intersection({'средства для макияжа', 'средства для ухода за кожей', 'косметические наборы'}):
         found.discard('косметика')
+    return frozenset(found)
+
+
+def _specific_mentions(value):
+    if len(value) <= 160 and ' ' in value and (phrase := _product_noun_phrase(value, require_goods=True)):
+        yield value, phrase
+    for phrase in _discovered_products(value):
+        if canonical := _product_noun_phrase(phrase, require_goods=True):
+            yield phrase, canonical
+
+
+def product_candidates(text, *, structured_names=(), discover=True):
+    """Recognize catalog types and discover plausible names before checking demand."""
+    value = clean_text(text)
+    found = set(_catalog_candidates(value))
+    if not discover and not structured_names:
+        return sorted(found)
+    simple = value.strip(' .,;:!?')
+    if len(simple) <= 160 and _exact_kind(simple):
+        mentions = []
+    else:
+        mentions = list(dict.fromkeys((phrase, canonical) for phrase, canonical in _specific_mentions(simple)
+                                     if not _exact_kind(phrase)))[:24] if discover else []
+    if mentions:
+        # An accessory only describes its own market. Separate direct mentions
+        # of the device still have their own evidence.
+        remainder = value
+        for phrase, canonical in mentions:
+            remainder = re.sub(r'(?<!\w)' + re.escape(phrase) + r'(?!\w)', ' ', remainder)
+            found.add(canonical)
+        found.intersection_update(_catalog_candidates(remainder) | {name for _, name in mentions})
+    for raw_name in structured_names:
+        if isinstance(raw_name, str) and re.fullmatch(r'[\w][\w +&.,()/-]{1,159}', raw_name.strip()):
+            try:
+                found.add(normalize_product(raw_name))
+            except ValueError:
+                continue
     return sorted(found)
+
+
+def mentions_product(product, text):
+    """Match direct evidence without borrowing a more specific product's name."""
+    value = clean_text(text)
+    if product not in PRODUCTS:
+        return matches_product(product, value)
+    return product in product_candidates(value)
 
 def company_identity(name):
     return re.sub(r'[^a-zа-я0-9]', '', clean_text(name))
@@ -245,8 +443,7 @@ def company_identity_key(name, *, domain='', url='', address='', branch_name='',
     marker = '|'.join(part for part in (org, place, site, market, entity) if part)
     return ('id:' + marker) if marker else ''
 
-def buyer_segments(product):
-    p = normalize_product(product)
+def _catalog_buyer_segments(p):
     if p == 'офисное кресло':
         return ['магазин офисной мебели', 'оптовый поставщик офисной мебели',
                 'компания оснащение офисов', 'поставщик оборудования рабочих мест']
@@ -287,6 +484,62 @@ def buyer_segments(product):
     if p in CATEGORIES['промышленное оборудование'] or p in CATEGORIES['металлоизделия']:
         return ['дистрибьютор промышленного оборудования', 'производственное предприятие',
                 'сервис промышленного оборудования']
+    return []
+
+
+_APPLICATIONS = (
+    (r'солнечн\w*\s+(?:панел|электростанц)\w*|фотоэлектр\w*',
+     ('оператор солнечной электростанции', 'обслуживание солнечных панелей', 'установщик солнечных электростанций')),
+    (r'(?:протеч\w*|утеч\w*)\s+вод\w*|систем\w*\s+водоснабжен\w*',
+     ('управляющая компания жилищный фонд', 'монтаж систем водоснабжения', 'интегратор автоматизации зданий')),
+    (r'\bосушит\w*|осушен\w*|влажност\w*|вентиляц\w*|микроклимат\w*',
+     ('монтаж вентиляции и климатического оборудования', 'склад контроль влажности', 'производственный цех осушение воздуха')),
+    (r'\b(?:собак|кошк|ветеринар)\w*|для\s+животн\w*',
+     ('зоомагазин ассортимент', 'груминг-салон', 'дистрибьютор зоотоваров')),
+    (r'\bмедицинск\w*|для\s+(?:больниц|клиник|лаборатор)\w*',
+     ('оснащение клиник и лабораторий', 'закупки медицинского учреждения', 'дистрибьютор медицинского оборудования')),
+    (r'\bдля\s+(?:смартфон|телефон|мобильн)\w*',
+     ('магазин аксессуаров для мобильной техники', 'дистрибьютор мобильных аксессуаров', 'магазин мобильной техники')),
+)
+_APPLICATION_TEXT = re.compile(
+    r'\b(?:применя\w*|использу\w*|эксплуатир\w*)\s+(?:в|на)\s+([а-я -]{4,64})')
+
+
+def product_context(product):
+    """Describe a concrete item and related categories separately."""
+    name = clean_text(product)
+    kind = normalize_product(name)
+    related = _broad_kind(name)
+    category = next((label for label, products in CATEGORIES.items() if (related or kind) in products), '')
+    purpose = re.search(r'\b(?:для|к|ко)\s+(.+)$', kind)
+    return {'name': name, 'kind': kind, 'category': category,
+            'related_kind': related if related != kind else '', 'purpose': purpose[1] if purpose else ''}
+
+
+def buyer_segments(product, *, evidence=(), technical_only=False):
+    context = product_context(product)
+    kind = context['kind']
+    catalog = _catalog_buyer_segments(kind)
+    sections = [clean_text(value)[:500] for value in evidence if isinstance(value, str)][:8]
+    combined = ' '.join([context['name'], *sections])
+    specialist = [segment for pattern, segments in _APPLICATIONS if re.search(pattern, combined) for segment in segments]
+    # Cite technical use sentences as hypotheses for search. The company still
+    # has to supply its own evidence to receive FIT.
+    reported = []
+    for excerpt in sections:
+        for candidate in _APPLICATION_TEXT.findall(excerpt):
+            words = re.split(r'\s+(?:и|или|для|с|чтобы|котор\w*|при)\s+', candidate.strip(), maxsplit=1)[0].split()[:4]
+            name = ' '.join(words)
+            if len(words) >= 2 and not UNSAFE.search(name):
+                if application := _product_noun_phrase(name):
+                    reported.append(application + ' закупки')
+    related = _catalog_buyer_segments(context['related_kind']) if context['related_kind'] else []
+    if choices := list(dict.fromkeys([*specialist, *reported, *catalog, *related])):
+        return choices[:6]
+    if technical_only:
+        return []
+    if purpose := context['purpose']:
+        return [f'организация {purpose}', 'закупка тендер заказчик', 'оптовый дистрибьютор ассортимент']
     return ['закупка тендер заказчик', 'использование применение предприятие',
             'оптовый дистрибьютор ассортимент']
 

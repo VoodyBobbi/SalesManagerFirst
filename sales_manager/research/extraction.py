@@ -331,12 +331,18 @@ def _record_text(value):
     return ' '.join(value.split())[:400] if isinstance(value, str) else ''
 
 
-def _organization_records(soup, url, country):
+def _schema_types(entry):
+    return [re.split(r'[/#:]', kind)[-1] for kind in _record_values(entry.get('@type'))
+            if isinstance(kind, str)]
+
+
+def _structured_records(soup):
+    """Walk declared entities in a bounded portion of the page's JSON-LD."""
     records = []
     for tag in soup.find_all('script', attrs={'type': 'application/ld+json'}, limit=20):
         try:
-            pending = [(entry, '') for entry in _record_values(json.loads(tag.string or tag.get_text()))]
-        except (ValueError, TypeError):
+            pending = [(entry, '') for entry in _record_values(json.loads(tag.string or tag.get_text()))[:100]]
+        except (ValueError, TypeError, RecursionError):
             continue
         for index in range(100):
             if index >= len(pending):
@@ -344,37 +350,118 @@ def _organization_records(soup, url, country):
             entry, parent = pending[index]
             if not isinstance(entry, dict):
                 continue
-            kinds = [kind.rsplit('/', 1)[-1] for kind in _record_values(entry.get('@type')) if isinstance(kind, str)]
-            if any(kind in ('Organization', 'Corporation', 'LocalBusiness', 'Store', 'Restaurant', 'CafeOrCoffeeShop',
-                            'Hotel') or kind.endswith(('Store', 'Business', 'Organization')) for kind in kinds):
-                name = _record_text(entry.get('name'))
-                if name:
-                    address = entry.get('address')
-                    region = ''
-                    if isinstance(address, dict):
-                        region = _record_text(address.get('addressLocality')) or _record_text(address.get('addressRegion'))
-                        address = ', '.join(dict.fromkeys(filter(None, (region, _record_text(address.get('streetAddress'))))))
-                    else:
-                        address = _record_text(address)
-                    parent_reference = entry.get('parentOrganization') or entry.get('branchOf')
-                    if isinstance(parent_reference, dict):
-                        parent = _record_text(parent_reference.get('name')) or parent
-                    points = [entry] + [point for point in _record_values(entry.get('contactPoint')) if isinstance(point, dict)]
-                    emails = {email for point in points for email in emails_in(_record_text(point.get('email')))}
-                    phones = {phone for point in points
-                              if (phone := phone_normalize(_record_text(point.get('telephone')), country))}
-                    references = [_record_text(value) for value in _record_values(entry.get('url'))
-                                  + _record_values(entry.get('sameAs')) if isinstance(value, str)]
-                    links = [urljoin(url, value) for value in references if value]
-                    records.append({'name': name, 'parent': parent, 'address': address, 'region': region,
-                                    'branch_name': name if parent else '', 'emails': sorted(emails),
-                                    'phones': sorted(phones), 'urls': links,
-                                    'description': _record_text(entry.get('description')), 'types': kinds})
-                    for key in ('department', 'subOrganization', 'location'):
-                        pending.extend((child, name) for child in _record_values(entry.get(key))[:30] if child)
-            for key in ('@graph', 'mainEntity'):
-                pending.extend((child, parent) for child in _record_values(entry.get(key))[:30] if child)
+            records.append((entry, parent))
+            for key in ('@graph', 'mainEntity', 'mainEntityOfPage', 'itemListElement', 'item', 'hasVariant'):
+                pending.extend((child, parent) for child in _record_values(entry.get(key))[:30] if isinstance(child, dict))
+            name = _record_text(entry.get('name'))
+            for key in ('department', 'subOrganization', 'location'):
+                pending.extend((child, name or parent) for child in _record_values(entry.get(key))[:30] if isinstance(child, dict))
     return records
+
+
+def _referenced_entity(value, by_id):
+    if isinstance(value, str):
+        return by_id.get(value, {})
+    if isinstance(value, dict):
+        reference = value.get('@id')
+        if isinstance(reference, str) and reference in by_id:
+            return {**by_id[reference], **value}
+        return value
+    return {}
+
+
+def _record_urls(values, url):
+    for raw in values:
+        value = _record_text(raw)
+        if not value or value.startswith(('#', '_:')):
+            continue
+        try:
+            absolute = urljoin(url, value)
+            parsed = urlsplit(absolute)
+            if parsed.scheme in ('http', 'https') and parsed.hostname:
+                yield absolute
+        except ValueError:
+            continue
+
+
+def _organization_records(entries, url, country):
+    records = []
+    by_id = {entry['@id']: entry for entry, _ in entries
+             if isinstance(entry.get('@id'), str) and len(entry) > 1}
+    parent_names = {}
+    for entry, _ in entries:
+        if name := _record_text(entry.get('name')):
+            for key in ('department', 'subOrganization', 'location'):
+                for child in _record_values(entry.get(key))[:30]:
+                    reference = child.get('@id') if isinstance(child, dict) else child
+                    if isinstance(reference, str) and reference in by_id:
+                        parent_names.setdefault(reference, name)
+    for entry, parent in entries:
+        kinds = _schema_types(entry)
+        if not any(kind in ('Organization', 'Corporation', 'LocalBusiness', 'Store', 'Restaurant',
+                            'CafeOrCoffeeShop', 'Hotel')
+                   or kind.endswith(('Store', 'Business', 'Organization')) for kind in kinds):
+            continue
+        name = _record_text(entry.get('name'))
+        if not name:
+            continue
+        address = entry.get('address')
+        region = ''
+        if isinstance(address, dict):
+            region = _record_text(address.get('addressLocality')) or _record_text(address.get('addressRegion'))
+            address = ', '.join(dict.fromkeys(filter(None, (region, _record_text(address.get('streetAddress'))))))
+        else:
+            address = _record_text(address)
+        reference = _referenced_entity(entry.get('parentOrganization') or entry.get('branchOf'), by_id)
+        parent = _record_text(reference.get('name')) or parent
+        if not parent and isinstance(entry.get('@id'), str):
+            parent = parent_names.get(entry['@id'], '')
+        points = [entry]
+        for value in _record_values(entry.get('contactPoint'))[:30]:
+            point = _referenced_entity(value, by_id)
+            role = _record_text(point.get('contactType'))
+            if not re.search(r'\b(?:web(?:site)?\s+(?:design|developer)|payment\s+(?:processor|provider)|'
+                             r'(?:контакт\w*|почта)\s+(?:партн[её]р|подрядчик)\w*|разработчик\w*\s+сайт\w*)\b', role, re.I):
+                points.append(point)
+        emails = {email for point in points for value in _record_values(point.get('email'))[:30]
+                  for email in emails_in(_record_text(value))}
+        phone_values = {_record_text(value) for point in points
+                        for value in _record_values(point.get('telephone'))[:30] if isinstance(value, str)}
+        phone_values = {raw for raw in phone_values if phone_normalize(raw, country)}
+        phones = {phone_normalize(raw, country) for raw in phone_values}
+        declared_urls = list(_record_urls(_record_values(entry.get('url')), url))
+        website = next(iter(declared_urls or _record_urls(_record_values(entry.get('@id')), url)), '')
+        # sameAs can point to social profiles, and does not establish a second owner.
+        links = declared_urls + list(_record_urls(_record_values(entry.get('sameAs')), url))
+        records.append({'name': name, 'parent': parent, 'address': address, 'region': region,
+                        'branch_name': name if parent else '', 'emails': sorted(emails),
+                        'phones': sorted(phones), 'phone_values': sorted(phone_values), 'urls': links,
+                        'description': _record_text(entry.get('description')), 'types': kinds,
+                        'site_relation': ('local' if domain_of(website) == domain_of(url) else 'external') if website else ''})
+    return records
+
+
+def _page_products(soup, entries):
+    products = {}
+    for entry, _ in entries:
+        if {'Product', 'ProductGroup'}.intersection(_schema_types(entry)):
+            name = _record_text(entry.get('name'))
+            if name:
+                description = _record_text(entry.get('description'))
+                if '<' in description:
+                    description = BeautifulSoup(description, 'html.parser').get_text(' ', strip=True)
+                products[name] = products.get(name) or description
+    for item in soup.find_all(attrs={'itemtype': re.compile(r'https?://schema\.org/(?:Product|ProductGroup)\b')},
+                              limit=40):
+        fields = {}
+        for key in ('name', 'description'):
+            field = item.find(attrs={'itemprop': key})
+            if field is not None and field.find_parent(attrs={'itemscope': True}) is item:
+                fields[key] = _record_text(field.get('content') or field.get_text(' ', strip=True))
+        if name := fields.get('name'):
+            products[name] = products.get(name) or fields.get('description', '')
+    return [{'name': name, 'description': description} for name, description in products.items()
+            if len(name) <= 160][:40]
 
 
 def _branch_blocks(soup, site_domain, country):
@@ -407,19 +494,23 @@ def _branch_blocks(soup, site_domain, country):
 def parse_page(html, url, country=''):
     soup = BeautifulSoup(html, 'html.parser')
     site_domain = domain_of(url)
-    records = _organization_records(soup, url, country)
-    primary = next((entry for entry in records if not entry['parent'] and
-                    set(entry['types']).intersection({'Organization', 'Corporation'})), None)
-    if primary is None and len(records) == 1:
-        primary = records[0]
+    structured = _structured_records(soup)
+    records = _organization_records(structured, url, country)
+    products = _page_products(soup, structured)
     title = soup.title.get_text(' ', strip=True)[:250] if soup.title else ''
     og = soup.find('meta', attrs={'property': 'og:site_name'})
     og_name = og.get('content') if og else ''
+    page_name = _record_text(og_name) or re.split(r'\s[|—–]\s', title)[0][:180].strip()
+    roots = [entry for entry in records if not entry['parent'] and entry['site_relation'] != 'external']
+    primary = next((entry for entry in roots if entry['name'].casefold() == page_name.casefold()), None)
+    if primary is None:
+        primary = next((entry for entry in roots if entry['site_relation'] == 'local'), None)
+    if primary is None:
+        if roots and len({entry['name'].casefold() for entry in roots}) == 1:
+            primary = next((entry for entry in roots if not entry['address']), roots[0])
     published = soup.find('meta', attrs={'property': 'article:published_time'}) or soup.find(attrs={'itemprop': 'datePublished'})
     published_at = (published.get('content') or published.get('datetime') or published.get_text(strip=True)) if published else ''
-    organization_name = (primary['name'] if primary else '') or _record_text(og_name)
-    if not organization_name:
-        organization_name = re.split(r'\s[|—–]\s', title)[0][:180] or domain_of(url)
+    organization_name = (primary['name'] if primary else '') or page_name or site_domain
     links = []
     for link in soup.find_all('a', href=True):
         href = str(link['href']).strip()
@@ -438,24 +529,31 @@ def parse_page(html, url, country=''):
     branches = _branch_blocks(soup, site_domain, country)
     emails, phones, phone_values, developer_emails, excluded_emails, legal_ids, external_legal_ids = (
         _page_contacts_and_legal_ids(soup, country, site_domain))
+    owner_name = organization_name.casefold()
     local_records = [entry for entry in records if entry is not primary and
-                     (entry['parent'] or (entry['address'] and primary and entry['name'] == primary['name']))]
+                     ((entry['parent'] and entry['parent'].casefold() == owner_name) or
+                      (entry['site_relation'] != 'external' and entry['address']
+                       and entry['name'].casefold() == owner_name))]
+    external_records = [entry for entry in records if entry not in local_records and entry is not primary
+                        and (entry['site_relation'] == 'external' or entry['parent'])]
     branches.extend(dict(entry, branch_name=entry['branch_name'] or entry['region'] or entry['address']) for entry in local_records)
-    if primary and not is_directory(url):
-        emails = sorted(set(emails) | (set(primary['emails']) - set(excluded_emails)))
-        phones = sorted(set(phones) | set(primary['phones']))
     for branch in branches:
         branch['parent'] = branch.get('parent') or organization_name
-    if local_records:
-        # Local data embedded in structured records belongs to the listed
-        # locations, even if the surrounding markup repeats it unlabelled.
-        location_emails = {value for branch in local_records for value in branch['emails']}
-        location_phones = {value for branch in local_records for value in branch['phones']}
-        emails = sorted((set(emails) - location_emails) | (set(primary['emails']) if primary else set()))
-        phones = sorted((set(phones) - location_phones) | (set(primary['phones']) if primary else set()))
+    # Structured branch and third-party contacts can be repeated in the
+    # visible markup. Keep an explicitly shared contact if the owner lists it.
+    separated = local_records + external_records
+    separated_emails = {value for entry in separated for value in entry['emails']}
+    separated_phones = {value for entry in separated for value in entry['phones']}
+    owner_emails = set(primary['emails']) if primary and not is_directory(url) else set()
+    owner_phone_values = set(primary['phone_values']) if primary and not is_directory(url) else set()
+    excluded_emails = sorted(set(excluded_emails) | (separated_emails - owner_emails))
+    emails = sorted(((set(emails) - separated_emails) | owner_emails) - set(excluded_emails))
+    phone_values = sorted({raw for raw in phone_values if phone_normalize(raw, country) not in separated_phones}
+                          | owner_phone_values)
+    phones = sorted({phone_normalize(raw, country) for raw in phone_values})
     return {'url': url, 'title': title, 'name': organization_name, 'text': text, 'published_at': published_at,
             'emails': emails, 'phones': phones, 'phone_values': phone_values, 'developer_emails': developer_emails,
-            'excluded_emails': excluded_emails, 'organizations': records, 'branches': branches,
+            'excluded_emails': excluded_emails, 'organizations': records, 'branches': branches, 'products': products,
             'organization_text': _visible_text(soup),
             'legal_id': legal_ids[0] if country == 'Россия' and len(legal_ids) == 1 else '',
             'legal_ids': legal_ids, 'external_legal_ids': external_legal_ids,

@@ -327,7 +327,12 @@ class Store:
         return self.one('SELECT id FROM sources WHERE url=? AND hash=?', (url, digest))['id']
 
     def ensure_generic_product(self, name, normalized):
-        from sales_manager.research.normalization import branch_identity
+        from sales_manager.research.normalization import branch_identity, legacy_product_key
+        legacy = legacy_product_key(name)
+        if legacy != normalized:
+            previous = self.one('SELECT * FROM products WHERE normalized=?', (legacy,))
+            if previous and branch_identity(previous['name']) == normalized:
+                return previous
         existing = self.one('SELECT name FROM products WHERE normalized=?', (normalized,))
         if existing and branch_identity(existing['name']) != normalized:
             normalized = 'market:' + normalized

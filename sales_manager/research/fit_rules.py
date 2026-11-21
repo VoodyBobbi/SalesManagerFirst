@@ -3,7 +3,7 @@ import re
 
 from .extraction import domain_of
 from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_EQUIPMENT,
-                            clean_text, matches_product, normalize_product, product_candidates)
+                            PRODUCTS, clean_text, mentions_product, normalize_product)
 
 RULE_VERSION = 'activity-fit-v9'
 
@@ -229,8 +229,9 @@ def evaluate_fit(product_name, pages, metadata, country):
         text = page.get('text', '')
         sentence = text[start:end]
         if (re.search(r'деятельность\s+прекращена|компания\s+ликвидирована', sentence, re.I)
-                or (re.search(r'\bне\s+(?:закупаем|покупаем|используем)|предложения.{0,60}не\s+принимаем', sentence, re.I)
-                    and (matches_product(product, sentence) or product in product_candidates(sentence)))):
+                or (re.search(r'\bне\s+(?:закупаем|покупаем|используем|эксплуатируем)|'
+                              r'предложения.{0,60}не\s+принимаем', sentence, re.I)
+                    and mentions_product(product, sentence))):
             if not _own_activity(text, start, end):
                 continue
             profile.update(rule='explicit_incompatibility', relationship='Явный отказ от направления')
@@ -282,15 +283,16 @@ def evaluate_fit(product_name, pages, metadata, country):
         weak = {'manufacturer'}
         relationship = 'оборудование может использоваться на производстве; назначение требуется уточнить'
 
-    # Exact product use (используем/эксплуатируем) is as strong as purchase for IT and chairs.
+    # Direct use is evidence for precise items and for the catalog families
+    # whose existing rules already treat it as a strong relationship.
     for page, start, end in _page_clauses(pages):
         text = page.get('text', '')
         sentence = text[start:end]
         usage = re.search(r'\b(?:используем|эксплуатируем|развёртываем|развертываем|оснащаем)\b', sentence, re.I)
         if (not usage or _denied_assortment(sentence) or not _own_activity(text, start, end)
-                or not (matches_product(product, sentence) or product in product_candidates(sentence))):
+                or not mentions_product(product, sentence)):
             continue
-        if product in CATEGORIES[IT_EQUIPMENT] or product == 'офисное кресло' or product in ('кофе', 'чай'):
+        if product not in PRODUCTS or product in CATEGORIES[IT_EQUIPMENT] or product in ('офисное кресло', 'кофе', 'чай'):
             profile.update(rule='documented_use', relationship='организация использует товар')
             profile['activities'].append({'code': 'documented_use', 'label': 'использование организацией',
                 'quote': sentence[:350], 'source_id': page.get('source_id'), 'source_url': page.get('url', '')})
@@ -311,7 +313,7 @@ def evaluate_fit(product_name, pages, metadata, country):
         purchase = re.search(r'\b(?:закупаем|покупаем)\b', sentence, re.I)
         assortment = re.search(r'магазин|каталог|прода[её]м|продаж|поставля[её]м|ассортимент|дистрибьют', sentence, re.I)
         if (not (purchase or assortment) or _denied_assortment(sentence) or not _own_activity(text, start, end)
-                or not (matches_product(product, sentence) or product in product_candidates(sentence))):
+                or not mentions_product(product, sentence)):
             continue
         if purchase:
             code, label, relationship = 'documented_purchase', 'закупки организации', 'организация закупает товар'
@@ -346,7 +348,7 @@ def semantic_evidence_allowed(product_name, pages, quote):
     for page, start, end in _page_clauses(pages):
         text = page.get('text', '')
         sentence = text[start:end]
-        if (_denied_assortment(sentence) and (matches_product(product, sentence) or product in product_candidates(sentence))
+        if (_denied_assortment(sentence) and mentions_product(product, sentence)
                 and _own_activity(text, start, end)):
             return False
     if re.fullmatch(r'(?:добро пожаловать|здравствуйте|рады вас видеть|свяжитесь с нами|'

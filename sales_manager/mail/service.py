@@ -46,7 +46,7 @@ MAIL_PROVIDERS = (
 )
 
 
-def save_offer(store, offer_id, subject, body, recipient, approved=False):
+def save_offer(store, offer_id, subject, body, recipient, approved=False, *, source_ids=None, reason=None):
     """Update a draft only while no delivery has started or completed."""
     if len(subject) > MAX_SUBJECT_LENGTH:
         raise ValueError(f'Тема письма — не больше {MAX_SUBJECT_LENGTH} символов.')
@@ -54,12 +54,36 @@ def save_offer(store, offer_id, subject, body, recipient, approved=False):
         raise ValueError('Введите тему и текст письма перед подтверждением отправки.')
     with store.db as connection:
         result = connection.execute('''UPDATE offers SET subject=?,body=?,recipient=?,
-            approved=?,edited=1,updated_at=? WHERE id=? AND NOT EXISTS
+            approved=?,edited=1,updated_at=?,source_ids=COALESCE(?,source_ids),reason=COALESCE(?,reason)
+            WHERE id=? AND NOT EXISTS
             (SELECT 1 FROM outbound_attempts WHERE offer_id=offers.id
              AND status IN ('sending','uncertain','sent'))''',
-            (subject, body, recipient, int(approved), now(), offer_id))
+            (subject, body, recipient, int(approved), now(), source_ids, reason, offer_id))
         if result.rowcount != 1:
             raise ValueError('Письмо уже отправлено или его отправка проверяется. Текст сохранён в истории.')
+
+
+def contact_permission(store, company_id, email):
+    return store.one("SELECT * FROM permissions WHERE company_id=? AND lower(email)=? "
+                     "AND trim(basis)<>'' AND trim(evidence)<>'' ORDER BY id DESC LIMIT 1",
+                     (company_id, normalize_email(email)))
+
+
+def save_contact_permission(store, company_id, email, basis, evidence):
+    email = normalize_email(email)
+    basis, evidence = basis.strip(), evidence.strip()
+    if not basis or not evidence:
+        raise ValueError('Укажите основание и его подтверждение.')
+    with store.db as db:
+        db.execute('BEGIN IMMEDIATE')
+        if email not in {row['email'] for row in recipient_emails(store, company_id)}:
+            raise ValueError('Выберите действующий email из контактов компании.')
+        if db.execute('SELECT 1 FROM opt_out WHERE lower(email)=?', (email,)).fetchone():
+            raise ValueError('Запрет сохранён. Для его отмены нужно новое подтверждённое согласие.')
+        previous = contact_permission(store, company_id, email)
+        if not previous or (previous['basis'], previous['evidence']) != (basis, evidence):
+            db.execute('INSERT INTO permissions(company_id,email,basis,evidence,created_at) VALUES(?,?,?,?,?)',
+                       (company_id, email, basis, evidence, now()))
 
 
 def provider_settings(provider):
@@ -604,8 +628,7 @@ class MailService:
             raise ValueError('Текст письма или получатель изменился. Проверьте письмо и повторно подтвердите отправку.')
         if self.store.one('SELECT email FROM opt_out WHERE lower(email)=?', (recipient,)):
             raise ValueError('Отправка запрещена: получатель отказался от писем.')
-        permission = self.store.one('SELECT * FROM permissions WHERE company_id=? AND lower(email)=? AND trim(basis)<>\'\' AND trim(evidence)<>\'\' ORDER BY id DESC LIMIT 1',
-                                    (offer['company_id'], recipient))
+        permission = contact_permission(self.store, offer['company_id'], recipient)
         if not permission:
             raise ValueError('Укажите подтверждённое основание для рекламного контакта в карточке компании.')
         contact = self.store.one(

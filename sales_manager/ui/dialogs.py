@@ -1,5 +1,6 @@
 """Company evidence, mail preview and history, always rendered as plain text."""
 import json
+import re
 from html import escape
 from urllib.parse import urlsplit
 
@@ -9,13 +10,13 @@ from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMessageBox,
-    QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from sales_manager.storage import now
 from sales_manager.core.contacts import email_purpose, is_contact_email, normalize_email, recipient_emails
 from sales_manager.core.offer_fields import MAX_SUBJECT_LENGTH
-from sales_manager.mail.service import offer_delivery_body, save_offer
+from sales_manager.mail.service import contact_permission, offer_delivery_body, save_contact_permission, save_offer
 from .theme import enable_row_hover, notice_tone
 
 
@@ -510,14 +511,11 @@ class CompanyDialog(QDialog):
         if self.optout.isChecked():
             self.store.execute('INSERT INTO opt_out(email,reason,created_at) VALUES(?,?,?) ON CONFLICT(email) DO UPDATE SET reason=excluded.reason', (email, 'Запрет пользователя', now()))
         else:
-            existing = self.store.one('SELECT email FROM opt_out WHERE lower(email)=lower(?)', (email,))
-            if existing:
-                QMessageBox.information(self, 'Контакт запрещён', 'Запрет сохранён. Для его отмены нужно новое подтверждённое согласие.')
+            try:
+                save_contact_permission(self.store, self.company_id, email, self.basis.text(), self.evidence.text())
+            except ValueError as exc:
+                QMessageBox.information(self, 'Разрешение', str(exc))
                 return
-            if not self.basis.text().strip() or not self.evidence.text().strip():
-                QMessageBox.information(self, 'Разрешение', 'Укажите основание и его подтверждение.')
-                return
-            self.store.execute('INSERT INTO permissions(company_id,email,basis,evidence,created_at) VALUES(?,?,?,?,?)', (self.company_id, email, self.basis.text().strip(), self.evidence.text().strip(), now()))
         self.accept()
 
 
@@ -625,10 +623,28 @@ class OfferDialog(QDialog):
         self.settings_button.clicked.connect(self.open_settings)
         self.settings_button.hide()
         layout.addWidget(self.settings_button)
-        self.permission_button = QPushButton('Открыть разрешение для выбранного адреса')
-        self.permission_button.clicked.connect(self.open_permission)
+        self.local_draft_button = QPushButton('Составить черновик из сохранённых фактов')
+        self.local_draft_button.clicked.connect(self.create_local_draft)
+        self.local_draft_button.hide()
+        layout.addWidget(self.local_draft_button)
+        self.permission_panel = QWidget()
+        permission_form = QFormLayout(self.permission_panel)
+        permission_form.setContentsMargins(0, 0, 0, 0)
+        self.permission_basis = QLineEdit()
+        self.permission_basis.setPlaceholderText('Например, согласие получателя')
+        self.permission_evidence = QLineEdit()
+        self.permission_evidence.setPlaceholderText('Документ, ссылка или дата и способ получения')
+        self.permission_button = QPushButton('Сохранить разрешение')
+        self.permission_button.clicked.connect(self.save_permission)
+        permission_form.addRow(label('Разрешение на контакт для выбранного адреса'))
+        permission_form.addRow('Основание', self.permission_basis)
+        permission_form.addRow('Подтверждение', self.permission_evidence)
+        permission_form.addRow('', self.permission_button)
+        self.permission_panel.hide()
         self.permission_button.hide()
-        layout.addWidget(self.permission_button)
+        layout.addWidget(self.permission_panel)
+        self._permission_email = ''
+        self._permission_edits = {}
         row = QHBoxLayout()
         self.regenerate = QPushButton('Переписать')
         self.resolve_delivery = QPushButton('Подтвердить, что письмо не отправлено')
@@ -656,6 +672,9 @@ class OfferDialog(QDialog):
         self.resolve_delivery.setVisible(not busy and bool(self.uncertain_attempt()))
         for widget in (self.subject, self.body, self.recipient_choice, self.save_button, self.send_button, self.regenerate):
             widget.setEnabled(not busy and not locked)
+        self.permission_panel.setEnabled(not busy and not locked)
+        self.local_draft_button.setEnabled(not busy and not locked)
+        self.update_permission_panel(available=not busy and not locked)
         if busy:
             notice_tone(self.notice, 'info')
             self.notice.setText('GigaChat готовит предложение по сохранённым фактам. Дождитесь результата…')
@@ -696,8 +715,8 @@ class OfferDialog(QDialog):
 
     def recipient_changed(self, *_):
         self.recipient = self.recipient_choice.currentData() or ''
-        if hasattr(self, 'permission_button'):
-            self.permission_button.hide()
+        if hasattr(self, 'permission_panel'):
+            self.update_permission_panel(available=self.recipient_choice.isEnabled())
         if self.recipient and getattr(self, '_missing_recipient', False):
             self._missing_recipient = False
             self.notice.setText('Выбран новый получатель. Проверьте письмо и подтвердите отправку.')
@@ -710,11 +729,86 @@ class OfferDialog(QDialog):
         self.window.open_settings()
         self.reject()
 
-    def open_permission(self):
-        if self.recipient:
-            CompanyDialog(self.store, self.product_id, self.company_id, self.window,
-                          recipient=self.recipient).exec()
-            self.permission_button.hide()
+    def update_permission_panel(self, *, available=True):
+        if self.recipient != self._permission_email:
+            if self._permission_email:
+                self._permission_edits[self._permission_email] = (
+                    self.permission_basis.text(), self.permission_evidence.text())
+            self._permission_email = self.recipient
+            basis, evidence = self._permission_edits.get(self.recipient, ('', ''))
+            self.permission_basis.setText(basis)
+            self.permission_evidence.setText(evidence)
+        visible = bool(available and self.offer and self.recipient
+                       and self.store.one('SELECT id FROM mail_accounts WHERE id=1 AND connected=1')
+                       and not self.store.one('SELECT email FROM opt_out WHERE lower(email)=?', (self.recipient,))
+                       and not contact_permission(self.store, self.company_id, self.recipient))
+        self.permission_panel.setVisible(visible)
+        self.permission_button.setVisible(visible)
+
+    def save_permission(self):
+        if not self.recipient or self.delivery_locked():
+            return False
+        try:
+            save_contact_permission(self.store, self.company_id, self.recipient,
+                                    self.permission_basis.text(), self.permission_evidence.text())
+        except ValueError as exc:
+            self.notice.setText(str(exc))
+            self.update_permission_panel()
+            return False
+        self.update_permission_panel()
+        self.notice.setText('Разрешение для выбранного адреса сохранено.')
+        return True
+
+    def generate_from_evidence(self, *, force=False):
+        refresh = getattr(getattr(self.window, 'research', None), 'refresh_offer_evidence', None)
+        if callable(refresh):
+            refresh(self.product_id, self.company_id)
+        if force:
+            return self.window.ai.generate_offer(self.product_id, self.company_id, force=True)
+        return self.window.ai.generate_offer(self.product_id, self.company_id)
+
+    def create_local_draft(self):
+        if not self.offer or self.delivery_locked():
+            return
+        read_card = getattr(self.window.ai, '_card', None)
+        if not callable(read_card):
+            return
+        try:
+            card = read_card(self.product_id, self.company_id)
+            quotes = re.findall(r'«([^»]{15,380})»', card['reason'])
+            excerpts, source_ids = [], []
+            for quote in dict.fromkeys(quotes):
+                for source in card['sources']:
+                    parsed = urlsplit(source['url'])
+                    if (quote in source['text'] and parsed.scheme in ('http', 'https')
+                            and parsed.hostname and not parsed.username):
+                        excerpts.append(f'«{" ".join(quote.split())}» ({source["url"]})')
+                        source_ids.append(source['id'])
+                        break
+                if len(excerpts) == 2:
+                    break
+            if not excerpts:
+                raise ValueError('Для черновика нужна сохранённая цитата, подтверждающая применимость товара.')
+            if ((self.subject.text().strip() or self.body.toPlainText().strip())
+                    and not confirm(self, 'Заменить черновик?', 'Текущий текст будет заменён.', 'Заменить')):
+                return
+            product = ' '.join(card['product'].split())
+            subject = ('Предложение: ' + product)[:MAX_SUBJECT_LENGTH]
+            facts = '\n'.join(excerpts)
+            body = (f'Здравствуйте!\n\nПредлагаю обсудить, пригодится ли вашей компании товар «{product}». '
+                    f'Повод для обращения — опубликованные сведения о вашей деятельности:\n{facts}'
+                    '\n\nЕсли предложение актуально, готов обсудить детали.')
+            if card['signature'].strip():
+                body += '\n\n' + card['signature'].strip()
+            save_offer(self.store, self.offer['id'], subject, body, self.recipient,
+                       source_ids=json.dumps(list(dict.fromkeys(source_ids))),
+                       reason='Черновик из сохранённых фактов без ИИ.')
+        except ValueError as exc:
+            self.notice.setText(str(exc))
+            return
+        self.loaded(self.store.one('SELECT * FROM offers WHERE id=?', (self.offer['id'],)))
+        self.notice.setText('Черновик из сохранённых фактов без ИИ. Проверьте текст перед отправкой.')
+        self.local_draft_button.hide()
 
     def load_offer(self):
         row = self.store.one('SELECT * FROM offers WHERE product_id=? AND company_id=?', (self.product_id, self.company_id))
@@ -723,9 +817,10 @@ class OfferDialog(QDialog):
         elif not self.window.secrets.get('gigachat_key'):
             self.open_manual_draft()
             self.notice.setText('Пустой черновик создан. Заполните тему и текст вручную; для УТП из источников подключите GigaChat.')
+            self.local_draft_button.setVisible(callable(getattr(self.window.ai, '_card', None)))
         else:
             self.set_busy(True)
-            self.window.submit(lambda emit: self.window.ai.generate_offer(self.product_id, self.company_id), self.loaded,
+            self.window.submit(lambda emit: self.generate_from_evidence(), self.loaded,
                                owner=self, failed=self.generation_error, busy_message='GigaChat составляет коммерческое предложение',
                                company_id=self.company_id)
 
@@ -751,8 +846,11 @@ class OfferDialog(QDialog):
             self.recipient_choice.setCurrentIndex(index)
             self.recipient = self.recipient_choice.currentData() or ''
         self.set_busy(False)
+        self.local_draft_button.hide()
         notice_tone(self.notice, 'info')
         self.notice.setText('Проверьте текст. Отправка — только после подтверждения.')
+        if row.get('reason') == 'Черновик из сохранённых фактов без ИИ.':
+            self.notice.setText('Черновик из сохранённых фактов без ИИ. Проверьте текст перед отправкой.')
         if self.delivery_locked():
             self.notice.setText('Письмо уже отправлено или его отправка проверяется. Текст доступен для просмотра.')
             if self._missing_recipient:
@@ -782,6 +880,7 @@ class OfferDialog(QDialog):
         self.set_busy(False)
         notice_tone(self.notice, 'error')
         self.notice.setText(message + ' Черновик можно заполнить или исправить вручную.')
+        self.local_draft_button.setVisible(not self.delivery_locked() and callable(getattr(self.window.ai, '_card', None)))
         self.settings_button.setVisible('ключ' in message.casefold() or 'подключ' in message.casefold() or 'квот' in message.casefold())
 
     def regenerate_offer(self):
@@ -792,7 +891,7 @@ class OfferDialog(QDialog):
         self.set_busy(True)
         # Explicit regeneration never silently overwrites an approved or edited offer.
         def task(emit):
-            return self.window.ai.generate_offer(self.product_id, self.company_id, force=True)
+            return self.generate_from_evidence(force=True)
         self.window.submit(task, self.loaded, owner=self, failed=self.generation_error,
                            busy_message='GigaChat составляет коммерческое предложение', company_id=self.company_id)
 
@@ -836,30 +935,38 @@ class OfferDialog(QDialog):
         if not self.subject.text().strip() or not self.body.toPlainText().strip():
             self.notice.setText('Заполните тему и текст письма перед отправкой.')
             return
-        permission = self.store.one('SELECT id FROM permissions WHERE company_id=? AND lower(email)=lower(?) AND basis<>\'\' AND evidence<>\'\' LIMIT 1', (self.company_id, self.recipient))
+        permission = contact_permission(self.store, self.company_id, self.recipient)
         if self.store.one('SELECT email FROM opt_out WHERE lower(email)=lower(?)', (self.recipient,)):
             self.notice.setText('Отправка заблокирована: для этого адреса сохранён запрет на письма.')
-            self.permission_button.hide()
+            self.update_permission_panel(available=False)
             return
         if not permission:
-            self.notice.setText('В карточке компании укажите основание и подтверждение разрешения на контакт.')
-            self.permission_button.show()
-            return
-        self.permission_button.hide()
+            self.update_permission_panel()
+            if not self.permission_basis.text().strip() or not self.permission_evidence.text().strip():
+                self.notice.setText('Укажите основание и подтверждение разрешения на контакт для этого адреса.')
+                self.permission_basis.setFocus()
+                return
+        selected_recipient = self.recipient
         if not self.save():
             return
         footer = offer_delivery_body('').strip()
-        message = f'Адресат: {self.recipient}\nВ конец письма будет добавлено: «{footer}»'
+        message = f'Адресат: {selected_recipient}\nВ конец письма будет добавлено: «{footer}»'
+        if not permission:
+            message += '\nУказанное основание и подтверждение будут сохранены для этого адреса.'
         if self.update_numeric_warnings():
             message += '\n' + self.numeric_notice.text()
         if not confirm(self, 'Отправить письмо?', message, 'Отправить'):
+            return
+        if selected_recipient != self.recipient:
+            return
+        if not permission and not self.save_permission():
             return
         if not self.save(approved=True):
             return
         expected = {'subject': self.subject.text().strip(), 'body': self.body.toPlainText().strip(),
                     'recipient': self.recipient,
                     'sender': self.store.one('SELECT email FROM mail_accounts WHERE id=1')['email']}
-        selected_recipient, offer_id = self.recipient, self.offer['id']
+        offer_id = self.offer['id']
         self.set_busy(True)
         self.notice.setText('Отправляем письмо. При неизвестном результате повторная отправка автоматически не выполняется.')
         self.window.mail_cancel.clear()

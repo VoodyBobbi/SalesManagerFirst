@@ -89,7 +89,7 @@ def test_equipment_bundle_budget_is_not_server_purchase_volume(service):
 ])
 def test_prices_declines_and_forecasts_never_become_positive_sales(service, text):
     ingest(service, text)
-    assert service.store.query('SELECT * FROM market_observations') == []
+    assert service.store.query("SELECT * FROM market_observations WHERE metric!='demand_decline'") == []
     assert service.market_ranking(['Россия'])['rows'] == []
 
 

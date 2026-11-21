@@ -435,6 +435,11 @@ class Window(QMainWindow):
             name.setFont(font)
             name.setToolTip('Открыть компании для товара «' + row['name'] + '»')
             basis = row.get('basis') or 'Подтверждённый спрос'
+            trend = row.get('trend')
+            if trend:
+                direction = {'rising': 'рост', 'falling': 'снижение', 'stable': 'устойчивый спрос',
+                             'emerging': 'новая тенденция', 'unclear': 'динамика неясна'}.get(trend['direction'], '')
+                basis += f'\nОценка GigaChat · {direction}. {trend["reason"]}'
             percent = row.get('demand_percent')
             evidence = QTableWidgetItem(basis if percent is None else f'{percent:.1f}%'.replace('.0%', '%').replace('.', ','))
             evidence.setToolTip(basis + ('\nНет сопоставимых показателей для расчёта процента.' if percent is None else
@@ -459,7 +464,9 @@ class Window(QMainWindow):
                 return
             product_id = self.market_rows[row]['id']
         countries = list(self.countries)
-        self.submit(lambda emit: market_evidence(self.store, product_id, countries),
+        review = next((row.get('trend') for row in self.market_rows if row['id'] == product_id), None)
+        self.submit(lambda emit: (market_evidence(self.store, product_id, countries, review=review) if review else
+                                 market_evidence(self.store, product_id, countries)),
                     lambda sources: SourcesDialog(sources, self).exec() if countries == self.countries else None)
 
     def show_import_statistics(self):
@@ -781,7 +788,7 @@ class Window(QMainWindow):
         self.country_button.setEnabled(False)
         for check in self.source_checks.values():
             check.setEnabled(False)
-        def operation(emit):
+        def execute(emit):
             if kind == 'market':
                 if run_id is not None and hasattr(self.research, 'resume_market'):
                     return self.research.resume_market(run_id, countries, emit, token)
@@ -789,6 +796,12 @@ class Window(QMainWindow):
             if run_id is not None:
                 return self.research.resume_companies(run_id, product_id, countries, emit, token)
             return self.research.find_companies(product_id, countries, emit, token, manual_url=manual_url)
+        def operation(emit):
+            recovery_mode = getattr(type(self.research), 'automatic_recovery', None)
+            if recovery and recovery_mode is not None:
+                with self.research.automatic_recovery():
+                    return execute(emit)
+            return execute(emit)
         def failed(message):
             try:
                 self.store.audit('research.failed', str(message)[:1000])
@@ -930,11 +943,12 @@ class Window(QMainWindow):
         """Recover saved work one run at a time, with no user queue controls."""
         if self._closing or not self._auto_recovery_enabled or not hasattr(self.research, 'research_market'):
             return
-        if self._foreground_worker is not None or self.search_check_busy or self.mail_busy:
+        if self._foreground_worker is not None or self.search_check_busy:
             self.recovery_timer.start(1000)
             return
         runs = self.store.query("""SELECT * FROM job_runs WHERE status IN
             ('paused','failed','running','interrupted','complete_partial')
+            AND reason!='pass_limit'
             AND (status!='complete_partial' OR EXISTS(SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id AND q.status!='done'))
             AND (kind NOT LIKE 'manual:%' OR EXISTS(SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id))
             ORDER BY id""")
@@ -957,7 +971,7 @@ class Window(QMainWindow):
             elif run['product_id']:
                 self.open_product(run['product_id'])
                 self.start_research('companies', run_id=run['id'], manual_resume=run['kind'].startswith('manual:'), recovery=True)
-            self.guide('Восстанавливаем сохранённый поиск. Может использовать сеть и квоты включённых источников.')
+            self.guide('Восстанавливаем сохранённый поиск. Используются доступные бесплатные источники.')
             return
         self.start_maintenance()
 
@@ -999,6 +1013,9 @@ class Window(QMainWindow):
         self.ai_auto_assess = QCheckBox('Автоматически оценивать компании')
         self.ai_auto_assess.setChecked(self.store.get_setting('ai.auto_assess', True))
         self.ai_auto_assess.setToolTip('Если локальных фактов недостаточно, GigaChat может использовать токены для оценки.')
+        self.ai_market_review = QCheckBox('Сопоставлять факты рынка в GigaChat')
+        self.ai_market_review.setChecked(self.store.get_setting('ai.market_review', True))
+        self.ai_market_review.setToolTip('После поиска отправляется компактный набор подтверждённых фактов. Используется лимит токенов.')
         self.ai_test = button('Проверить', self.test_ai)
         self.ai_reconcile = button('Сверить расход', self.reconcile_ai_usage)
         for title, widget in [('Ключ', self.giga_key), ('Доступ', self.ai_scope), ('Модель', self.ai_model), ('Лимит токенов', self.ai_limit)]:
@@ -1006,6 +1023,7 @@ class Window(QMainWindow):
         form.addRow(self.ai_status)
         form.addRow(self.ai_budget_status)
         form.addRow(self.ai_auto_assess)
+        form.addRow(self.ai_market_review)
         form.addRow(self.ai_test)
         form.addRow(self.ai_reconcile)
         grid.addWidget(ai_group, 0, 0)
@@ -1258,6 +1276,7 @@ class Window(QMainWindow):
                 'ai.scope': self.ai_scope.currentText(), 'ai.model': self.ai_model.currentText(),
                 'ai.token_limit': self.ai_limit.value(),
                 'ai.auto_assess': self.ai_auto_assess.isChecked(),
+                'ai.market_review': self.ai_market_review.isChecked(),
                 'research.auto_recovery': self.auto_recovery.isChecked(),
                 'search.exa_enabled': self.exa_enabled.isChecked(),
                 'search.firecrawl_enabled': self.fire_enabled.isChecked(),
@@ -1397,6 +1416,13 @@ class Window(QMainWindow):
         unconfirmed = max(0, int(self.store.get_setting('ai.unconfirmed_tokens', 0) or 0))
         limit = int(self.store.get_setting('ai.token_limit', 30000))
         self.ai_budget_status.setText(f'Остаток локального лимита: {max(0, limit - used - unconfirmed)} из {limit} токенов')
+        if callable(getattr(type(self.ai), 'usage_by_operation', None)):
+            by_operation = self.ai.usage_by_operation()
+            labels = {'market_review': 'Спрос', 'buyer_plan': 'План поиска', 'fit': 'Оценка компаний',
+                      'fit_batch': 'Пакетная оценка компаний', 'offer': 'УТП'}
+            lines = [f'{labels[op]} · {data["tokens"]} токенов / {data["requests"]} запросов'
+                     for op, data in by_operation.items() if op in labels]
+            self.ai_budget_status.setToolTip('\n'.join(lines))
 
     def update_search_usage(self):
         self.search_usage_timer.stop()
@@ -1550,13 +1576,13 @@ class Window(QMainWindow):
     def sync_startup_mail(self):
         if self._closing:
             return
-        if self._foreground_worker is not None or self.mail_busy:
+        if (self._foreground_worker is not None and self.research_cancel is None) or self.mail_busy:
             self.startup_mail_timer.start(1000)
             return
         self.sync_mail()
 
     def sync_mail(self, manual=False):
-        if self._foreground_worker is not None:
+        if self._foreground_worker is not None and (manual or self.research_cancel is None):
             return
         if self._closing or self.mail_busy:
             if manual and not self._closing:

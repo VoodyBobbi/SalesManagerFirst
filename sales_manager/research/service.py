@@ -6,12 +6,13 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 from .extraction import (domain_of, emails_in, is_directory, is_marketplace, legal_id_roles,
                          marketplace_seller_hint, parse_page, phone_normalize, external_links, sitemap_links)
-from .normalization import (CATEGORIES, COUNTRIES, buyer_segments, clean_text,
+from .normalization import (CATEGORIES, COUNTRIES, PRODUCTS, buyer_segments, clean_text,
                             company_identity, company_identity_key, matches_product, normalize_product,
                             organization_key, product_candidates)
 from sales_manager.core.contacts import email_purpose
@@ -26,7 +27,8 @@ from .registry import ADAPTERS, market_source_names
 from .reporting import market_summary
 from .access import credential_hash, verify_free_access, free_access_valid
 from .market import SIGNAL, normalize_search_date
-from .market import (article_text, extract_observations, market_publication_possible,
+from .market import (article_text, extract_observations, market_publication_possible, market_declines,
+                     market_assessment_facts, market_assessment_key,
                      market_ranking, measurement_basis, current_market_fact, market_fact_clause, SENTENCE_BOUNDARY)
 from sales_manager.core.company_listing import visible_companies
 
@@ -38,6 +40,10 @@ def _key(prefix, payload):
     return prefix + hashlib.sha256(raw.encode()).hexdigest()
 
 class Paused(RuntimeError):
+    pass
+
+
+class MarketPassLimit(Paused):
     pass
 
 
@@ -76,7 +82,26 @@ class ResearchService:
         self._force_refresh = False
         self._responded = set()
         self._unavailable = set()
+        self._operation = threading.local()
+        self._market_deadline = None
         self.fetcher.cancel_check = self._check_cancelled
+
+    @contextmanager
+    def automatic_recovery(self):
+        self._operation.recovery = True
+        try:
+            yield
+        finally:
+            self._operation.recovery = False
+
+    def _semantic_service(self, setting):
+        if (getattr(self._operation, 'recovery', False)
+                or not self.store.get_setting(setting, True) or not self.secrets.get('gigachat_key')):
+            return None
+        if not getattr(self, 'ai', None):
+            from sales_manager.ai import AIService
+            self.ai = AIService(self.store, self.secrets)
+        return self.ai
 
     def _cache(self, key):
         row = self.store.one('SELECT value FROM cache WHERE key=? AND expires_at>?', (key, time.time()))
@@ -89,6 +114,8 @@ class ResearchService:
     def _check_cancelled(self):
         if self._cancel.is_set():
             raise Paused('Исследование прервано. Незавершённая работа сохранена.')
+        if self._market_deadline is not None and time.monotonic() >= self._market_deadline:
+            raise MarketPassLimit('Достигнут предел времени прохода. Найденные данные и очередь сохранены.')
 
     def _checkpoint(self):
         with self._request_lock:
@@ -103,6 +130,8 @@ class ResearchService:
     def _take_request(self):
         with self._request_lock:
             self._checkpoint()
+            if self._market_deadline is not None and self._requests >= 800:
+                raise MarketPassLimit('Достигнут предел запросов за проход. Найденные данные и очередь сохранены.')
             self._requests += 1
 
     def _market_page_batch(self, run_id, rows, emit):
@@ -574,7 +603,48 @@ class ResearchService:
                                   'query': f'{product_name} {segment} официальный сайт контакты {country}', 'country': country})
             if 'gdelt' in providers:
                 tasks.append({'phase': 'search', 'provider': 'gdelt', 'query': f'{product_name} компании {country}', 'country': country})
+        if route and normalize_product(product_name) not in PRODUCTS:
+            tasks.insert(0, {'phase': 'buyer_profile', 'product': product_name, 'countries': countries})
         return tasks
+
+    def _prepare_buyer_queries(self, run_id, product_id, task, providers, blocked, emit):
+        product = task['product']
+        countries = task['countries']
+        route = [provider for provider in self._web_route(providers) if provider not in blocked]
+        if not route:
+            return
+        evidence = self.store.query('''SELECT source_id,excerpt FROM market_observations
+            WHERE product_id=? AND metric!='demand_decline' ORDER BY published_at DESC,id DESC LIMIT 5''', (product_id,))
+        if not evidence or not buyer_segments(product, evidence=[row['excerpt'] for row in evidence], technical_only=True):
+            for name in route[:2]:
+                try:
+                    results = self._search(name, providers[name], f'{product} назначение отрасли применение', countries[0], limit=4)
+                except ProviderError:
+                    continue
+                for result in results:
+                    snippet = ' '.join((result.title + '. ' + result.snippet).split())[:420]
+                    if not matches_product(product, snippet):
+                        continue
+                    try:
+                        url = validate_url(result.url)
+                    except FetchError:
+                        continue
+                    sid = self.store.put_source(url, result.title, snippet)
+                    if not any(row['source_id'] == sid for row in evidence):
+                        evidence.append({'source_id': sid, 'excerpt': snippet})
+                if len(evidence) >= 3:
+                    break
+        segments = buyer_segments(product, evidence=[row['excerpt'] for row in evidence], technical_only=True)
+        if not segments and evidence and (ai := self._semantic_service('ai.auto_assess')):
+            self._check_cancelled()
+            segments = ai.review_buyer_segments(product, evidence)
+        for country in countries:
+            for segment in segments[:5]:
+                for name in route:
+                    self._enqueue(run_id, {'phase': 'search', 'provider': name,
+                        'query': f'{product} {segment} официальный сайт контакты {country}', 'country': country})
+        if segments:
+            emit('Уточнены направления применения товара для поиска компаний.')
 
     def _saved_run(self, kind, product_id, countries):
         return self.store.one("SELECT id FROM job_runs WHERE kind=? AND product_id IS ? AND countries=? AND status IN ('paused','interrupted','failed','running','complete_partial') AND (status!='complete_partial' OR EXISTS(SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id AND q.status!='done')) ORDER BY id DESC LIMIT 1",
@@ -600,9 +670,7 @@ class ResearchService:
             planned = [row['provider'] for row in self.store.query(
                 "SELECT DISTINCT json_extract(payload,'$.provider') AS provider FROM job_queue "
                 "WHERE run_id=? AND json_extract(payload,'$.followup')=1", (run_id,))]
-        rows = market_ranking(self.store, countries, limit=10)['rows']
-        if len(rows) >= 10:
-            return False
+        rows = market_ranking(self.store, countries, limit=200)['rows']
         represented = {normalize_product(row['name']) for row in rows}
         sources = [name for name in providers if name not in blocked and name not in planned
                    and name in self._web_route(providers) + ['gdelt']]
@@ -611,7 +679,7 @@ class ResearchService:
             missing = [good for good in goods if good not in represented]
             if not missing or any(good in represented for good in goods):
                 continue
-            for country in countries:
+            for country in countries[:3]:
                 for source in sources:
                     if source == 'tavily' and country != countries[0]:
                         continue
@@ -633,11 +701,35 @@ class ResearchService:
                         'country': '' if source == 'tavily' else country, 'market': True, 'followup': True,
                         'selected_countries': countries})
                     added = True
+        # A supported but uncommon product may warrant its own evidence query.
+        # One sweep per provider keeps this from becoming recursive discovery.
+        emerging = [row['name'] for row in rows if normalize_product(row['name']) not in PRODUCTS][:4]
+        for source in sources:
+            if source not in self._web_route(providers):
+                continue
+            geography = ' OR '.join('"' + item + '"' for item in countries)
+            for product in emerging:
+                self._enqueue(run_id, {'phase': 'search', 'provider': source,
+                    'query': f'"{product}" продажи закупки спрос статистика ({geography})',
+                    'country': '', 'market': True, 'followup': True, 'selected_countries': countries})
+                added = True
         # Commit marker after enqueueing. A crash before it is harmless because
         # the durable task identity prevents duplicates.
         if sources:
             self.store.set_setting(marker, planned + sources)
         return added
+
+    def _review_market(self, countries, emit):
+        ai = self._semantic_service('ai.market_review')
+        if ai is None:
+            return
+        facts = market_assessment_facts(self.store, countries)
+        if facts:
+            self._check_cancelled()
+            emit('GigaChat сопоставляет сохранённые факты рынка.')
+            reviews = ai.review_market(facts)
+            if reviews:
+                self._put_cache(market_assessment_key(countries), dict(facts=facts, reviews=reviews), ttl=7 * 86400)
 
     def _run(self, kind, product_id, countries, tasks, providers, emit, cancel, run_id=None):
         if not self._lock.acquire(blocking=False):
@@ -668,6 +760,7 @@ class ResearchService:
                             self._enqueue(run_id, task, connection=db)
             self._active_run_id = run_id
             self._active_kind = kind
+            self._market_deadline = time.monotonic() + 300 if kind == 'market' else None
             self._responded.update(row['provider'] for row in self.store.query(
                 'SELECT provider FROM job_source_responses WHERE run_id=?', (run_id,)))
             self.store.execute("UPDATE job_runs SET status='running',reason='',message='',updated_at=? WHERE id=?", (now(), run_id))
@@ -701,7 +794,8 @@ class ResearchService:
                         row['_payload'] = json.loads(row['payload'])
                         loaded_id = max(loaded_id, row['id'])
                     pending.extend(incoming)
-                    pending.sort(key=lambda row: (row['_payload'].get('phase') not in ('company', 'market_page'), row['id']))
+                    priority = {'buyer_profile': 0, 'company': 1, 'market_page': 1, 'fit_review': 3}
+                    pending.sort(key=lambda row: (priority.get(row['_payload']['phase'], 2), row['id']))
                     # Retire unavailable source work in this research. Failed tasks
                     # remain in history, never masquerading as successful responses.
                     retired = [row for row in pending if row['_payload'].get('provider') in blocked]
@@ -714,16 +808,30 @@ class ResearchService:
                     if not rows:
                         if kind == 'market' and self._market_followups(run_id, countries, providers, blocked):
                             continue
+                        if kind == 'market':
+                            self._review_market(countries, emit)
+                            self._check_cancelled()
                         break
                     todo = rows[0]
                     # Round-robin coverage: each adapter gets an initial turn before
                     # a large feed's page queue consumes subsequent batches.
                     for candidate in rows:
                         data = candidate['_payload']
-                        if data.get('phase') == 'search' and data.get('provider') not in self._attempted_sources:
+                        if (todo['_payload']['phase'] != 'buyer_profile' and data.get('phase') == 'search'
+                                and data.get('provider') not in self._attempted_sources):
                             todo = candidate
                             break
                     payload = todo['_payload']
+                    if payload['phase'] == 'fit_review':
+                        batch = [row for row in rows if row['_payload']['phase'] == 'fit_review'][:4]
+                        if (ai := self._semantic_service('ai.auto_assess')) is not None:
+                            emit('GigaChat оценивает неоднозначные компании одним запросом.')
+                            ai.assess_fit_batch([(product_id, row['_payload']['company_id']) for row in batch])
+                        for row in batch:
+                            self.store.execute("UPDATE job_queue SET status='done',error='' WHERE id=?", (row['id'],))
+                        completed_ids = {row['id'] for row in batch}
+                        pending = [row for row in pending if row['id'] not in completed_ids]
+                        continue
                     if payload.get('phase') == 'market_page':
                         completed = self._market_page_batch(run_id, rows, emit)
                         if completed:
@@ -773,7 +881,8 @@ class ResearchService:
                         self.store.execute("UPDATE job_queue SET status='done',payload=?,error=? WHERE id=?",
                             (json.dumps(payload, ensure_ascii=False), 'Часть RSS-лент недоступна' if payload.get('partial') else '', todo['id']))
             except Paused as exc:
-                status, reason = 'interrupted', 'user' if self._cancel.is_set() else 'interrupted'
+                status, reason = 'interrupted', ('pass_limit' if isinstance(exc, MarketPassLimit)
+                                                 else 'user' if self._cancel.is_set() else 'interrupted')
                 self.store.execute("UPDATE job_queue SET status='pending' WHERE run_id=? AND status='running'", (run_id,))
                 emit(str(exc))
             except BaseException as exc:
@@ -801,6 +910,7 @@ class ResearchService:
             return response
         finally:
             self._active_run_id = None
+            self._market_deadline = None
             self._lock.release()
 
     def _source_responded(self, name):
@@ -834,7 +944,9 @@ class ResearchService:
                 (run_id, task_key, json.dumps(payload, ensure_ascii=False), 'pending'))
 
     def _handle(self, run_id, product_id, task, providers, emit, blocked=None):
-        if task['phase'] == 'search':
+        if task['phase'] == 'buyer_profile':
+            self._prepare_buyer_queries(run_id, product_id, task, providers, blocked or set(), emit)
+        elif task['phase'] == 'search':
             if task.get('market'):
                 # Older persisted plans included the retired fixed date filter.
                 task['query'] = task['query'].removesuffix(' (2025 OR 2026)')
@@ -908,7 +1020,10 @@ class ResearchService:
                     # Give likely reports the first slots while keeping every eligible article.
                     date = datetime.now(timezone.utc)
                     results = [r for r in results if market_publication_possible(normalize_search_date(r.published_at, date), date)]
-                    results.sort(key=lambda r: bool(SIGNAL.search(r.title + ' ' + r.snippet)), reverse=True)
+                    def relevance(result):
+                        summary = result.title + ' ' + result.snippet
+                        return (bool(SIGNAL.search(summary)), bool(product_candidates(summary)))
+                    results.sort(key=relevance, reverse=True)
                     for result in results:
                         result.metadata.setdefault('provider', 'rss')
                 else:
@@ -1003,7 +1118,7 @@ class ResearchService:
 
     def _page(self, url, country):
         url = validate_url(url)
-        key = _key('page:v11:', [url, country])
+        key = _key('page:v12:', [url, country])
         cached = None if self._force_refresh else self._cache(key)
         if cached is not None:
             if cached.get('error'):
@@ -1027,6 +1142,7 @@ class ResearchService:
     def _market_evidence(self, result, emit):
         text = result.title + '. ' + result.snippet
         source_id = None
+        structured_names = []
         if not self._market_candidate(result):
             return
         as_of = datetime.now(timezone.utc)
@@ -1038,12 +1154,13 @@ class ResearchService:
                 if not market_publication_possible(published_at, as_of):
                     return
                 text = result.title + '. ' + (page.get('market_text') or result.snippet)
+                structured_names = [record['name'] for record in page.get('products', ())]
                 # Market validation must use the same article-only evidence as
                 # extraction. Site menus mention unrelated countries/products.
                 source_id = self.store.put_source(page.get('url', result.url), result.title, text, published_at)
             except FetchError:
                 pass
-        candidates = product_candidates(text)
+        candidates = product_candidates(text, structured_names=structured_names)
         structured_product = result.metadata.get('product')
         if structured_product and matches_product(normalize_product(structured_product), text):
             candidates = [normalize_product(structured_product)]
@@ -1052,6 +1169,7 @@ class ResearchService:
         for product in candidates:
             observations = extract_observations(product, text, result.country, published_at, result.metadata,
                                                 title=result.title)
+            observations.extend(market_declines(product, text, published_at, title=result.title))
             selected = result.metadata.get('selected_countries')
             if selected:
                 observations = [item for item in observations if item['country'] in selected]
@@ -1073,6 +1191,8 @@ class ResearchService:
                 self.store.execute('''INSERT OR IGNORE INTO market_observation_sources
                     (observation_id,source_id,excerpt,published_at) VALUES(?,?,?,?)''',
                     (observation['id'], source_id, item['excerpt'], item['published_at']))
+                if item['metric'] == 'demand_decline':
+                    continue
                 description = measurement_basis(item) if item['measured'] else 'Публичный сигнал: ' + item['excerpt']
                 # Keep source links for the existing source dialog; score no longer ranks demand.
                 self.store.execute('''INSERT OR IGNORE INTO market_signals
@@ -1091,7 +1211,70 @@ class ResearchService:
                     or product_candidates(summary) or SIGNAL.search(summary))
 
     def market_ranking(self, countries, limit=10):
-        return market_ranking(self.store, countries, limit)
+        return market_ranking(self.store, countries, limit, assessment=True)
+
+    def refresh_offer_evidence(self, product_id, company_id):
+        """Refresh cited public pages with unchanged evidence and an identified owner."""
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            card = self.store.one('''SELECT f.source_ids,f.activity_profile,f.fit_key,f.reason,c.domain,
+                c.name,c.branch_name,c.country FROM company_fit f JOIN companies c ON c.id=f.company_id
+                WHERE f.product_id=? AND f.company_id=? AND f.status='FIT' ''', (product_id, company_id))
+            if not card or not card['domain'] or card['branch_name']:
+                return
+            ids = json.loads(card['source_ids'])
+            profile = json.loads(card['activity_profile'] or '{}')
+            activities = profile.get('activities', [])
+            quotes = {}
+            for activity in activities:
+                if activity.get('source_id') in ids and activity.get('quote'):
+                    quotes.setdefault(activity['source_id'], []).append(activity['quote'])
+            if not quotes:
+                return
+            cutoff = time.time() - 86400
+            fetcher = SafeFetcher()
+            replacements = {}
+            attempted = 0
+            for sid, required in quotes.items():
+                source = self.store.one('SELECT * FROM sources WHERE id=?', (sid,))
+                if not source or domain_of(source['url']) != card['domain'] or is_directory(source['url']):
+                    continue
+                try:
+                    if datetime.fromisoformat(source['fetched_at']).timestamp() >= cutoff:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                attempted += 1
+                if attempted > 2:
+                    break
+                try:
+                    raw = fetcher.fetch(source['url'])
+                except FetchError:
+                    continue
+                page = parse_page(raw.text, raw.url, card['country'])
+                if domain_of(raw.url) != card['domain'] or company_identity(page['name']) != company_identity(card['name']):
+                    continue
+                refreshed = page.get('organization_text') or page['text']
+                if (saved := re.search(r' Основание: «(.+?)»\s*$', card['reason'], re.S)) and saved[1] in source['text']:
+                    required = required + [saved[1]]
+                if not all(clean_text(quote) in clean_text(refreshed) for quote in required):
+                    continue
+                new_id = self.store.put_source(raw.url, page['title'], refreshed, page['published_at'])
+                self.store.execute('UPDATE sources SET fetched_at=? WHERE id=?', (now(), new_id))
+                replacements[sid] = new_id
+            if replacements:
+                for activity in activities:
+                    if activity.get('source_id') in replacements:
+                        activity['source_id'] = replacements[activity['source_id']]
+                self.store.execute('''UPDATE company_fit SET source_ids=?,activity_profile=?
+                    WHERE product_id=? AND company_id=? AND status='FIT' AND fit_key=? AND reason=?
+                    AND source_ids=? AND activity_profile=?''',
+                    (json.dumps(list(dict.fromkeys(replacements.get(sid, sid) for sid in ids))),
+                     json.dumps(profile, ensure_ascii=False), product_id, company_id,
+                     card['fit_key'], card['reason'], card['source_ids'], card['activity_profile']))
+        finally:
+            self._lock.release()
 
     def _same_ai_evidence(self, product_name, existing, pages, metadata, country):
         """Keep accepted AI reasoning only while its cited evidence is still current."""
@@ -1348,15 +1531,18 @@ class ResearchService:
                                    ('contact_retired', json.dumps(dict(old), ensure_ascii=False), now()))
                         db.execute('DELETE FROM company_contacts WHERE id=?', (old['id'],))
         if (not manual_decision and status == 'INSUFFICIENT_EVIDENCE' and potential and contacts
-                and profile.get('activities') and self.store.get_setting('ai.auto_assess', True)
-                and self.secrets.get('gigachat_key')):
-            if not getattr(self, 'ai', None):
-                from sales_manager.ai import AIService
-                self.ai = AIService(self.store, self.secrets)
+                and profile.get('activities') and (ai := self._semantic_service('ai.auto_assess'))):
+            run_id = getattr(self, '_active_run_id', None)
+            if run_id and callable(getattr(type(ai), 'assess_fit_batch', None)):
+                planned = self.store.one("SELECT COUNT(*) AS n FROM job_queue WHERE run_id=? AND json_extract(payload,'$.phase')='fit_review'", (run_id,))
+                if planned['n'] < 12:
+                    self._enqueue(run_id, {'phase': 'fit_review', 'company_id': company_id})
+                emit(f'{name}: кандидат сохранён для проверки применимости.')
+                return
             self._check_cancelled()
             try:
                 emit('GigaChat оценивает применимость товара · расход токенов учитывается.')
-                self.ai.assess_fit(product_id, company_id)
+                ai.assess_fit(product_id, company_id)
                 revised = self.store.one('SELECT status,reason FROM company_fit WHERE product_id=? AND company_id=?', (product_id, company_id))
                 status, reason = revised['status'], revised['reason']
             except (ValueError, RuntimeError):

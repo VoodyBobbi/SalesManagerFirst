@@ -216,6 +216,8 @@ class GDELTProvider:
     # https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/
     TOPICS = {
         'электроника': 'electronics OR smartphones OR laptops',
+        'потребительская электроника и гаджеты': 'electronics OR smartphones OR laptops',
+        'серверное, сетевое и it-оборудование': 'servers OR networking OR "data storage"',
         'бытовая техника': 'appliances OR refrigerators OR "vacuum cleaners"',
         'электрика и освещение': 'lighting OR cables',
         'строительные материалы': 'cement OR bricks OR insulation',
