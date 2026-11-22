@@ -232,6 +232,15 @@ def _evidence_blocks(soup):
                 kind, value = 'email', unquote(href[7:].split('?')[0])
             elif href.lower().startswith('tel:'):
                 kind, value = 'phone', href[4:]
+        if not value and getattr(node, 'attrs', None):
+            prop = str(node.get('itemprop') or node.get('property') or node.get('name') or '').casefold()
+            scope = node.find_parent(attrs={'itemscope': True})
+            permitted = not scope or re.search(r'(?:Organization|Business|Store|ContactPoint|Restaurant|Hotel)\b',
+                                                str(scope.get('itemtype', '')))
+            if permitted and prop in ('email', 'telephone', 'business:contact_data:email',
+                                      'business:contact_data:phone_number'):
+                kind = 'email' if prop.endswith('email') else 'phone'
+                value = str(node.get('content') or node.get('href') or '').removeprefix('mailto:').removeprefix('tel:')
         if value:
             block = node.find_parent(EVIDENCE_BLOCKS)
             parts = blocks.setdefault(id(block), (block, []))[1]
@@ -384,6 +393,109 @@ def _record_urls(values, url):
             continue
 
 
+def _microdata_organizations(soup):
+    """Read organization scopes without borrowing properties from nested entities."""
+    records = []
+    for scope in soup.find_all(attrs={'itemscope': True}, limit=80):
+        kind = re.split(r'[/#]', str(scope.get('itemtype', '')))[-1]
+        if not (kind in ('Organization', 'Corporation', 'LocalBusiness', 'Restaurant', 'Hotel', 'CafeOrCoffeeShop')
+                or kind.endswith(('Store', 'Business', 'Organization'))):
+            continue
+        entry = {'@type': kind}
+        for field in scope.find_all(attrs={'itemprop': True}, limit=120):
+            if field.find_parent(attrs={'itemscope': True}) is not scope:
+                continue
+            prop = str(field['itemprop'])
+            if prop in ('name', 'email', 'telephone', 'url', 'description', 'address'):
+                value = str(field.get('content') or field.get('href') or field.get_text(' ', strip=True))
+                entry.setdefault(prop, []).append(value)
+        for prop in ('name', 'url', 'description', 'address'):
+            if prop in entry:
+                entry[prop] = entry[prop][0]
+        parent = scope.find_parent(attrs={'itemscope': True})
+        parent_name = ''
+        if parent and scope.get('itemprop') in ('department', 'subOrganization', 'location'):
+            label = parent.find(attrs={'itemprop': 'name'})
+            if label:
+                parent_name = str(label.get('content') or label.get_text(' ', strip=True))
+        records.append((entry, parent_name))
+    return records
+
+
+def _hydrated_organizations(soup, url, page_name):
+    """Read bounded JSON state, never execute scripts or collect arbitrary user data."""
+    if is_directory(url):
+        return []
+    pending, records = [], []
+    wrappers = {'props', 'pageProps', 'data', 'state', 'initialState', 'page', 'site', 'settings', 'global'}
+    owners = {'company', 'organization', 'organisation', 'contact', 'contacts', 'contactInfo'}
+    children = {'branches', 'departments', 'locations', 'department', 'subOrganization'}
+    for tag in soup.find_all('script', limit=60):
+        text = tag.string or tag.get_text()
+        if not text or len(text) > 512000:
+            continue
+        if tag.get('type') != 'application/json' and tag.get('id') not in ('__NEXT_DATA__', '__INITIAL_STATE__'):
+            match = re.fullmatch(r'\s*(?:window\.)?__(?:INITIAL_STATE|PRELOADED_STATE)__\s*=\s*([\s\S]+?)\s*;?\s*', text)
+            if not match:
+                continue
+            text = match[1].rstrip(';').strip()
+        try:
+            pending.append((json.loads(text), '', '', 0))
+        except (ValueError, TypeError, RecursionError):
+            continue
+    for index in range(200):
+        if index >= len(pending):
+            break
+        entry, key, parent, depth = pending[index]
+        if depth > 8:
+            continue
+        if isinstance(entry, list):
+            pending.extend((value, key, parent, depth + 1) for value in entry[:30] if isinstance(value, dict))
+            continue
+        if not isinstance(entry, dict):
+            continue
+        name = _record_text(entry.get('name') or entry.get('companyName'))
+        website = _record_text(entry.get('url') or entry.get('website'))
+        if website:
+            website = next(_record_urls([website], url), '')
+            if not website:
+                continue
+        emails = [value for field in ('email', 'emails') for value in _record_values(entry.get(field)) if isinstance(value, str)]
+        has_local_email = any(domain_of('https://' + email.rsplit('@', 1)[-1]) == domain_of(url)
+                              for value in emails for email in emails_in(value))
+        local_url = bool(website and domain_of(urljoin(url, website)) == domain_of(url))
+        if key in children and website and not local_url:
+            continue
+        matching_name = bool(name and name.casefold() == page_name.casefold())
+        branch = (key in children and bool(parent) and bool(name or entry.get('address'))
+                  and (not website or local_url))
+        unnamed_contact = has_local_email and not website and (not name or not page_name)
+        valid = branch or (key in owners and (matching_name or local_url or unnamed_contact))
+        if valid:
+            name = name or (str(entry.get('address'))[:160] if branch else page_name or domain_of(url))
+            contacts = [entry]
+            for field in ('contacts', 'contact', 'contactInfo', 'contactPoint'):
+                contacts.extend(value for value in _record_values(entry.get(field))[:30] if isinstance(value, dict))
+            points = []
+            for point in contacts:
+                role = _record_text(point.get('contactType') or point.get('role'))
+                point_url = _record_text(point.get('url') or point.get('website'))
+                if re.search(r'\b(?:developer|partner|vendor|payment|разработчик\w*|партн[её]р\w*|подрядчик\w*)\b', role, re.I):
+                    continue
+                if point_url and domain_of(next(_record_urls([point_url], url), '')) != domain_of(url):
+                    continue
+                points.append({'contactType': role,
+                    'email': [value for field in ('email', 'emails') for value in _record_values(point.get(field))[:30]],
+                    'telephone': [value for field in ('telephone', 'phone', 'phones') for value in _record_values(point.get(field))[:30]]})
+            records.append(({'@type': 'Organization', 'name': name, 'url': website or url,
+                             'address': entry.get('address'), 'contactPoint': points}, parent if branch else ''))
+        next_parent = name if valid else parent
+        for child_key, value in entry.items():
+            if child_key in wrappers | children | (owners if not valid else set()) and isinstance(value, (dict, list)):
+                pending.append((value, child_key, next_parent, depth + 1))
+    return records
+
+
 def _organization_records(entries, url, country):
     records = []
     by_id = {entry['@id']: entry for entry, _ in entries
@@ -460,6 +572,14 @@ def _page_products(soup, entries):
                 fields[key] = _record_text(field.get('content') or field.get_text(' ', strip=True))
         if name := fields.get('name'):
             products[name] = products.get(name) or fields.get('description', '')
+    for card in soup.find_all(attrs={'data-product-name': True}, limit=40):
+        name = _record_text(card.get('data-product-name'))
+        if name:
+            products.setdefault(name, card.get_text(' ', strip=True)[:500])
+    if soup.find('meta', attrs={'property': 'og:type', 'content': re.compile(r'^product(?::|$)', re.I)}):
+        heading = soup.find('h1')
+        if heading:
+            products.setdefault(heading.get_text(' ', strip=True), '')
     return [{'name': name, 'description': description} for name, description in products.items()
             if len(name) <= 160][:40]
 
@@ -495,12 +615,13 @@ def parse_page(html, url, country=''):
     soup = BeautifulSoup(html, 'html.parser')
     site_domain = domain_of(url)
     structured = _structured_records(soup)
-    records = _organization_records(structured, url, country)
     products = _page_products(soup, structured)
     title = soup.title.get_text(' ', strip=True)[:250] if soup.title else ''
     og = soup.find('meta', attrs={'property': 'og:site_name'})
     og_name = og.get('content') if og else ''
     page_name = _record_text(og_name) or re.split(r'\s[|—–]\s', title)[0][:180].strip()
+    structured += _microdata_organizations(soup) + _hydrated_organizations(soup, url, page_name)
+    records = _organization_records(structured, url, country)
     roots = [entry for entry in records if not entry['parent'] and entry['site_relation'] != 'external']
     primary = next((entry for entry in roots if entry['name'].casefold() == page_name.casefold()), None)
     if primary is None:
@@ -534,8 +655,10 @@ def parse_page(html, url, country=''):
                      ((entry['parent'] and entry['parent'].casefold() == owner_name) or
                       (entry['site_relation'] != 'external' and entry['address']
                        and entry['name'].casefold() == owner_name))]
-    external_records = [entry for entry in records if entry not in local_records and entry is not primary
-                        and (entry['site_relation'] == 'external' or entry['parent'])]
+    owner_records = [entry for entry in records if entry is primary or
+                     (entry not in local_records and entry['site_relation'] != 'external'
+                      and not entry['parent'] and entry['name'].casefold() == owner_name)]
+    external_records = [entry for entry in records if entry not in local_records and entry not in owner_records]
     branches.extend(dict(entry, branch_name=entry['branch_name'] or entry['region'] or entry['address']) for entry in local_records)
     for branch in branches:
         branch['parent'] = branch.get('parent') or organization_name
@@ -544,8 +667,8 @@ def parse_page(html, url, country=''):
     separated = local_records + external_records
     separated_emails = {value for entry in separated for value in entry['emails']}
     separated_phones = {value for entry in separated for value in entry['phones']}
-    owner_emails = set(primary['emails']) if primary and not is_directory(url) else set()
-    owner_phone_values = set(primary['phone_values']) if primary and not is_directory(url) else set()
+    owner_emails = {value for entry in owner_records for value in entry['emails']} if not is_directory(url) else set()
+    owner_phone_values = {value for entry in owner_records for value in entry['phone_values']} if not is_directory(url) else set()
     excluded_emails = sorted(set(excluded_emails) | (separated_emails - owner_emails))
     emails = sorted(((set(emails) - separated_emails) | owner_emails) - set(excluded_emails))
     phone_values = sorted({raw for raw in phone_values if phone_normalize(raw, country) not in separated_phones}

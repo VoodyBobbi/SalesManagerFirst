@@ -442,7 +442,7 @@ class Window(QMainWindow):
                 basis += f'\nОценка GigaChat · {direction}. {trend["reason"]}'
             percent = row.get('demand_percent')
             evidence = QTableWidgetItem(basis if percent is None else f'{percent:.1f}%'.replace('.0%', '%').replace('.', ','))
-            evidence.setToolTip(basis + ('\nНет сопоставимых показателей для расчёта процента.' if percent is None else
+            evidence.setToolTip(basis + '\n' + row.get('rank_reason', '') + ('\nНет сопоставимых показателей для расчёта процента.' if percent is None else
                                          '\nПроцент относительно лидера среди сопоставимых показателей.'))
             if percent is not None:
                 evidence.setBackground(demand_background(percent))

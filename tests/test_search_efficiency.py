@@ -1,0 +1,152 @@
+"""Search coverage and durable queue behavior with identical controlled inputs."""
+import json
+import threading
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from sales_manager.research.providers import SearchResult
+from sales_manager.research.service import ResearchService
+from sales_manager.storage import Store, now
+
+
+def test_category_queries_continue_between_large_feed_batches(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'market.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    events = []
+    stamp = datetime.now(timezone.utc).isoformat()
+
+    class Feed:
+        last_errors = {}
+
+        def discover(self, country, limit=None):
+            return [SearchResult(f'https://publisher{i}.example/report', 'Спрос растёт',
+                                 'В России растёт спрос на товары.', country, stamp)
+                    for i in range(24)]
+
+    class Search:
+        key = ''
+
+        def search(self, query, country, limit=10):
+            events.append(('search', query))
+            return []
+
+    monkeypatch.setattr(service, '_providers', lambda: {'rss': Feed(), 'firecrawl': Search()})
+    monkeypatch.setattr(service, '_market_evidence', lambda result, emit: events.append(('page', result.url)))
+    monkeypatch.setattr(service, '_market_followups', lambda *args: False)
+    try:
+        result = service.research_market(['Россия'])
+        second_query = [i for i, item in enumerate(events) if item[0] == 'search'][1]
+        assert second_query <= 4  # One initial query, at most three article reads.
+        assert sum(kind == 'page' for kind, _ in events) == 24
+        assert result['pending'] == 0
+        assert result['successful_sources'] == ['firecrawl', 'rss']
+        queries = [value for kind, value in events if kind == 'search']
+        assert len(queries) == len(set(queries))
+        assert not any('смартфон ноутбук' in query for query in queries)
+    finally:
+        store.close()
+
+
+def test_market_queue_deduplicates_tracking_variants_across_country_searches(tmp_path):
+    store = Store(tmp_path / 'queue.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    run = store.execute('INSERT INTO job_runs(kind,status,countries,created_at,updated_at) VALUES(?,?,?,?,?)',
+                        ('market', 'running', json.dumps(['Россия', 'Казахстан']), now(), now()))
+    try:
+        for url, country in [('https://publisher.example/report?id=7&utm_source=rss#top', 'Россия'),
+                             ('https://publisher.example/report?id=7', 'Казахстан'),
+                             ('https://publisher.example/report?id=8', 'Россия')]:
+            result = SearchResult(url, country=country, metadata={'selected_countries': ['Россия', 'Казахстан']})
+            service._enqueue(run, {'phase': 'market_page', 'result': result.to_dict()})
+        assert store.one('SELECT COUNT(*) n FROM job_queue')['n'] == 2
+    finally:
+        store.close()
+
+
+def test_fixed_procurement_pages_are_scanned_once_for_all_selected_countries(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'procurement.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    calls, seen = [], []
+
+    class Procurement:
+        def search(self, query, country, limit=10):
+            calls.append((query, country))
+            return [SearchResult('https://procurement.example/notices', country=country)]
+
+    monkeypatch.setattr(service, '_providers', lambda: {'procurement': Procurement()})
+    monkeypatch.setattr(service, '_market_evidence', lambda result, emit: seen.append(result))
+    try:
+        result = service.research_market(['Россия', 'Казахстан', 'Беларусь'])
+        assert result['pending'] == 0
+        assert calls == [('закупки товаров', '')]
+        assert len(seen) == 1
+        assert seen[0].metadata['selected_countries'] == ['Россия', 'Казахстан', 'Беларусь']
+    finally:
+        store.close()
+
+
+def test_new_product_page_precedes_repeated_reports_under_operation_budget(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'diversity.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    cancel = threading.Event()
+    reads = []
+    stamp = datetime.now(timezone.utc).isoformat()
+
+    class Feed:
+        last_errors = {}
+
+        def discover(self, country, limit=None):
+            return [SearchResult(f'https://publisher.example/phones/{i}', 'Смартфон',
+                                 'В России вырос спрос на смартфоны.', country, stamp) for i in range(20)]
+
+    class Search:
+        key = ''
+
+        def search(self, query, country, limit=10):
+            return [SearchResult('https://publisher.example/compressors', 'Компрессор',
+                                 'В России вырос спрос на компрессоры.', country, stamp)]
+
+    def read(result, emit):
+        reads.append(result.url)
+        if len(reads) == 3:
+            cancel.set()
+
+    monkeypatch.setattr(service, '_providers', lambda: {'rss': Feed(), 'firecrawl': Search()})
+    monkeypatch.setattr(service, '_market_evidence', read)
+    try:
+        result = service.research_market(['Россия'], cancel=cancel)
+        assert result['status'] == 'interrupted'
+        assert len(reads) == 3
+        assert 'https://publisher.example/compressors' in reads
+        assert result['pending'] > 0  # Unread reports remain resumable.
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(('category', 'known', 'missing'), [
+    ('электроника', 'смартфон', ['ноутбук', 'планшет', 'монитор', 'наушники']),
+    ('оборудование', 'компрессор', ['электродвигатель', 'станок', 'конвейер']),
+    ('потребительские товары', 'кофе', ['чай', 'молоко', 'сыр', 'рыба']),
+])
+def test_one_product_does_not_close_category_and_empty_sweep_is_not_repeated(
+        tmp_path, monkeypatch, category, known, missing):
+    store = Store(tmp_path / 'followup.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    run = store.execute('INSERT INTO job_runs(kind,status,countries,created_at,updated_at) VALUES(?,?,?,?,?)',
+                        ('market', 'running', json.dumps(['Россия']), now(), now()))
+    monkeypatch.setattr('sales_manager.research.service.CATEGORIES', {category: [known, *missing]})
+    monkeypatch.setattr('sales_manager.research.service.market_ranking',
+                        lambda *args, **kwargs: {'rows': [{'name': known, 'count': 1}]})
+    try:
+        assert service._market_followups(run, ['Россия'], {'firecrawl': object()}, set())
+        tasks = [json.loads(row['payload']) for row in store.query('SELECT payload FROM job_queue')]
+        queries = ' '.join(task['query'] for task in tasks)
+        assert all('"' + name + '"' in queries for name in missing)
+        assert '"' + known + '"' not in queries
+        assert len(tasks) == (len(missing) + 2) // 3
+        assert not service._market_followups(run, ['Россия'], {'firecrawl': object()}, set())
+        assert store.one('SELECT COUNT(*) n FROM job_queue')['n'] == len(tasks)
+    finally:
+        store.close()

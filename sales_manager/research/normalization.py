@@ -103,7 +103,9 @@ _NON_GOODS = {'товар', 'изделие', 'продукция', 'решен�
               'акция', 'облигация', 'кредит', 'цена', 'день', 'год', 'месяц', 'перевод',
               'работа', 'проект', 'квартира', 'реклама', 'внимание', 'период', 'поставка',
               'компания', 'продавец', 'покупатель', 'магазин', 'организация',
-              'литр', 'метр', 'километр', 'килограмм', 'единица'}
+              'литр', 'метр', 'километр', 'килограмм', 'единица',
+              'технология', 'бренд', 'производитель', 'эффективность', 'мощность', 'скорость', 'производительность',
+              'каталог', 'банк', 'сбербанк'}
 _PRODUCT_LEAD = re.compile(
     r'\b(?:(?:спрос|интерес)[а-я]*\s+на\s+|(?:продаж|закупк|поставк|заказ)[а-я]*\s+|'
     r'(?:закупил|закуплен|приобрел|приобретен|купил|продал|продан|'
@@ -186,7 +188,7 @@ def _form(word, part, case=None):
 
 
 @lru_cache(maxsize=1024)
-def _product_noun_phrase(text, *, require_goods=False):
+def _product_noun_phrase(text, *, require_goods=False, contextual=False):
     """Read a bounded nominal group with a material, species or purpose qualifier."""
     words = text.split()
     if not 1 <= len(words) <= 8:
@@ -203,14 +205,14 @@ def _product_noun_phrase(text, *, require_goods=False):
                 modifiers.append(adjective)
             continue
         if (not noun or (noun.tag.animacy == 'anim' and noun.normal_form != 'робот')
-                or noun.normal_form in _NON_GOODS):
+                or noun.normal_form in _NON_GOODS or {'Name', 'Surn', 'Patr', 'Geox', 'Orgn'}.intersection(noun.tag.grammemes)):
             return ''
         head = noun
         break
     else:
         return ''
     tail = words[index + 1:]
-    if require_goods and head.normal_form not in PRODUCTS and not _GOODS_HEAD.fullmatch(head.normal_form):
+    if require_goods and not contextual and head.normal_form not in PRODUCTS and not _GOODS_HEAD.fullmatch(head.normal_form):
         return ''
     if tail:
         case = _PURPOSE.get(tail[0], 'gent')
@@ -228,7 +230,7 @@ def _product_noun_phrase(text, *, require_goods=False):
                        and all(_form(word, 'NOUN', case) or _form(word, 'ADJF', case) for word in descriptors))
         if not (model or grammatical):
             return ''
-    if not modifiers and not tail and not require_goods:
+    if not modifiers and not tail and not require_goods and not contextual:
         return ''
     agreement = {head.tag.gender, 'sing', 'nomn'} if head.tag.gender else {'plur', 'nomn'}
     adjectives = [clean_text((adj.inflect(agreement) or adj).word) for adj in modifiers]
@@ -338,8 +340,10 @@ def product_phrase(product):
 def matches_product(product, text):
     return bool(product_phrase(clean_text(product)).search(clean_text(text)))
 
-def _discovered_products(value):
+def _discovered_products(value, *, demand_only=False):
     for match in _PRODUCT_LEAD.finditer(value[:100000]):
+        if demand_only and re.search(r'представ|выпуст|выпуска', match[0]):
+            continue
         fragment = value[match.end():match.end() + 160].lstrip(' «"')
         fragment = re.sub(r'^\d+(?:\s+\d{3})*\s+(?:штук\s+|единиц\s+)?', '', fragment)
         end = _PRODUCT_END.search(fragment)
@@ -373,9 +377,29 @@ def _catalog_candidates(value):
 def _specific_mentions(value):
     if len(value) <= 160 and ' ' in value and (phrase := _product_noun_phrase(value, require_goods=True)):
         yield value, phrase
+    contextual = set(_discovered_products(value, demand_only=True))
     for phrase in _discovered_products(value):
-        if canonical := _product_noun_phrase(phrase, require_goods=True):
+        if canonical := _product_noun_phrase(phrase, require_goods=True, contextual=phrase in contextual):
             yield phrase, canonical
+
+
+def unresolved_product_candidates(text):
+    """Only explicit product leads that morphology cannot safely classify."""
+    value = clean_text(text)
+    output = []
+    for name in dict.fromkeys(_discovered_products(value)):
+        if (len(name) > 100 or len(name.split()) > 8 or not re.fullmatch(r'[\w][\w +()/-]*', name)
+                or _exact_kind(name) or _product_noun_phrase(name, require_goods=True, contextual=True)):
+            continue
+        words = re.findall(r'[а-яa-z]+', name)
+        if not words or any(word in _NON_GOODS for word in words):
+            continue
+        if any(form.normal_form in _NON_GOODS or {'Name', 'Surn', 'Patr', 'Geox', 'Orgn'}.intersection(form.tag.grammemes)
+               for word in words for form in _word_forms(word)[:1]):
+            continue
+        start = value.find(name)
+        output.append({'name': name, 'context': value[max(0, start - 90):start + len(name) + 160]})
+    return output
 
 
 def product_candidates(text, *, structured_names=(), discover=True):

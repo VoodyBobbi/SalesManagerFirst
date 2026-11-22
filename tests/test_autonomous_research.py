@@ -78,7 +78,10 @@ def test_underrepresented_categories_receive_one_unique_followup_sweep(research,
     base = [task for task in tasks if not task.get('followup')]
     extra = [task for task in tasks if task.get('followup')]
     assert base and extra and result['pending'] == 0
-    assert len(extra) == len(base)
+    from sales_manager.research.normalization import PRODUCTS
+    assert len(base) <= len(extra) <= len(PRODUCTS)
+    combined = ' '.join(task['query'] for task in extra)
+    assert all('"' + product + '"' in combined for product in PRODUCTS)
     assert len({task['query'] for task in tasks}) == len(tasks)
     assert provider.search.call_count == len(tasks)
 

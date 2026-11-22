@@ -101,7 +101,12 @@ def test_tavily_market_groups_countries_instead_of_multiplying_search_credits(se
         result = service.research_market(countries)
     tasks = [json.loads(row['payload']) for row in service.store.query('SELECT payload FROM job_queue')]
     assert result['status'] == 'complete'
-    assert len(tasks) == len(CATEGORIES) * 2  # one base and one followup per category
+    base = [task for task in tasks if not task.get('followup')]
+    followups = [task for task in tasks if task.get('followup')]
+    products = {product for goods in CATEGORIES.values() for product in goods}
+    assert len(base) == len(CATEGORIES)
+    assert len(CATEGORIES) <= len(followups) <= len(products)
+    assert all(any('"' + product + '"' in task['query'] for task in followups) for product in products)
     assert provider.search.call_count == len(tasks)
     assert all(task['country'] == '' and task['selected_countries'] == countries for task in tasks)
     assert all(all(country in task['query'] for country in countries) for task in tasks)

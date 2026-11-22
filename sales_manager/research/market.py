@@ -943,14 +943,15 @@ def market_declines(product, text, published_at, *, title=''):
 
 
 def market_assessment_key(countries):
-    return 'market:assessment:v1:' + ','.join(sorted(set(countries)))
+    return 'market:assessment:v2:' + ','.join(sorted(set(countries)))
 
 
 def market_assessment_facts(store, countries, *, facts=None, as_of=None):
     as_of = as_of or datetime.now(timezone.utc)
     positives = _accepted_facts(store, countries, as_of) if facts is None else facts
     products = {}
-    for item in sorted(positives, key=lambda row: (row['published_at'], row['measured']), reverse=True):
+    for item in sorted(positives, key=lambda row: (row['measured'], row['metric'].endswith('_growth'),
+                                                  row['published_at'], -row['source_id']), reverse=True):
         group = products.setdefault(item['product_id'], [])
         if len(group) < 4 and not any(row['event_key'] == item['event_key'] for row in group):
             group.append(item)
@@ -959,7 +960,7 @@ def market_assessment_facts(store, countries, *, facts=None, as_of=None):
         rows = store.query(f"""SELECT o.*,p.name,s.text,s.title,s.url FROM market_observations o
             JOIN products p ON p.id=o.product_id JOIN sources s ON s.id=o.source_id
             WHERE o.metric='demand_decline' AND o.product_id IN ({placeholders})
-            ORDER BY o.published_at DESC,o.id DESC LIMIT 120""", tuple(products))
+            ORDER BY o.published_at DESC,o.id DESC""", tuple(products))
         for row in rows:
             group = products[row['product_id']]
             if (len(group) >= 5 or row['country'] not in countries or not _current_fact(row, as_of)
@@ -968,11 +969,47 @@ def market_assessment_facts(store, countries, *, facts=None, as_of=None):
             if any(item['excerpt'] == row['excerpt'] and item['country'] == row['country']
                    for item in market_declines(row['name'], row['text'], row['published_at'], title=row['title'])):
                 group.insert(1, row)
-    groups = list(products.values())[:14]
-    fields = ('product_id', 'source_id', 'excerpt', 'metric', 'value', 'unit', 'period', 'country', 'published_at')
+    groups = list(products.values())
+    fields = ('product_id', 'source_id', 'excerpt', 'metric', 'value', 'unit', 'period', 'country', 'published_at',
+              'measured', 'url')
     return [dict({key: row[key] for key in fields}, product=row['name'])
             for position in range(5) for group in groups if position < len(group)
-            for row in [group[position]]][:32]
+            for row in [group[position]]]
+
+
+def publication_order(rows, review=None, declines=(), *, optimistic=False):
+    """Lexicographic evidence tiers, followed by grounded interpretation.
+
+    Independent publishers corroborate an event, with saturation at two.
+    More publications never outrank a stronger demand signal.
+    """
+    originals = {}
+    for row in sorted(rows, key=lambda row: row['source_id']):
+        originals.setdefault(row['event_key'], row)
+    growth = [row for row in originals.values() if row['metric'].endswith('_growth')
+              or (GROWTH.search(row['excerpt']) and SIGNAL.search(row['excerpt']))]
+    quality = 2 if any(row['measured'] and row['metric'].endswith('_growth') for row in growth) else bool(growth)
+    def period_end(row):
+        bounds = _period_bounds(row.get('period') or '')
+        stamp = _stamp(row.get('published_at') or '')
+        if bounds and stamp:
+            return min(bounds[1], stamp.date()).toordinal()
+        return bounds[1].toordinal() if bounds else stamp.date().toordinal() if stamp else 0
+    contradicted = any(period_end(row) >= max(map(period_end, growth or rows)) for row in declines)
+    direction = (review or {}).get('direction')
+    interpretation = {'emerging': 2, 'rising': 2, 'stable': 1, 'falling': -1, 'unclear': -1}.get(direction, 0)
+    if optimistic:
+        interpretation = 2 if growth else 1
+    # A model cannot promote growth contradicted by a newer verified decline.
+    if contradicted:
+        quality, interpretation = -1, -1
+    elif not growth and interpretation == 2:
+        interpretation = 0
+    publishers = {domain_of(row['url']) for row in originals.values()}
+    newest = max((_stamp(row.get('published_at') or '').date().toordinal()
+                  for row in originals.values() if _stamp(row.get('published_at') or '')), default=0)
+    return (-int(quality), -interpretation, -min(len(publishers), 2), -newest,
+            rows[0]['name'].casefold(), rows[0]['product_id'])
 
 
 def _accepted_facts(store, countries, as_of, product_id=None):
@@ -1135,13 +1172,17 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
                                      -_period_bounds(pair[0][2])[0].toordinal(), pair[0][1:]))
     selected = comparable[0][1] if comparable else {}
     maximum = max((row['value'] for row in selected.values()), default=0)
+    prepared = market_assessment_facts(store, countries, facts=facts, as_of=as_of)
+    declines = defaultdict(list)
+    for fact in prepared:
+        if fact['metric'] == 'demand_decline':
+            declines[fact['product_id']].append(fact)
     reviews = {}
     if assessment:
         cached = store.one('SELECT value FROM cache WHERE key=? AND expires_at>?',
                            (market_assessment_key(countries), as_of.timestamp()))
         if cached:
             try:
-                prepared = market_assessment_facts(store, countries, facts=facts, as_of=as_of)
                 data = json.loads(cached['value'])
                 if data['facts'] == prepared:
                     reviews = {row['product_id']: row for row in data['reviews']}
@@ -1168,6 +1209,18 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
         result.append({'id': pid, 'name': item['name'], 'basis': basis, 'descriptions': basis,
                        'measured': measured, 'measurements': list(measures.values()), 'demand_percent': demand_percent,
                        'count': len(sources), 'source_ids': sorted(sources.values())})
+        ranked = result[-1]
+        contradicted = publication_order(evidence, declines=declines[pid])[0] == 1
+        compared = demand_percent is not None and not contradicted
+        ranked['rank_key'] = (None if compared else
+                              publication_order(evidence, reviews.get(pid), declines[pid]))
+        ranked['rank_potential'] = (None if compared else
+                                    publication_order(evidence, declines=declines[pid], optimistic=True))
+        ranked['rank_reason'] = ('Сопоставимый показатель за одинаковый период и в одинаковых единицах.'
+            if demand_percent is not None else
+            'Проверенные признаки динамики, оценка фактов, независимое подтверждение и свежесть.')
+        if declines[pid] and ranked['rank_key'] and ranked['rank_key'][0] == 1:
+            ranked['rank_reason'] = 'Более позднее подтверждение спада ограничивает перспективность.'
         if pid in reviews:
             review = reviews[pid]
             result[-1]['trend'] = review
@@ -1179,32 +1232,22 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
             result[-1].update(count=len(sources), source_ids=sorted(sources.values()))
         chosen.add(pid)
     for item in sorted(selected.values(), key=lambda row: (-row['value'], row['name'].casefold(), row['product_id'])):
+        if publication_order(by_product[item['product_id']], declines=declines[item['product_id']])[0] == 1:
+            continue
         if len(result) >= limit:
             break
         append(item, True, 100 * item['value'] / maximum)
-    def publication_order(rows):
-        # One verbatim event remains one report even when copied to many sites.
-        # Keep its first saved source as its origin; repeated crawls and newly
-        # discovered reprints cannot multiply the independent publisher count.
-        originals = {}
-        for row in sorted(rows, key=lambda row: row['source_id']):
-            originals.setdefault(row['event_key'], row)
-        publishers = {domain_of(row['url']) for row in originals.values()}
-        stamps = [_stamp(row.get('published_at') or '') for row in originals.values()]
-        newest_day = max((stamp.date().toordinal() for stamp in stamps if stamp), default=0)
-        trend = reviews.get(rows[0]['product_id'], {}).get('direction')
-        return (-len(publishers), -newest_day, {'emerging': -1, 'rising': -1, 'falling': 1}.get(trend, 0),
-                rows[0]['name'].casefold(), rows[0]['product_id'])
-
     # Publication activity is an explicit proxy, never a measured demand %.
-    remaining = sorted(by_product.values(), key=publication_order)
+    remaining = sorted(by_product.values(), key=lambda rows:
+        publication_order(rows, reviews.get(rows[0]['product_id']), declines[rows[0]['product_id']]))
     for rows in remaining:
         if len(result) >= limit:
             break
         item = min(rows, key=lambda row: (not row['measured'], row['event_key']))
-        append(item, bool(item['measured']))
+        comparable_item = selected.get(item['product_id'])
+        append(item, bool(item['measured']), 100 * comparable_item['value'] / maximum if comparable_item else None)
     preliminary = any(row['demand_percent'] is None for row in result) or not result
-    caption = ('Предварительный рейтинг по публичным признакам спроса: независимые публикации и их свежесть' if preliminary else
+    caption = ('Предварительный рейтинг по публичным признакам спроса: динамика, оценка фактов, независимые публикации и свежесть' if preliminary else
                'Измеренные показатели: сравнение внутри одинаковых периодов и единиц')
     ranked_ids = {row['id'] for row in result}
     publication_days = (_stamp(item['published_at'] or '') for item in facts if item['product_id'] in ranked_ids)

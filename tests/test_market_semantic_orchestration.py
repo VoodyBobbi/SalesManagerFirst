@@ -21,7 +21,7 @@ def test_followup_is_bounded_even_with_full_ranking(tmp_path, monkeypatch):
         run = service.research_market(['Россия'])
         queries = [call.args[0] for call in provider.search.call_args_list]
         assert run['pending'] == 0
-        assert any('рост спроса продажи исследование' in query for query in queries)
+        assert any(' OR ' in query and 'спрос' in query for query in queries)
         assert sum('"промышленный осушитель воздуха"' in query for query in queries) == 1
         assert len(queries) == len(set(queries))
     finally:

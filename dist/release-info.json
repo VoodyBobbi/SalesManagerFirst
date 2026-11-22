@@ -1,8 +1,8 @@
 ﻿{
-    "version":  "1.4.7",
-    "source_manifest_sha256":  "e5417c8303e9c3022454b6743d5f22e2adb6a56a0023ef88346f779c9ee56f0a",
-    "exe_sha256":  "B462F4DA26134A4F7AE2FCF209363992BC8EFF4C0687F9968358BB0B981368C9",
-    "exe_bytes":  62204760,
+    "version":  "1.4.8",
+    "source_manifest_sha256":  "749e8c4460dcf0ecc8c6f6936247c1e300fc32f85b95f4540f59310c8288a71a",
+    "exe_sha256":  "303C825BA207A129D6ED3AA7A6DBBEB63A9D3A26FF4F61D7305F2F891750739B",
+    "exe_bytes":  62221234,
     "authenticode_status":  "NotSigned",
-    "built_utc":  "2026-11-22T03:01:43.9388583Z"
+    "built_utc":  "2026-11-22T06:43:44.6773122Z"
 }

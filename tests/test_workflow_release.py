@@ -1,6 +1,7 @@
 """One connected product-to-message workflow, with transport boundaries faked."""
 import json
 import socket
+import threading
 import time
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -10,6 +11,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from PySide6.QtWidgets import QWidget
 
 from sales_manager.ai import AIService
 from sales_manager.core.contacts import company_emails
@@ -17,11 +19,13 @@ from sales_manager.mail import MailService
 from sales_manager.research.providers import SearchResult
 from sales_manager.research.service import ResearchService
 from sales_manager.storage import Store, now
+from sales_manager.ui import dialogs
+from sales_manager.ui.dialogs import HistoryDialog, OfferDialog
 from test_mail import Inbox
 
 
 @pytest.mark.parametrize('selection,fit_method', [('market', 'ai'), ('custom', 'manual')])
-def test_market_to_confirmed_send_with_changed_company_email(tmp_path, monkeypatch, selection, fit_method):
+def test_market_to_confirmed_send_with_changed_company_email(tmp_path, qtbot, monkeypatch, selection, fit_method):
     def network_forbidden(*_args, **_kwargs):
         raise AssertionError('This workflow must not use real network or accounts')
 
@@ -97,7 +101,11 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, monkeypat
 
         url = 'https://buyer.ru/'
         pages[url] = '<title>Учебные решения</title><p>' + quote + '</p><p>old@buyer.ru</p>'
-        assert research.find_companies(pid, ['Россия'], manual_url=url)['status'] == 'complete'
+        buyer_search = Mock(return_value=[SearchResult(url, 'Учебные решения', quote, 'Россия')])
+        monkeypatch.setattr(research, '_providers', lambda: {'firecrawl': SimpleNamespace(search=buyer_search, key='')})
+        assert research.find_companies(pid, ['Россия'])['status'] == 'complete'
+        assert buyer_search.called
+        assert any(product['name'] in call.args[0] for call in buyer_search.call_args_list)
         company = store.one('SELECT * FROM companies')
         cid = company['id']
         assert company['url'] == url
@@ -141,10 +149,54 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, monkeypat
         store.execute('UPDATE offers SET approved=1 WHERE id=?', (offer['id'],))
         with pytest.raises(ValueError, match='основание'):
             mail.send_offer(offer['id'], recipient='new@buyer.ru')
-        store.execute('INSERT INTO permissions(company_id,email,basis,evidence,created_at) VALUES(?,?,?,?,?)',
-                      (cid, 'new@buyer.ru', 'Согласие', 'Согласие нового адресата', now()))
         expected = dict(subject=offer['subject'], body=offer['body'], recipient='new@buyer.ru', sender='owner@sender.ru')
-        assert mail.send_offer(offer['id'], recipient='new@buyer.ru', expected=expected) == 'Отправлено'
+        window = QWidget()
+        qtbot.addWidget(window)
+        window.store, window.product_id = store, pid
+        window.ai, window.secrets, window.mail = ai, secrets, mail
+        window.mail_cancel, window.mail_busy = threading.Event(), False
+        window.refresh_companies = Mock()
+
+        def finish_mail():
+            window.mail_busy = False
+
+        def submit(operation, completed, **kwargs):
+            # Only execution scheduling is synchronous. Preview, approval,
+            # permission saving and MailService are the production entry points.
+            try:
+                completed(operation(lambda _: None))
+            finally:
+                kwargs['finished']()
+            return SimpleNamespace()
+
+        window.mail_finished, window.submit = finish_mail, submit
+        preview = OfferDialog(window, cid)
+        qtbot.addWidget(preview)
+        assert preview.recipient == 'new@buyer.ru'
+        assert preview.subject.text() == offer['subject']
+        assert preview.body.toPlainText() == offer['body']
+        preview.permission_basis.setText('Согласие')
+        preview.permission_evidence.setText('Согласие нового адресата')
+        confirmations = []
+
+        def reject_send(*args):
+            confirmations.append(args)
+            return False
+
+        monkeypatch.setattr(dialogs, 'confirm', reject_send)
+        preview.send()
+        smtp.send_message.assert_not_called()
+        assert store.one('SELECT approved FROM offers')['approved'] == 0
+        assert not store.one("SELECT email FROM permissions WHERE email='new@buyer.ru'")
+        assert confirmations and 'new@buyer.ru' in confirmations[0][2]
+        monkeypatch.setattr(dialogs, 'confirm', lambda *_: True)
+        preview.send()
+        assert preview.notice.text() == 'Отправлено'
+        assert store.one('SELECT approved FROM offers')['approved'] == 1
+        assert store.one("SELECT basis,evidence FROM permissions WHERE email='new@buyer.ru'") == {
+            'basis': 'Согласие', 'evidence': 'Согласие нового адресата'}
+        preview.numeric_timer.stop()
+        preview.close()
         assert mail.send_offer(offer['id'], recipient='new@buyer.ru', expected=expected) == 'Уже отправлено'
         smtp.send_message.assert_called_once()
         sent = smtp.send_message.call_args
@@ -157,7 +209,9 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, monkeypat
             pid, cid, 'new@buyer.ru', offer['body'])
         assert store.one('SELECT status FROM outbound_attempts')['status'] == 'sent'
         assert store.one("SELECT email FROM permissions WHERE email='old@buyer.ru'")
-        assert completion_calls == (['market', 'fit', 'offer'] if fit_method == 'ai' else ['market', 'offer'])
+        assert completion_calls.count('market') >= 1
+        assert completion_calls.count('fit') == (1 if fit_method == 'ai' else 0)
+        assert completion_calls.count('offer') == 1
 
         reply = EmailMessage()
         reply['Message-ID'] = '<workflow-reply@buyer.ru>'
@@ -172,6 +226,26 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, monkeypat
         assert mail.sync() == 'Почта обновлена'
         incoming = store.query("SELECT product_id,company_id,in_reply_to,is_reply FROM mail_messages WHERE direction='incoming'")
         assert incoming == [dict(product_id=pid, company_id=cid, in_reply_to=snapshot['message_id'], is_reply=1)]
+        history_before_restart = store.query('SELECT * FROM mail_messages ORDER BY id')
+        store.close()
+        store = Store(tmp_path / 'workflow.sqlite3')
+        assert store.query('SELECT * FROM mail_messages ORDER BY id') == history_before_restart
+        assert store.one('SELECT status FROM outbound_attempts')['status'] == 'sent'
+        assert store.one('SELECT recipient,approved FROM offers') == {'recipient': 'new@buyer.ru', 'approved': 1}
+        assert store.get_setting('sender.signature') == 'С уважением, Аргон'
+        history = HistoryDialog(store, pid, cid)
+        qtbot.addWidget(history)
+        assert history.list.count() == 2
+        outgoing_index = next(index for index in range(history.list.count())
+                              if 'Отправлено' in history.list.item(index).text())
+        incoming_index = next(index for index in range(history.list.count())
+                              if 'Получено' in history.list.item(index).text())
+        history.list.setCurrentRow(outgoing_index)
+        assert snapshot['delivery_body'] in history.text.toPlainText()
+        history.list.setCurrentRow(incoming_index)
+        assert 'Получено' in history.list.currentItem().text()
+        assert 'Ответ тестового получателя.' in history.text.toPlainText()
+        history.close()
     finally:
         client.close()
         store.close()
