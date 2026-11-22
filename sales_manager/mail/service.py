@@ -1109,25 +1109,28 @@ class MailService:
                         message = email.message_from_bytes(raw, policy=policy.default)
                         source = self._match_reply(message, account)
                         message_id = str(message.get('Message-ID', '')).strip()
-                        if message_id and len(message_id) < 500:
-                            unsubscribed += self._automatic_opt_out(message, account, message_id)
-                        if message_id and len(message_id) < 500:
-                            matched_reply = source is not None
-                            auto = is_automatic(message, matched_reply=matched_reply)
-                            peer = normalize_email(parseaddr(str(message.get('From', '')))[1])
-                            body = 'Текст не загружен: письмо больше 2 МБ.' if large else message_text(message)
-                            review = (is_contact_email(peer) and not auto and self._possible_opt_out(message, body)
-                                      and not self.store.one('SELECT email FROM opt_out WHERE lower(email)=?', (peer,)))
-                            if not source and review and normalize_email(account['email']) in _recipient_addresses(message):
-                                source = self.store.one("""SELECT product_id,company_id FROM mail_messages
-                                    WHERE direction='outgoing' AND lower(sender)=? AND lower(recipient)=?
-                                    ORDER BY id DESC LIMIT 1""", (normalize_email(account['email']), peer))
-                                if not source:
-                                    source = self.store.one("""SELECT f.product_id,f.company_id FROM company_fit f
-                                        JOIN company_contacts c ON c.company_id=f.company_id
-                                        WHERE c.kind='email' AND lower(c.value)=? ORDER BY f.checked_at DESC LIMIT 1""", (peer,))
-                        else:
-                            source = None
+                        if not message_id:
+                            # UIDs are unique only within an account, folder and UIDVALIDITY.
+                            mailbox = normalize_email(account['email']) + '@' + account['imap_host'].casefold()
+                            identity = f'{mailbox}:INBOX:{validity}:{uid}'.encode() if validity.isdecimal() else raw
+                            message_id = 'imap:' + hashlib.sha256(identity).hexdigest()
+                        elif len(message_id) >= 500:
+                            message_id = 'sha256:' + hashlib.sha256(message_id.encode()).hexdigest()
+                        unsubscribed += self._automatic_opt_out(message, account, message_id)
+                        matched_reply = source is not None
+                        auto = is_automatic(message, matched_reply=matched_reply)
+                        peer = normalize_email(parseaddr(str(message.get('From', '')))[1])
+                        body = 'Текст не загружен: письмо больше 2 МБ.' if large else message_text(message)
+                        review = (is_contact_email(peer) and not auto and self._possible_opt_out(message, body)
+                                  and not self.store.one('SELECT email FROM opt_out WHERE lower(email)=?', (peer,)))
+                        if not source and review and normalize_email(account['email']) in _recipient_addresses(message):
+                            source = self.store.one("""SELECT product_id,company_id FROM mail_messages
+                                WHERE direction='outgoing' AND lower(sender)=? AND lower(recipient)=?
+                                ORDER BY id DESC LIMIT 1""", (normalize_email(account['email']), peer))
+                            if not source:
+                                source = self.store.one("""SELECT f.product_id,f.company_id FROM company_fit f
+                                    JOIN company_contacts c ON c.company_id=f.company_id
+                                    WHERE c.kind='email' AND lower(c.value)=? ORDER BY f.checked_at DESC LIMIT 1""", (peer,))
                         if source:
                             try:
                                 sent_at = parsedate_to_datetime(str(message.get('Date', ''))).astimezone(timezone.utc).isoformat()

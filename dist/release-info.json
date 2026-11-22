@@ -1,0 +1,8 @@
+﻿{
+    "version":  "1.4.7",
+    "source_manifest_sha256":  "e5417c8303e9c3022454b6743d5f22e2adb6a56a0023ef88346f779c9ee56f0a",
+    "exe_sha256":  "B462F4DA26134A4F7AE2FCF209363992BC8EFF4C0687F9968358BB0B981368C9",
+    "exe_bytes":  62204760,
+    "authenticode_status":  "NotSigned",
+    "built_utc":  "2026-11-22T03:01:43.9388583Z"
+}

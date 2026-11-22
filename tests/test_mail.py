@@ -409,6 +409,27 @@ def test_incremental_sync_preserves_branch_and_ignores_duplicates(mail_case):
     assert any('21:*' in args for op, args in inbox.queries if op == 'search')
 
 
+@pytest.mark.parametrize('oversized', [False, True])
+def test_sync_saves_and_deduplicates_reply_with_missing_or_long_message_id(mail_case, oversized):
+    store, mail, _, offer, pid, cid = mail_case
+    mail.send_offer(offer)
+    original = store.one('SELECT message_id FROM mail_messages')['message_id']
+    message = make_reply(original)
+    del message['Message-ID']
+    if oversized:
+        message['Message-ID'] = '<' + 'x' * 510 + '@client.ru>'
+    inbox = Inbox(message.as_bytes())
+    mail._imap = lambda *args: inbox
+    mail.reconcile = lambda: ''
+    assert mail.sync() == 'Новых ответов: 1'
+    reply = store.one("SELECT * FROM mail_messages WHERE direction='incoming'")
+    assert (reply['product_id'], reply['company_id'], reply['is_reply']) == (pid, cid, 1)
+    assert reply['message_id'].startswith('sha256:' if oversized else 'imap:')
+    store.execute('UPDATE mail_accounts SET last_uid=0')
+    assert mail.sync() == 'Почта обновлена'
+    assert store.query("SELECT id FROM mail_messages WHERE direction='incoming'") == [{'id': reply['id']}]
+
+
 def test_empty_sync_persists_uid_reset_and_next_reply_is_found(mail_case):
     store, mail, _, offer, _, _ = mail_case
     mail.send_offer(offer)
