@@ -332,7 +332,7 @@ class CompanyDialog(QDialog):
                        f" · {'добавлен вручную' if str(row.get('source_title') or '').startswith('Ручной источник') else 'источник не указан' if not row.get('source_id') else 'источник указан'}"
                        for row in contacts)
         if not contacts:
-            details.append('Контакты не найдены.')
+            details.append('Автоматически контакты не найдены. Проверьте сайт компании и добавьте контакт вручную.')
         try:
             ids = [int(value) for value in json.loads(fit.get('source_ids') or '[]')]
         except (ValueError, TypeError):
@@ -436,17 +436,18 @@ class CompanyDialog(QDialog):
         self.load_permission(self.email.currentText())
 
     def load_permission(self, email):
-        row = self.store.one('SELECT * FROM permissions WHERE company_id=? AND lower(email)=lower(?) ORDER BY id DESC LIMIT 1', (self.company_id, email))
+        email = normalize_email(email)
+        row = self.store.one('SELECT * FROM permissions WHERE company_id=? AND normalize_email(email)=? ORDER BY id DESC LIMIT 1', (self.company_id, email)) if email else None
         self.basis.setText(row['basis'] if row else '')
         self.evidence.setText(row['evidence'] if row else '')
-        self.optout.setChecked(bool(self.store.one('SELECT email FROM opt_out WHERE lower(email)=lower(?)', (email,))))
+        self.optout.setChecked(bool(email and self.store.one('SELECT email FROM opt_out WHERE normalize_email(email)=?', (email,))))
         self.restore_contact.setEnabled(self.optout.isChecked())
         self._permission_index = self.email.currentIndex()
         self._saved_permission_fields = self._permission_fields()
 
     def restore_permission(self):
-        email = self.email.currentText().strip().lower()
-        if not email or not self.store.one('SELECT email FROM opt_out WHERE lower(email)=lower(?)', (email,)):
+        email = normalize_email(self.email.currentText())
+        if not email or not self.store.one('SELECT email FROM opt_out WHERE normalize_email(email)=?', (email,)):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle('Новое согласие')
@@ -471,12 +472,12 @@ class CompanyDialog(QDialog):
             return
         with self.store.db as db:
             db.execute('BEGIN IMMEDIATE')
-            current = db.execute('SELECT email FROM opt_out WHERE lower(email)=lower(?)', (email,)).fetchone()
+            current = db.execute('SELECT email FROM opt_out WHERE normalize_email(email)=?', (email,)).fetchone()
             if not current:
                 return
             db.execute('INSERT INTO permissions(company_id,email,basis,evidence,created_at) VALUES(?,?,?,?,?)',
                        (self.company_id, email, 'Новое согласие', evidence, now()))
-            db.execute('DELETE FROM opt_out WHERE lower(email)=lower(?)', (email,))
+            db.execute('DELETE FROM opt_out WHERE normalize_email(email)=?', (email,))
             db.execute('INSERT INTO audit_events(event,details,created_at) VALUES(?,?,?)',
                        ('mail.opt_out_removed', email + ': новое согласие — ' + evidence, now()))
         self.load_permission(email)
@@ -507,8 +508,10 @@ class CompanyDialog(QDialog):
     def save(self):
         if not self._confirm_close('Сохранить без оценки'):
             return
-        email = self.email.currentText().strip().lower()
+        email = normalize_email(self.email.currentText())
         if self.optout.isChecked():
+            if not email:
+                return
             self.store.execute('INSERT INTO opt_out(email,reason,created_at) VALUES(?,?,?) ON CONFLICT(email) DO UPDATE SET reason=excluded.reason', (email, 'Запрет пользователя', now()))
         else:
             try:
@@ -651,7 +654,7 @@ class OfferDialog(QDialog):
         self.resolve_delivery.clicked.connect(self.confirm_not_sent)
         self.resolve_delivery.hide()
         self.save_button = QPushButton('Сохранить')
-        self.send_button = QPushButton('Отправить')
+        self.send_button = QPushButton('Подтвердить и отправить')
         self.send_button.setObjectName('primary')
         close = QPushButton('Закрыть')
         close.clicked.connect(self.reject)
@@ -740,7 +743,7 @@ class OfferDialog(QDialog):
             self.permission_evidence.setText(evidence)
         visible = bool(available and self.offer and self.recipient
                        and self.store.one('SELECT id FROM mail_accounts WHERE id=1 AND connected=1')
-                       and not self.store.one('SELECT email FROM opt_out WHERE lower(email)=?', (self.recipient,))
+                       and not self.store.one('SELECT email FROM opt_out WHERE normalize_email(email)=?', (self.recipient,))
                        and not contact_permission(self.store, self.company_id, self.recipient))
         self.permission_panel.setVisible(visible)
         self.permission_button.setVisible(visible)
@@ -812,7 +815,10 @@ class OfferDialog(QDialog):
 
     def load_offer(self):
         row = self.store.one('SELECT * FROM offers WHERE product_id=? AND company_id=?', (self.product_id, self.company_id))
-        if row:
+        blank = (row and not row['subject'].strip() and not row['body'].strip()
+                 and not (row['approved'] or row['edited'] or row['cache_key'])
+                 and not self.store.one('SELECT 1 FROM outbound_attempts WHERE offer_id=? LIMIT 1', (row['id'],)))
+        if row and not blank:
             self.loaded(row)
         elif not self.window.secrets.get('gigachat_key'):
             self.open_manual_draft()
@@ -866,7 +872,7 @@ class OfferDialog(QDialog):
         checker = getattr(self.window.ai, 'offer_numeric_warnings', None)
         draft = dict(self.offer, subject=self.subject.text(), body=self.body.toPlainText())
         warnings = checker(draft) if checker else self.offer.get('warnings', [])
-        text = 'Проверьте цифры: ' + ' · '.join(warnings[:3]) if warnings else ''
+        text = 'Проверьте цифры и контакты. ' + ' · '.join(warnings[:3]) if warnings else ''
         if len(warnings) > 3:
             text += f' · ещё {len(warnings) - 3}'
         self.numeric_notice.setText(text)
@@ -936,7 +942,7 @@ class OfferDialog(QDialog):
             self.notice.setText('Заполните тему и текст письма перед отправкой.')
             return
         permission = contact_permission(self.store, self.company_id, self.recipient)
-        if self.store.one('SELECT email FROM opt_out WHERE lower(email)=lower(?)', (self.recipient,)):
+        if self.store.one('SELECT email FROM opt_out WHERE normalize_email(email)=?', (self.recipient,)):
             self.notice.setText('Отправка заблокирована: для этого адреса сохранён запрет на письма.')
             self.update_permission_panel(available=False)
             return

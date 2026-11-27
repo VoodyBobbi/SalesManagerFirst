@@ -89,10 +89,35 @@ def test_gdelt_uses_translated_search_without_claiming_publisher_is_market():
     query = request.call_args.kwargs['params']['query']
     assert 'appliances OR refrigerators' in query
     assert 'demand OR sales' in query
-    assert 'sourcelang:russian' in query
+    assert 'sourcelang:' not in query
+    assert '(Russia OR Russian)' in query
     assert 'sourcecountry:' not in query
     assert result[0].metadata['source_country'] == 'Belarus'
     assert result[0].country == 'Россия'  # Search context only; extraction still validates the article.
+
+
+def test_gdelt_keeps_international_publications_and_validates_market_geography(tmp_path, monkeypatch):
+    from sales_manager.research.service import ResearchService
+    from sales_manager.storage import Store
+
+    store = Store(tmp_path / 'market.sqlite')
+    try:
+        service = ResearchService(store, Mock(get=lambda *args: ''))
+        article = 'Sales of smartphones in Kazakhstan increased by 15% in October 2026.'
+        request = Mock(return_value={'articles': [{'url': 'https://paper.test/news', 'title': 'Market report',
+                                                   'sourcecountry': 'Armenia', 'language': 'English',
+                                                   'seendate': '20261117T120000Z'}]})
+        result, = GDELTProvider(request).search('электроника', '', countries=['Казахстан', 'Армения'])
+        query = request.call_args.kwargs['params']['query']
+        assert 'Kazakhstan' in query and 'Armenia' in query and 'sourcelang:' not in query
+        assert result.metadata['language'] == 'English'
+        result.metadata['selected_countries'] = ['Казахстан', 'Армения']
+        monkeypatch.setattr(service, '_page', lambda url, country: {'url': url, 'market_text': article})
+        service._market_evidence(result, lambda _: None)
+        rows = store.query('SELECT DISTINCT country FROM market_observations')
+        assert rows == [{'country': 'Казахстан'}]
+    finally:
+        store.close()
 
 
 def test_gdelt_does_not_call_english_index_with_untranslated_words():

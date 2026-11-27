@@ -141,7 +141,7 @@ def test_status_snapshot_uses_keys_without_credential_manager_reads(service):
     keys = {'tavily': 'unsaved-key', 'exa': '', 'firecrawl': '', 'serper': '', 'jina': ''}
     statuses = service.provider_statuses(['tavily', 'exa', 'rss'], keys=keys)
     assert set(statuses) == {'tavily', 'exa', 'rss'}
-    assert statuses['exa']['status'] == 'Нет ключа'
+    assert statuses['exa']['status'] == 'Отключён'
     service.search_mode(keys=keys)
     service.billing_blocked_sources(keys=keys)
     service.secrets.get.assert_not_called()
@@ -246,7 +246,7 @@ def test_company_count_matches_shared_visibility_for_unknown_country_and_fake_em
     assert visible[0]['fit_status'] == 'INSUFFICIENT_EVIDENCE' and not visible[0]['email']
     service.store.execute("UPDATE company_contacts SET value='sales@company.ru' WHERE company_id=?", (company_id,))
     result = service._run('companies', product_id, ['Россия'], [], {}, lambda _: None, None)
-    assert result['count'] == len(visible_companies(service.store, product_id)) == 1
+    assert result['count'] == len(visible_companies(service.store, product_id, ready_only=True)) == 0
 
 
 def test_quota_supports_unlimited_key_with_account_limit():

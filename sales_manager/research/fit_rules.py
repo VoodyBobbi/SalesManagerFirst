@@ -3,7 +3,7 @@ import re
 
 from .extraction import domain_of
 from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_EQUIPMENT,
-                            PRODUCTS, clean_text, mentions_product, normalize_product)
+                            PRODUCTS, clean_text, mentions_product, normalize_product, product_phrase)
 
 RULE_VERSION = 'activity-fit-v9'
 
@@ -228,10 +228,7 @@ def evaluate_fit(product_name, pages, metadata, country):
     for page, start, end in _page_clauses(pages):
         text = page.get('text', '')
         sentence = text[start:end]
-        if (re.search(r'деятельность\s+прекращена|компания\s+ликвидирована', sentence, re.I)
-                or (re.search(r'\bне\s+(?:закупаем|покупаем|используем|эксплуатируем)|'
-                              r'предложения.{0,60}не\s+принимаем', sentence, re.I)
-                    and mentions_product(product, sentence))):
+        if _explicit_incompatibility(product, sentence):
             if not _own_activity(text, start, end):
                 continue
             profile.update(rule='explicit_incompatibility', relationship='Явный отказ от направления')
@@ -312,8 +309,14 @@ def evaluate_fit(product_name, pages, metadata, country):
         sentence = text[start:end]
         purchase = re.search(r'\b(?:закупаем|покупаем)\b', sentence, re.I)
         assortment = re.search(r'магазин|каталог|прода[её]м|продаж|поставля[её]м|ассортимент|дистрибьют', sentence, re.I)
+        # A following phrase such as «для нашего предприятия» describes the
+        # purpose of a purchase, not a new product type. Require the purchased
+        # noun immediately after the verb so «чехлы для смартфонов» cannot
+        # accidentally become a purchase of smartphones.
+        direct_purchase = bool(purchase and re.search(
+            r'\b(?:закупаем|покупаем)\s+' + product_phrase(product).pattern, sentence, re.I))
         if (not (purchase or assortment) or _denied_assortment(sentence) or not _own_activity(text, start, end)
-                or not mentions_product(product, sentence)):
+                or not (mentions_product(product, sentence) or direct_purchase)):
             continue
         if purchase:
             code, label, relationship = 'documented_purchase', 'закупки организации', 'организация закупает товар'
@@ -331,6 +334,68 @@ def evaluate_fit(product_name, pages, metadata, country):
     profile.update(rule='no_relation', relationship='')
     return {'status': 'INSUFFICIENT_EVIDENCE', 'potential': False, 'profile': profile,
             'reason': 'Нужна проверка: связь товара с деятельностью компании пока не установлена.'}
+
+
+def _explicit_incompatibility(product, sentence):
+    return bool(re.search(r'деятельность\s+прекращена|компания\s+ликвидирована', sentence, re.I)
+                or (re.search(r'\bне\s+(?:закупаем|покупаем|используем|эксплуатируем)|'
+                              r'предложения.{0,60}не\s+принимаем', sentence, re.I)
+                    and mentions_product(product, sentence)))
+
+
+def semantic_review_passages(product, sources, activities):
+    """Rank verbatim passages across all saved company sources."""
+    product = normalize_product(product)
+    term = product_phrase(product)
+    own_statement = re.compile(
+        rf'\b(?:мы|наш\w*|собственн\w*|{COMMERCE_VERB}|производ(?:им|ит)|печата(?:ем|ет)|'
+        r'изготавлива(?:ем|ет)|эксплуатиру(?:ем|ет)|оказыва(?:ем|ет)|выпуска(?:ем|ет)|'
+        r'закупает|покупает|использует|прода[её]т|поставля[её]т)\b', re.I)
+    candidates = []
+    for index, source in enumerate(sources):
+        source_id, text = source['id'], source['text']
+        for fact in activities:
+            quote = fact.get('quote')
+            if (fact.get('source_id') != source_id or not isinstance(quote, str)
+                    or not quote.strip() or len(quote) > 350):
+                continue
+            start = text.find(quote)
+            if start >= 0:
+                candidates.append((1, index, start, start + len(quote), quote))
+        for _, start, end in _page_clauses([source]):
+            sentence = text[start:end]
+            match = term.search(sentence.replace('ё', 'е').replace('Ё', 'Е'))
+            own = own_statement.search(sentence)
+            incompatible = _explicit_incompatibility(product, sentence)
+            if not match and not own and start and not incompatible:
+                continue
+            anchor = match or own
+            # Preserve the subject and the governing verb where both are close.
+            offset = max(0, anchor.start() - 115) if anchor else 0
+            passage = sentence[offset:offset + 340].strip()
+            if not passage:
+                continue
+            owned = _own_activity(text, start + offset, start + offset + min(340, len(sentence) - offset))
+            refusal = owned and (incompatible or (_denied_assortment(sentence) and mentions_product(product, sentence)))
+            priority = 0 if refusal else 1 if owned and match else 2 if owned and own else 3 if match else 4
+            candidates.append((priority, index, start + offset, min(end, start + offset + 340), passage))
+
+    occurrences = {}
+    ranked = []
+    for priority, index, start, end, passage in sorted(candidates):
+        group = (priority, index)
+        place = occurrences.get(group, 0)
+        occurrences[group] = place + 1
+        ranked.append((priority, place, index, start, end, passage))
+    seen, spans = set(), {}
+    for _, _, index, start, end, passage in sorted(ranked):
+        key = clean_text(passage)
+        others = spans.setdefault(index, [])
+        if key in seen or any(start < right and left < end for left, right in others):
+            continue
+        seen.add(key)
+        others.append((start, end))
+        yield {'id': sources[index]['id'], 'text': passage}
 
 
 def semantic_evidence_allowed(product_name, pages, quote):

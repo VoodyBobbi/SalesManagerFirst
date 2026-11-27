@@ -141,7 +141,7 @@ def test_comparable_leaders_prune_candidates_that_cannot_change_rank(tmp_path, m
                 '2026-11-01', {'official_statistics': True, 'product': name}), lambda _: None)
         service._review_market(['Россия'], lambda _: None)
         assert len(set(seen)) == 10
-        assert all(row['demand_percent'] is not None for row in service.market_ranking(['Россия'])['rows'])
+        assert all(row['demand_percent'] is None for row in service.market_ranking(['Россия'])['rows'])
     finally:
         store.close()
 
@@ -160,6 +160,17 @@ def test_budget_failure_can_be_retried_without_changing_facts(tmp_path, monkeypa
         service._review_market(['Россия'], lambda _: None)
         assert not (service._cache(market_assessment_key(['Россия'])) or {}).get('complete')
         monkeypatch.setattr(ai, '_completion', lambda *args: response([]))
+        service._review_market(['Россия'], lambda _: None)
+        saved = service._cache(market_assessment_key(['Россия']))
+        assert not saved['complete'] and saved['reviewed_ids'] == []
+
+        def accepted(model, system, prompt, schema, operation):
+            pid, group = next(iter(json.loads(prompt).items()))
+            fact = group['facts'][0]
+            return response([dict(product_id=int(pid), reason='Наблюдается спрос.',
+                                  direction='unclear', source_ids=[fact['source_id']],
+                                  evidence_quote=fact['excerpt'])])
+        monkeypatch.setattr(ai, '_completion', accepted)
         service._review_market(['Россия'], lambda _: None)
         assert service._cache(market_assessment_key(['Россия']))['complete']
     finally:
@@ -180,7 +191,7 @@ def test_newer_decline_demotes_old_volume_leader_without_losing_measurement(tmp_
             'Россия', '2026-11-21', {'official_statistics': True}), lambda _: None)
         rows = service.market_ranking(['Россия'])['rows']
         assert [row['name'] for row in rows] == ['чай', 'кофе']
-        assert rows[1]['demand_percent'] == 100
+        assert rows[1]['demand_percent'] is None
         assert 'спада' in rows[1]['rank_reason']
     finally:
         store.close()

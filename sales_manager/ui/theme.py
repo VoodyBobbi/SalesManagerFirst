@@ -58,13 +58,6 @@ def notice_tone(widget, tone):
     widget.update()
 
 
-def demand_background(percent):
-    """Muted blue-to-red demand indicator, legible with the common light text."""
-    ratio = max(0.0, min(1.0, percent / 100))
-    low, high = (38, 55, 71), (76, 47, 50)
-    return QColor(*(round(a + (b - a) * ratio) for a, b in zip(low, high)))
-
-
 class _RowHoverFilter(QObject):
     """Track the hovered row without consuming mouse or selection events."""
     def __init__(self, table):
@@ -241,8 +234,6 @@ QScrollBar::handle:horizontal { background: #626262; min-width: 28px; border-rad
 QScrollBar::handle:horizontal:hover { background: #858585; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
-QProgressBar { border: 1px solid #606060; border-radius: 4px; background: #292929; max-height: 8px; }
-QProgressBar::chunk { background: #6495ed; border-radius: 3px; }
 '''
 
 _icons = Path(__file__).parent

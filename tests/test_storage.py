@@ -36,6 +36,43 @@ def test_constraints_and_evidence_versioning(tmp_path):
     assert s.one('PRAGMA user_version')['user_version'] == max(MIGRATIONS)
 
 
+def test_schema_nine_recovers_legacy_unfinished_ai_reviews(tmp_path):
+    path = tmp_path / 'legacy.sqlite3'
+    db = sqlite3.connect(path)
+    for version in range(1, 10):
+        db.executescript(MIGRATIONS[version])
+    db.execute('PRAGMA user_version=9')
+    db.execute("UPDATE settings SET value='1500' WHERE key='ai.unconfirmed_tokens'")
+    db.execute("INSERT INTO cache VALUES('market_review:lost','[]',?)", (time.time() + 60,))
+    db.execute("INSERT INTO cache VALUES('market_review:success','[1]',?)", (time.time() + 60,))
+    stamp = now()
+    db.execute("INSERT INTO products VALUES(1,'Товар','товар',?)", (stamp,))
+    db.executemany("INSERT INTO companies(id,name,created_at) VALUES(?,?,?)",
+                   [(1, 'Кандидат', stamp), (2, 'Проверенная компания', stamp)])
+    db.executemany("""INSERT INTO company_fit(product_id,company_id,status,reason,ai_checked_key)
+        VALUES(1,?,'INSUFFICIENT_EVIDENCE',?,?)""", [
+            (1, 'Нужна проверка.', 'semantic-v6:attempt'),
+            (2, 'Данных недостаточно. Основание: «Цитата из источника»', 'semantic-v6:accepted')])
+    db.execute("INSERT INTO job_runs(id,kind,product_id,status,created_at,updated_at) VALUES(1,'companies',1,'complete',?,?)",
+               (stamp, stamp))
+    db.executemany("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(1,?,?,'done')",
+                   [(str(cid), json.dumps({'phase': 'fit_review', 'company_id': cid})) for cid in (1, 2)])
+    db.commit()
+    db.close()
+    store = Store(path)
+    try:
+        assert store.query('SELECT status FROM job_queue ORDER BY id') == [{'status': 'pending'}, {'status': 'done'}]
+        assert store.one('SELECT status,reason FROM job_runs') == {'status': 'complete_partial', 'reason': 'ai_pending'}
+        assert store.query('SELECT ai_checked_key FROM company_fit ORDER BY company_id') == [
+            {'ai_checked_key': ''}, {'ai_checked_key': 'semantic-v6:accepted'}]
+        assert store.query('SELECT key FROM cache') == [{'key': 'market_review:success'}]
+        assert {row['review_key'] for row in store.query('SELECT review_key FROM ai_review_holds')} == {
+            'market_review:lost', 'semantic-v6:attempt'}
+        assert store.get_setting('ai.unconfirmed_tokens') == 1500
+    finally:
+        store.close()
+
+
 def test_parallel_workers_keep_thread_local_connections(tmp_path):
     s = Store(tmp_path / 'db.sqlite3')
     def worker(i):
@@ -159,3 +196,20 @@ def test_startup_retention_is_throttled_and_damaged_source_ids_prevent_pruning(t
     store.retention()
     assert store.one('SELECT COUNT(*) AS count FROM sources')['count'] == 2
     store.close()
+
+
+def test_retention_ignores_absent_null_and_invalid_audit_references(tmp_path):
+    store = Store(tmp_path / 'retention.sqlite3')
+    try:
+        referenced, obsolete, *latest = [store.put_source('https://example.org', text=str(version))
+                                         for version in range(4)]
+        for details in ('{}', '{"note":"без источника"}', '{"previous_source_ids":null}',
+                        '{"previous_source_ids":[', json.dumps({'previous_source_ids': [referenced]})):
+            store.execute('INSERT INTO audit_events(event,details,created_at) VALUES(?,?,?)',
+                          ('fit_evidence_changed', details, now()))
+
+        store.retention()
+
+        assert {row['id'] for row in store.query('SELECT id FROM sources')} == {referenced, *latest}
+    finally:
+        store.close()

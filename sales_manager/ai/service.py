@@ -6,7 +6,7 @@ import ssl
 import threading
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -15,12 +15,13 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 import truststore
 
+from sales_manager.core.contacts import LOCAL_PART
 from sales_manager.storage import now
 from sales_manager.core.offer_fields import MAX_SUBJECT_LENGTH
 
 OAUTH = 'https://ngw.devices.sberbank.ru:9443/api/v2/oauth'
 BASE = 'https://api.giga.chat/v1'
-PROMPT_VERSION = 'offer-v5'
+PROMPT_VERSION = 'offer-v6-market-context'
 OFFER_SCHEMA = {
     'type': 'object',
     'properties': {
@@ -79,10 +80,28 @@ class GigaChatBudgetLimit(ValueError):
     """Local accounting rejected the request before transmission."""
 
 
+class ReviewAwaitingReconciliation(RuntimeError):
+    """The same review may already have consumed tokens."""
+
+
+POSSIBLY_CHARGED = (PossiblyChargedError, httpx.ReadTimeout, httpx.ReadError,
+                    httpx.WriteTimeout, httpx.WriteError, httpx.RemoteProtocolError)
+
+
 # Numerical claims must be grounded in source text, never in URL identifiers,
 # telephone numbers, company metadata or partial matches inside larger values.
 _NUMBER_VALUE = r'[+\-−]?(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:[.,]\d+)?'
 _NUMBER = re.compile(rf'(?<!\w){_NUMBER_VALUE}(?!\d)')
+_LINK_OR_EMAIL = re.compile(rf'https?://\S+|(?<![\w.+\-]){LOCAL_PART}@[\w.\-]+', re.I)
+_PHONE_SEPARATOR = r'[ \u00a0\u202f\-‐‑–]'
+_PHONE = re.compile(
+    rf'(?<![\w+])(?:(?P<ru>(?:\+7|8(?={_PHONE_SEPARATOR}|\()){_PHONE_SEPARATOR}*'
+    rf'(?:\([0-9]{{3}}\)|[0-9]{{3}}){_PHONE_SEPARATOR}*[0-9]{{3}}'
+    rf'{_PHONE_SEPARATOR}*[0-9]{{2}}{_PHONE_SEPARATOR}*[0-9]{{2}})|'
+    rf'(?P<local>(?:\([3489][0-9]{{2}}\){_PHONE_SEPARATOR}*|[3489][0-9]{{2}}{_PHONE_SEPARATOR})'
+    rf'[0-9]{{3}}{_PHONE_SEPARATOR}[0-9]{{2}}{_PHONE_SEPARATOR}[0-9]{{2}})|'
+    rf'\+1{_PHONE_SEPARATOR}*(?:\([0-9]{{3}}\)|[0-9]{{3}}){_PHONE_SEPARATOR}*[0-9]{{3}}'
+    rf'{_PHONE_SEPARATOR}*[0-9]{{4}}|\+[1-9][0-9]{{9,14}})(?!\w|[.,][0-9])')
 _QUANTITY = re.compile(
     rf'(?P<date>(?<!\w)[12]\d{{3}}-\d{{2}}(?:-\d{{2}})?(?!\d))|'
     r'\b(?:с|от)\s+(?P<calendar_start>[12]\d{3})\s+(?:до|по)\s+'
@@ -364,42 +383,68 @@ def _nonfactual_number(text, identity, start, end):
     )
 
 
-def _numeric_warnings(data, card, *, allow_nonfactual=False):
+def _blank_match(match):
+    return ' ' * len(match[0])
+
+
+def _phone_tokens(text):
+    for match in _PHONE.finditer(text):
+        start, end = match.span()
+        # A signed amount with a unit or currency marker still belongs to the
+        # numeric checker, even when its digits happen to match a phone shape.
+        if re.search(r'[$€₽]\s*$', text[:start]) or re.match(
+                r'\s*(?:[%$€₽]|руб\b|рубл\w*|процент\w*|доллар\w*|евро\b|eur\b|usd\b)',
+                text[end:], re.I):
+            continue
+        digits = re.sub(r'[^0-9]', '', match[0])
+        if match['local']:
+            digits = '7' + digits
+        elif match['ru']:
+            digits = '7' + digits[1:]
+        yield digits, start, end
+
+
+def _numeric_warnings(data, card, *, offer=False):
     """Check quantities against cited facts with matching units and context."""
     facts = []
+    phones = {number for number, _, _ in _phone_tokens(str(card.get('signature') or ''))} if offer else set()
     cited = set(data.get('source_ids', (source['id'] for source in card['sources'])))
     for source in card['sources']:
         if source['id'] not in cited:
             continue
-        text = str(source.get('text') or '')
-        # The source text may contain a company telephone; +7 is not evidence
-        # that it operates in seven cities. Ignore phone-like runs.
-        text = re.sub(r'(?<!\w)\+\d[\d() \u00a0\u202f-]{6,}\d', ' ', text)
-        # Don't use URLs or email digits as evidence either.
-        text = re.sub(r'https?://\S+|[a-z0-9._%+\-]+@[a-z0-9.\-]+', ' ', text, flags=re.I)
+        text = _LINK_OR_EMAIL.sub(_blank_match, str(source.get('text') or ''))
+        for number, start, end in _phone_tokens(text):
+            phones.add(number)
+            text = text[:start] + ' ' * (end - start) + text[end:]
         facts.extend((identity, words) for identity, words, _ in _numeric_claims(text))
     warnings = []
+    warned_phones = set()
     for field, label in (('subject', 'тема'), ('body', 'текст письма'), ('reason', 'обоснование')):
-        content = str(data[field])
+        original = content = str(data[field])
         # Keep character offsets for the excerpt shown beside each warning.
         for key in ('product', 'company', 'sender'):
             fixed = card.get(key)
             if isinstance(fixed, str) and fixed:
-                content = re.sub(re.escape(fixed), lambda match: ' ' * len(match[0]), content, flags=re.I)
-        content = re.sub(r'https?://\S+|[a-z0-9._%+\-]+@[a-z0-9.\-]+',
-                         lambda match: ' ' * len(match[0]), content, flags=re.I)
+                content = re.sub(re.escape(fixed), _blank_match, content, flags=re.I)
+        content = _LINK_OR_EMAIL.sub(_blank_match, content)
+        if offer:
+            for number, start, end in _phone_tokens(content):
+                if number not in phones and number not in warned_phones:
+                    warnings.append(f'Неподтверждённый телефон «{original[start:end]}» ({label})')
+                    warned_phones.add(number)
+                content = content[:start] + ' ' * (end - start) + content[end:]
         for identity, context, (start, end) in _numeric_claims(content):
-            if allow_nonfactual and field != 'reason' and _nonfactual_number(content, identity, start, end):
+            if offer and field != 'reason' and _nonfactual_number(content, identity, start, end):
                 continue
             if not any(identity == candidate and context & words for candidate, words in facts):
-                excerpt = str(data[field])[max(0, start - 28):end + 28].split()
+                excerpt = original[max(0, start - 28):end + 28].split()
                 warnings.append(f'«{" ".join(excerpt)}» ({label})')
     return list(dict.fromkeys(warnings))
 
 
-def _check_numeric_claims(data, card, *, allow_nonfactual=False):
-    if _numeric_warnings(data, card, allow_nonfactual=allow_nonfactual):
-        raise ValueError('УТП содержит неподтверждённые цифры или числовые факты. Проверьте источники.')
+def _check_numeric_claims(data, card, *, offer=False):
+    if _numeric_warnings(data, card, offer=offer):
+        raise ValueError('УТП содержит неподтверждённые цифры, числовые факты или телефон. Проверьте источники.')
 
 
 class AIService:
@@ -413,6 +458,7 @@ class AIService:
         self._credentials_hash = ''
         self._lock = threading.RLock()
         self._reserved_tokens = 0
+        self._review_request = (), False
 
     def _http(self):
         if self._client is None:
@@ -588,7 +634,7 @@ class AIService:
         activities = profile.get('activities')
         activities = [fact for fact in activities if isinstance(fact, dict)] if isinstance(activities, list) else []
         if require_fit:
-            return self._offer_card(card, company, source_ids, activities, profile)
+            return self._offer_card(card, company, source_ids, activities, profile, product_id)
 
         # Preserve the compact presentation and cache identity of explicit FIT review.
         ranked_sources = []
@@ -607,7 +653,7 @@ class AIService:
             raise ValueError('Нет сохранённых подтверждений. Обновите исследование компании.')
         return {**card, 'sources': sources}
 
-    def _offer_card(self, card, company, source_ids, activities, profile):
+    def _offer_card(self, card, company, source_ids, activities, profile, product_id):
         quotes = {}
         for fact in activities:
             source_id, quote = fact.get('source_id'), fact.get('quote')
@@ -665,9 +711,68 @@ class AIService:
                         summary.append(entry)
         if not sources:
             raise ValueError('Нет сохранённых подтверждений. Обновите исследование компании.')
+        # Append a tiny, independently sourced market-context bundle. Its
+        # cache is populated by ResearchService before GigaChat is called; no
+        # search or page parsing happens inside this AI service.
+        country = company.get('country') or ''
+        if not country:
+            from sales_manager.research.normalization import COUNTRIES
+            configured = self.store.get_setting('research.countries', list(COUNTRIES))
+            country = configured[0] if isinstance(configured, list) and configured else ''
+        cache_payload = json.dumps([product_id, country], ensure_ascii=False, sort_keys=True, default=str)
+        market_cache_key = 'offer-market-context:v1:' + hashlib.sha256(cache_payload.encode()).hexdigest()
+        market_context = []
+        existing_source_ids = {source['id'] for source in sources}
+        cached_context = self.store.one('SELECT value FROM cache WHERE key=? AND expires_at>?',
+                                        (market_cache_key, time.time()))
+        if cached_context:
+            try:
+                context_rows = json.loads(cached_context['value'])
+            except (TypeError, ValueError):
+                context_rows = []
+            if isinstance(context_rows, list):
+                for context in context_rows[:3]:
+                    if not isinstance(context, dict) or type(context.get('source_id')) is not int:
+                        continue
+                    source = self.store.one('SELECT id,url,title,text,fetched_at,published_at FROM sources WHERE id=?',
+                                            (context['source_id'],))
+                    if not source or not source['text'].strip():
+                        continue
+                    excerpt = context.get('excerpt') if isinstance(context.get('excerpt'), str) else ''
+                    if not excerpt or excerpt not in source['text']:
+                        excerpt = source['text'][:500]
+                    excerpt = excerpt[:500]
+                    market_source = {**source, 'text': excerpt,
+                                     'fetched_at': (source['fetched_at'] or '')[:10],
+                                     'published_at': (context.get('published_at') or source['published_at'] or '')[:10],
+                                     'role': 'market_context'}
+                    size = len(json.dumps(market_source, ensure_ascii=False).encode()) + 1
+                    if source['id'] not in existing_source_ids:
+                        if size > remaining:
+                            continue
+                        remaining -= size
+                        sources.append(market_source)
+                        existing_source_ids.add(source['id'])
+                    market_context.append({'excerpt': excerpt[:400], 'source_id': source['id'],
+                                           'url': source['url'], 'country': context.get('country') or country,
+                                           'published_at': market_source['published_at']})
+
         contact_channels = self.store.query('SELECT DISTINCT kind,scope FROM company_contacts WHERE company_id=? ORDER BY kind,scope',
                                             (company['id'],))
-        return {**card, 'sources': sources, 'activities': summary, 'contacts': contact_channels,
+        # Reuse validated, dated market observations. A missing observation is
+        # never turned into a claim or a synthetic percentage.
+        from sales_manager.research.market import _accepted_facts
+        from sales_manager.research.normalization import COUNTRIES
+        regions = [company['country']] if company.get('country') else self.store.get_setting('research.countries', list(COUNTRIES))
+        if not isinstance(regions, list):
+            regions = []
+        facts = _accepted_facts(self.store, regions, datetime.now(timezone.utc), product_id) if regions else []
+        facts.sort(key=lambda row: (row.get('published_at') or '', row.get('created_at') or ''), reverse=True)
+        market = [{'excerpt': row['excerpt'][:400], 'metric': row['metric'], 'period': row['period'],
+                   'country': row['country'], 'published_at': row['published_at'], 'url': row['url']}
+                  for row in facts[:3]]
+        return {**card, 'sources': sources, 'market_facts': market, 'market_context': market_context,
+                'activities': summary, 'contacts': contact_channels,
                 'location': {key: company[key] for key in ('country', 'region', 'branch_name') if company.get(key)},
                 'relationship': str(profile.get('relationship') or '')[:240]}
 
@@ -690,7 +795,7 @@ class AIService:
         if not data['body'].strip():
             raise ValueError('GigaChat вернул пустой текст УТП без подписи.')
         if not allow_numeric_warnings:
-            _check_numeric_claims(data, card, allow_nonfactual=True)
+            _check_numeric_claims(data, card, offer=True)
         used_sources = [source for source in card['sources'] if source['id'] in ids]
         plain_content = data['subject'] + ' ' + data['body'] + ' ' + data['reason']
         content = plain_content.casefold()
@@ -718,7 +823,7 @@ class AIService:
         result = {**data, 'subject': data['subject'].strip(), 'body': body,
                   'reason': data['reason'].strip(), 'source_ids': list(dict.fromkeys(ids))}
         if allow_numeric_warnings:
-            result['warnings'] = _numeric_warnings(data, card, allow_nonfactual=True)
+            result['warnings'] = _numeric_warnings(data, card, offer=True)
         return result
 
     def offer_numeric_warnings(self, offer):
@@ -746,14 +851,14 @@ class AIService:
                    for source_id in ids if source_id not in included]
         cited_card = {**card, 'sources': card['sources'] + [source for source in missing if source]}
         data = {**offer, 'source_ids': ids, 'body': _without_signature(offer['body'], card['signature'])}
-        return _numeric_warnings(data, cited_card, allow_nonfactual=True)
+        return _numeric_warnings(data, cited_card, offer=True)
 
     def generate_offer(self, product_id, company_id, force=False):
         with self._lock:
             old = self.store.one('SELECT * FROM offers WHERE product_id=? AND company_id=?',
                                  (product_id, company_id))
             # Human edits and already generated drafts are never silently overwritten.
-            if old and not force and old['edited']:
+            if old and not force and (old['edited'] or old['approved']):
                 return old
             attempt_query = 'SELECT id,status,updated_at FROM outbound_attempts WHERE offer_id=? ORDER BY id'
             attempts = self.store.query(attempt_query, (old['id'],)) if old else []
@@ -781,6 +886,10 @@ class AIService:
                 'Не утверждай потребности, проблемы или отсутствие товара у получателя. '
                 'Не придумывай цены, наличие, сроки, скидки, гарантии, реквизиты и возможности поставки. '
                 'Не обещай ничего от лица отправителя. Используй только сведения из карточки. '
+                'market_facts — проверенные датированные показатели; market_context — отдельные публикации о товаре, '
+                'а не доказательство спроса конкретной компании. Учитывай дату публикации: fetched_at означает дату '
+                'получения страницы, а не дату события. Если дата публикации неизвестна, не называй сведения текущим трендом. '
+                'Не превращай отдельную публикацию в утверждение о росте спроса или гарантированной востребованности. '
                 'Поля relationship и reason помогают сформулировать гипотезу. Деятельность и филиал сверяй '
                 'по источникам, fetched_at — дата получения сведений, а published_at — дата публикации. '
                 'Верни JSON: subject, body, reason, source_ids. source_ids — ID использованных источников. '
@@ -788,7 +897,8 @@ class AIService:
                 'Не добавляй подпись и контакты отправителя: приложение добавит сохранённую подпись само. '
                 'Никакой автоматической отправки, только черновик.'
             )
-            result = self._completion(model, system, prompt, OFFER_SCHEMA, 'offer')
+            review_key = f'offer:{product_id}:{company_id}:{cache_key}'
+            result = self._review_completion([review_key], model, system, prompt, OFFER_SCHEMA, 'offer', force=force)
             try:
                 choice = result['choices'][0]
                 if not isinstance(choice, dict):
@@ -835,7 +945,15 @@ class AIService:
         with self._lock:
             return self._complete_locked(model, system, prompt, schema, operation)
 
-    def _review_evidence(self, operation, payload, system, properties, validate):
+    def _review_completion(self, keys, model, system, prompt, schema, operation, *, force=False):
+        with self._lock:
+            self._review_request = keys, force
+            try:
+                return self._completion(model, system, prompt, schema, operation)
+            finally:
+                self._review_request = (), False
+
+    def _review_evidence(self, operation, payload, system, properties, validate, *, validate_cached=None):
         if not self.secrets.get('gigachat_key'):
             return []
         prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
@@ -845,23 +963,31 @@ class AIService:
             cached = self.store.one('SELECT value FROM cache WHERE key=? AND expires_at>?', (key, time.time()))
             if cached:
                 try:
-                    return validate(json.loads(cached['value']))
+                    rows = json.loads(cached['value'])
+                    result = (validate_cached or validate)(rows)
+                    if result or rows == []:
+                        return result
                 except (TypeError, ValueError, KeyError):
-                    self.store.execute('DELETE FROM cache WHERE key=?', (key,))
+                    pass
+                self.store.execute('DELETE FROM cache WHERE key=? AND value=?', (key, cached['value']))
             try:
-                response = self._completion(model, system, prompt, _list_schema(properties), operation)
+                response = self._review_completion([key], model, system, prompt, _list_schema(properties), operation)
                 rows = _completion_data(response)['results']
+                if not isinstance(rows, list):
+                    raise ValueError('Некорректный список результатов смысловой проверки.')
                 result = validate(rows)
-            except (PossiblyChargedError, httpx.ReadTimeout, httpx.ReadError,
-                    httpx.WriteTimeout, httpx.WriteError, httpx.RemoteProtocolError):
-                # Do not re-submit identical evidence while its spend is uncertain.
-                result = []
+            except POSSIBLY_CHARGED as exc:
+                raise PossiblyChargedError('Ответ GigaChat потерян. Сверьте возможный расход перед повтором.') from exc
+            except (ReviewAwaitingReconciliation, GigaChatRateLimit, GigaChatBudgetLimit):
+                raise
             except (KeyError, IndexError, TypeError, ValueError, RuntimeError, httpx.HTTPError):
-                if operation in ('market_review', 'product_names'):
-                    raise RuntimeError('Смысловая проверка временно недоступна. Сохранённые факты доступны для повторной оценки.')
-                return []
-            self.store.execute('INSERT OR REPLACE INTO cache(key,value,expires_at) VALUES(?,?,?)',
-                               (key, json.dumps(result, ensure_ascii=False), time.time() + 30 * 86400))
+                raise RuntimeError('Смысловая проверка временно недоступна. Факты сохранены для повторной оценки.') from None
+            # An omitted market product must be eligible again even if the
+            # next pass sends the identical packet.
+            if result or (not rows and operation in ('product_names', 'buyer_plan')):
+                ttl = (30 if result else 1) * 86400
+                self.store.execute('INSERT OR REPLACE INTO cache(key,value,expires_at) VALUES(?,?,?)',
+                                    (key, json.dumps(result, ensure_ascii=False), time.time() + ttl))
             return result
 
     def review_market(self, facts):
@@ -884,18 +1010,26 @@ class AIService:
                 group = groups.setdefault(fact['product_id'], [])
                 if len(group) < 5:
                     group.append(fact)
-        results, packet = [], []
+        packets, packet = [], []
         size = 0
         for pid in sorted(groups):
             group = groups[pid]
             weight = len(json.dumps(group, ensure_ascii=False))
             if packet and (len({row['product_id'] for row in packet}) >= 6 or size + weight > 6000):
-                results.extend(self._review_market_batch(packet))
+                packets.append(packet)
                 packet, size = [], 0
             packet.extend(group)
             size += weight
         if packet:
-            results.extend(self._review_market_batch(packet))
+            packets.append(packet)
+        results = []
+        for packet in packets:
+            try:
+                results.extend(self._review_market_batch(packet))
+            except (ValueError, RuntimeError):
+                if not results:
+                    raise
+                break
         return results
 
     def _review_market_batch(self, facts):
@@ -977,35 +1111,61 @@ class AIService:
 
     def review_product_names(self, candidates):
         """Classify ambiguous names after technical demand validation, in packets."""
-        from sales_manager.research.normalization import clean_text, normalize_product, UNSAFE
+        from sales_manager.research.market import extract_observations
+        from sales_manager.research.normalization import clean_text, normalize_product, UNSAFE, _form
+
+        def mentions(name, text):
+            return bool(re.search(r'(?<![\w-])' + re.escape(name) + r'(?![\w-])', text))
+
+        def same_product_fact(name, kind, quote, context):
+            words = name.split()
+            while len(words) > 1:
+                modifier = _form(words[0], 'ADJF')
+                if not modifier or modifier.normal_form not in ('новый', 'популярный', 'востребованный'):
+                    break
+                words.pop(0)
+            if ' '.join(words) != kind or not mentions(name, quote):
+                return False
+            excerpts = {clean_text(fact['excerpt']) for fact in extract_observations(kind, context)}
+            return any(excerpt in excerpts and mentions(name, excerpt) and (quote in excerpt or excerpt in quote)
+                       for fact in extract_observations(name, context)
+                       if (excerpt := clean_text(fact['excerpt'])))
+
         results = []
         for offset in range(0, len(candidates), 6):
             evidence = {str(index): {key: item[key] for key in ('name', 'context', 'source_id')}
                         for index, item in enumerate(candidates[offset:offset + 6])}
-            def validate(rows):
+            def validate(rows, from_cache=False):
+                if not isinstance(rows, list):
+                    raise ValueError('Некорректный список названий товаров.')
                 accepted = {}
-                for row in rows if isinstance(rows, list) else []:
+                for row in rows:
                     if not isinstance(row, dict) or type(row.get('slot')) is not int:
                         continue
                     slot = str(row['slot'])
                     item = evidence.get(slot)
                     if not item or row.get('is_product') is not True:
                         continue
-                    kind, quote = row.get('kind'), row.get('evidence_quote')
+                    kind = row.get('source_kind', row.get('kind')) if from_cache else row.get('kind')
+                    quote = row.get('evidence_quote')
                     if (not isinstance(kind, str) or not isinstance(quote, str)
                             or not 2 <= len(kind) <= 100 or not 15 <= len(quote) <= 350
-                            or quote not in item['context'] or clean_text(kind) not in clean_text(quote)
-                            or UNSAFE.search(kind)):
+                            or quote not in item['context'] or UNSAFE.search(kind)):
                         continue
+                    name, literal, folded_quote = clean_text(item['name']), clean_text(kind), clean_text(quote)
                     try:
+                        canonical_name = normalize_product(name)
+                        # Older cache rows stored only the canonical name.
+                        if from_cache and 'source_kind' not in row and kind == canonical_name and mentions(name, folded_quote):
+                            kind, literal = item['name'], name
                         normalized = normalize_product(kind)
                     except ValueError:
                         continue
-                    # Only canonicalize a literal name; do not merge distinct products
-                    # or introduce a model's unsupported broader category.
-                    if normalized != normalize_product(item['name']):
+                    if (not mentions(literal, folded_quote) or not mentions(name, folded_quote)
+                            or (literal != name and not same_product_fact(name, literal, folded_quote, item['context']))):
                         continue
-                    accepted[slot] = {**row, **item, 'kind': normalized,
+                    accepted[slot] = {**item, 'slot': row['slot'], 'is_product': True,
+                                      'kind': normalized, 'source_kind': kind, 'evidence_quote': quote,
                                       'needs_research': row.get('needs_research') is True}
                 return list(accepted.values())
             system = ('Классифицируй неоднозначные названия в коротких проверенных фактах о спросе. '
@@ -1020,7 +1180,8 @@ class AIService:
             properties = {'slot': {'type': 'integer'}, 'is_product': {'type': 'boolean'},
                           'kind': {'type': 'string'}, 'needs_research': {'type': 'boolean'},
                           'evidence_quote': {'type': 'string'}}
-            results.extend(self._review_evidence('product_names', evidence, system, properties, validate))
+            results.extend(self._review_evidence('product_names', evidence, system, properties, validate,
+                                                 validate_cached=lambda rows: validate(rows, from_cache=True)))
         return results
 
     def review_buyer_segments(self, product, facts):
@@ -1082,27 +1243,39 @@ class AIService:
             with self.store.db as db:
                 db.execute('INSERT INTO usage_log(provider,operation,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?)',
                            ('gigachat', 'manual_reconciliation', actual_tokens, 0, now()))
+                db.execute('DELETE FROM ai_review_holds')
                 for key, value in [('ai.unconfirmed_tokens', 0), ('ai.usage_incomplete', False), ('ai.uncertain_requests', 0)]:
                     db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                                (key, json.dumps(value)))
                 db.execute('INSERT INTO audit_events(event,details,created_at) VALUES(?,?,?)',
                            ('ai_usage_reconciled', f'Оценка: {estimate}; по данным пользователя: {actual_tokens}', now()))
 
+    @staticmethod
+    def _save_reserve(db, tokens):
+        db.executemany('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                       [('ai.unconfirmed_tokens', json.dumps(tokens)), ('ai.usage_incomplete', json.dumps(bool(tokens)))])
+
     def _complete_locked(self, model, system, prompt, schema, operation):
-        used = self.store.token_usage()
         # A local safety estimate, NOT actual GigaChat tokenization: raw UTF-8
         # bytes per token greatly overestimate Russian prompts and needlessly
         # block drafts. Real consumption is taken exclusively from API usage.
         reserve = (len((system + prompt).encode('utf-8')) + 1) // 2 + 1200 + 128
-        unconfirmed = max(0, int(self.store.get_setting('ai.unconfirmed_tokens', 0) or 0))
-        if used + unconfirmed + self._reserved_tokens + reserve > int(self.store.get_setting('ai.token_limit', 30000)):
-            raise GigaChatBudgetLimit('Лимит токенов GigaChat. Сверьте неподтверждённый расход или измените лимит в настройках.')
-        # Persist before sending: a crash must not silently free a request that
-        # might already have reached the provider.
+        keys, force = self._review_request
+        held = []
+        # Persist both the reserve and holds before sending. A crash cannot
+        # leave a hold without a reserve that the user can reconcile.
         with self.store.db as db:
-            for key, value in [('ai.unconfirmed_tokens', unconfirmed + reserve), ('ai.usage_incomplete', True)]:
-                db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                           (key, json.dumps(value)))
+            db.execute('BEGIN IMMEDIATE')
+            for key in keys:
+                row = db.execute('INSERT OR IGNORE INTO ai_review_holds(review_key) VALUES(?)', (key,))
+                if row.rowcount:
+                    held.append((key,))
+                elif not force:
+                    raise ReviewAwaitingReconciliation('Повтор оценки ожидает сверки расхода GigaChat.')
+            unconfirmed = max(0, int(self.store.get_setting('ai.unconfirmed_tokens', 0) or 0))
+            if self.store.token_usage() + unconfirmed + reserve > int(self.store.get_setting('ai.token_limit', 30000)):
+                raise GigaChatBudgetLimit('Лимит токенов GigaChat. Сверьте неподтверждённый расход или измените лимит в настройках.')
+            self._save_reserve(db, unconfirmed + reserve)
         self._reserved_tokens += reserve
         try:
             result = self._request('POST', '/chat/completions', json={
@@ -1112,16 +1285,17 @@ class AIService:
             })
             if not isinstance(result, dict):
                 raise PossiblyChargedError('GigaChat: неверная структура ответа. Расход токенов неизвестен.')
-        except (PossiblyChargedError, httpx.ReadTimeout, httpx.ReadError,
-                httpx.WriteTimeout, httpx.WriteError, httpx.RemoteProtocolError):
+        except POSSIBLY_CHARGED:
             # Server may have consumed tokens even if the response never arrived.
             # This is a conservative allowance, NOT confirmed provider billing.
             self.store.set_setting('ai.uncertain_requests',
                                    int(self.store.get_setting('ai.uncertain_requests', 0) or 0) + 1)
             raise
         except Exception:
-            self.store.set_setting('ai.unconfirmed_tokens', unconfirmed)
-            self.store.set_setting('ai.usage_incomplete', bool(unconfirmed))
+            with self.store.db as db:
+                db.execute('BEGIN IMMEDIATE')
+                self._save_reserve(db, max(0, self.store.get_setting('ai.unconfirmed_tokens', 0) - reserve))
+                db.executemany('DELETE FROM ai_review_holds WHERE review_key=?', held)
             raise
         finally:
             self._reserved_tokens -= reserve
@@ -1129,26 +1303,21 @@ class AIService:
         usage = usage if isinstance(usage, dict) else {}
         incoming = usage.get('prompt_tokens', usage.get('input_tokens'))
         outgoing = usage.get('completion_tokens', usage.get('output_tokens'))
-        if type(incoming) is int and type(outgoing) is int and incoming >= 0 and outgoing >= 0:
-            with self.store.db as db:
-                db.execute('INSERT INTO usage_log(provider,operation,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?)',
-                           ('gigachat', operation, incoming, outgoing, now()))
-                for key, value in [('ai.unconfirmed_tokens', unconfirmed), ('ai.usage_incomplete', bool(unconfirmed))]:
-                    db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                               (key, json.dumps(value)))
-        else:
-            self.store.execute('INSERT INTO usage_log(provider,operation,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?)',
-                               ('gigachat', operation, None, None, now()))
-            # The API accepted the request but did not return usage. Record an
-            # explicit, *unconfirmed* estimate in persistent storage so missing
-            # statistics cannot silently disable the configured budget. Unlike
-            # a failed request, this may have consumed real provider tokens.
-            self.store.set_setting('ai.unconfirmed_tokens', unconfirmed + reserve)
-            self.store.set_setting('ai.usage_incomplete', True)
+        known_usage = type(incoming) is int and type(outgoing) is int and incoming >= 0 and outgoing >= 0
+        with self.store.db as db:
+            db.execute('BEGIN IMMEDIATE')
+            if known_usage:
+                self._save_reserve(db, max(0, self.store.get_setting('ai.unconfirmed_tokens', 0) - reserve))
+            else:
+                # A received result without statistics still consumes the reserve.
+                incoming = outgoing = None
+            db.execute('INSERT INTO usage_log(provider,operation,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?)',
+                       ('gigachat', operation, incoming, outgoing, now()))
+            db.executemany('DELETE FROM ai_review_holds WHERE review_key=?', held)
         return result
 
     def _fit_context(self, product_id, company_id):
-        snapshot = self.store.one('SELECT status,reason,source_ids,manual,fit_key FROM company_fit WHERE product_id=? AND company_id=?',
+        snapshot = self.store.one('SELECT status,reason,source_ids,manual,fit_key,activity_profile FROM company_fit WHERE product_id=? AND company_id=?',
                                   (product_id, company_id))
         if not snapshot:
             raise ValueError('Недостаточно фактов для оценки компании.')
@@ -1168,6 +1337,31 @@ class AIService:
         attempt_key = 'semantic-v6:' + hashlib.sha256((key + credential_hash).encode()).hexdigest()
         return snapshot, card, full_sources, model, payload, key, attempt_key
 
+    @staticmethod
+    def _fit_batch_context(context):
+        from sales_manager.research.fit_rules import semantic_review_passages
+
+        snapshot, card, full_sources, model, _, key, attempt_key = context
+        try:
+            profile = json.loads(snapshot['activity_profile'] or '{}')
+        except (TypeError, ValueError):
+            profile = {}
+        activities = profile.get('activities') if isinstance(profile, dict) else None
+        activities = [item for item in activities if isinstance(item, dict)] if isinstance(activities, list) else []
+
+        sources = []
+        remaining = 1299  # 1300 characters for the serialized evidence array, including brackets.
+        for passage in semantic_review_passages(card['product'], full_sources, activities):
+            weight = len(json.dumps(passage, ensure_ascii=False, separators=(',', ':'))) + 1
+            if weight <= remaining:
+                sources.append(passage)
+                remaining -= weight
+        compact = {'product': card['product'], 'company': card['company'], 'sources': sources}
+        payload = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
+        cache_key = 'fit:' + hashlib.sha256(('batch-v1' + key + payload).encode()).hexdigest()
+        # Both presentations share the hold for the same original evidence.
+        return snapshot, compact, full_sources, model, payload, cache_key, attempt_key
+
     def _cached_fit(self, key, card, full_sources):
         cached = self.store.one('SELECT value FROM cache WHERE key=? AND expires_at>?', (key, time.time()))
         if cached:
@@ -1181,49 +1375,39 @@ class AIService:
         self.store.execute('INSERT OR REPLACE INTO cache(key,value,expires_at) VALUES(?,?,?)',
                            (key, json.dumps(result, ensure_ascii=False), time.time() + 30 * 86400))
 
-    def _mark_fit_attempt(self, product_id, company_id, snapshot, attempt_key):
-        with self.store.db as db:
-            changed = db.execute('''UPDATE company_fit SET ai_checked_key=? WHERE product_id=? AND company_id=?
-                AND status IS ? AND reason IS ? AND source_ids IS ? AND manual IS ? AND fit_key IS ?''',
-                (attempt_key, product_id, company_id, snapshot['status'], snapshot['reason'],
-                 snapshot['source_ids'], snapshot['manual'], snapshot['fit_key']))
-            return bool(changed.rowcount)
-
-    def _unmark_fit_attempt(self, product_id, company_id, attempt_key):
-        self.store.execute("UPDATE company_fit SET ai_checked_key='' WHERE product_id=? AND company_id=? AND ai_checked_key=?",
-                           (product_id, company_id, attempt_key))
-
     def assess_fit(self, product_id, company_id, force=False):
         """Explicit semantic review of already saved facts."""
         with self._lock:
-            snapshot, card, full_sources, model, payload, key, attempt_key = self._fit_context(product_id, company_id)
+            context = self._fit_context(product_id, company_id)
+            snapshot, card, full_sources, _, _, key, attempt_key = context
             result = self._cached_fit(key, card, full_sources)
+            if result is None:
+                _, compact, _, _, _, batch_key, _ = self._fit_batch_context(context)
+                result = self._cached_fit(batch_key, compact, full_sources)
             if result is not None:
                 self._save_fit_result(product_id, company_id, result, snapshot, attempt_key)
                 return result
-            # One automatic semantic attempt per unchanged facts/model/credentials,
-            # including failed transport or invalid output. An explicit UI retry
-            # may set force=True; accepted cached results still do not spend tokens.
-            fit = self.store.one('SELECT ai_checked_key FROM company_fit WHERE product_id=? AND company_id=?',
-                                 (product_id, company_id))
-            if fit['ai_checked_key'] == attempt_key and not force:
-                raise ValueError('Кандидат сохранён: нужна проверка применимости.')
-            if not self._mark_fit_attempt(product_id, company_id, snapshot, attempt_key):
-                raise ValueError('Оценка компании уже изменена. Обновите карточку.')
-            try:
-                response = self._completion(model, FIT_INSTRUCTIONS, payload, FIT_SCHEMA, 'fit')
-            except (GigaChatRateLimit, GigaChatBudgetLimit):
-                self._unmark_fit_attempt(product_id, company_id, attempt_key)
-                raise
-            try:
-                result = self._validate_fit_result(_completion_data(response), card, full_sources)
-            except (KeyError, IndexError, TypeError, ValueError) as exc:
-                raise ValueError('GigaChat не подтвердил оценку источниками. Решение не изменено.') from exc
-            self._save_fit_result(product_id, company_id, result, snapshot, attempt_key)
-            self._remember_fit(key, result)
-            return result
+            return self._request_fit(product_id, company_id, context, force=force)
 
-    def assess_fit_batch(self, pairs):
+    def _request_fit(self, product_id, company_id, context, *, force=False):
+        snapshot, card, full_sources, model, payload, key, attempt_key = context
+        fit = self.store.one('SELECT ai_checked_key FROM company_fit WHERE product_id=? AND company_id=?',
+                             (product_id, company_id))
+        if fit and fit['ai_checked_key'] == attempt_key and not force:
+            raise ValueError('Кандидат сохранён: нужна проверка применимости.')
+        generation = self.store.get_setting('ai.connection_generation', '')
+        response = self._review_completion([attempt_key], model, FIT_INSTRUCTIONS, payload, FIT_SCHEMA, 'fit', force=force)
+        if generation != self.store.get_setting('ai.connection_generation', ''):
+            raise ValueError('Подключение GigaChat изменилось. Повторите оценку компании.')
+        try:
+            result = self._validate_fit_result(_completion_data(response), card, full_sources)
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise ValueError('GigaChat не подтвердил оценку источниками. Решение не изменено.') from exc
+        self._save_fit_result(product_id, company_id, result, snapshot, attempt_key)
+        self._remember_fit(key, result)
+        return result
+
+    def assess_fit_batch(self, pairs, *, on_unavailable=None):
         """Review up to four ambiguous company cards per request."""
         if not self.secrets.get('gigachat_key'):
             return {}
@@ -1232,8 +1416,8 @@ class AIService:
         with self._lock:
             for product_id, company_id in dict.fromkeys(pairs):
                 try:
-                    context = self._fit_context(product_id, company_id)
-                    snapshot, card, full_sources, model, _, key, attempt_key = context
+                    context = self._fit_batch_context(self._fit_context(product_id, company_id))
+                    snapshot, card, full_sources, _, _, key, attempt_key = context
                     if snapshot['status'] != 'INSUFFICIENT_EVIDENCE':
                         continue
                     result = self._cached_fit(key, card, full_sources)
@@ -1243,20 +1427,27 @@ class AIService:
                         continue
                     existing = self.store.one('SELECT ai_checked_key FROM company_fit WHERE product_id=? AND company_id=?',
                                               (product_id, company_id))
-                    if existing and existing['ai_checked_key'] != attempt_key:
+                    if (existing and existing['ai_checked_key'] != attempt_key
+                            and not self.store.one('SELECT 1 FROM ai_review_holds WHERE review_key=?', (attempt_key,))):
                         pending.append(((product_id, company_id), context))
                 except (KeyError, TypeError, ValueError):
                     continue
             for start in range(0, len(pending), 4):
                 group = pending[start:start + 4]
-                if len(group) == 1:
-                    pair, _ = group[0]
-                    try:
-                        results[pair] = self.assess_fit(*pair)
-                    except (ValueError, RuntimeError, httpx.HTTPError):
-                        pass
-                else:
-                    results.update(self._request_fit_batch(group))
+                try:
+                    if len(group) == 1:
+                        pair, context = group[0]
+                        results[pair] = self._request_fit(*pair, context)
+                    else:
+                        results.update(self._request_fit_batch(group))
+                except (GigaChatBudgetLimit, RuntimeError, httpx.HTTPError) as exc:
+                    if on_unavailable:
+                        on_unavailable(str(exc) if isinstance(exc, (GigaChatBudgetLimit, GigaChatRateLimit,
+                                                                     PossiblyChargedError, ReviewAwaitingReconciliation))
+                                       else 'GigaChat временно недоступен. Проверки сохранены.')
+                    break
+                except ValueError:
+                    continue
         return results
 
     def _request_fit_batch(self, group):
@@ -1265,29 +1456,23 @@ class AIService:
         generation = self.store.get_setting('ai.connection_generation', '')
         for pair, context in group:
             snapshot, card, full_sources, prepared_model, _, key, attempt_key = context
-            if prepared_model != model or not self._mark_fit_attempt(*pair, snapshot, attempt_key):
+            if prepared_model != model:
                 continue
             slot = len(entries) + 1
-            sources = [{'id': source['id'], 'text': source['text'][:650]} for source in card['sources'][:2]]
-            compact = {'product': card['product'], 'company': card['company'], 'sources': sources}
-            entries.append({'slot': slot, **compact})
-            context_by_slot[slot] = (pair, snapshot, compact, full_sources, key, attempt_key)
+            entries.append({'slot': slot, **card})
+            context_by_slot[slot] = (pair, snapshot, card, full_sources, key, attempt_key)
         if not entries:
             return {}
         properties = {'slot': {'type': 'integer'}, **FIT_SCHEMA['properties']}
         system = FIT_INSTRUCTIONS + ' Рассматривай каждую запись отдельно. Для каждого вывода верни соответствующий slot.'
         prompt = json.dumps(entries, ensure_ascii=False, separators=(',', ':'))
-        try:
-            items = _completion_data(self._completion(model, system, prompt, _list_schema(properties), 'fit_batch'))['results']
-        except (GigaChatRateLimit, GigaChatBudgetLimit):
-            for pair, _, _, _, _, attempt_key in context_by_slot.values():
-                self._unmark_fit_attempt(*pair, attempt_key)
-            return {}
-        except (KeyError, IndexError, TypeError, ValueError, RuntimeError, httpx.HTTPError):
-            return {}
+        keys = [item[-1] for item in context_by_slot.values()]
+        response = self._review_completion(keys, model, system, prompt, _list_schema(properties), 'fit_batch')
         if generation != self.store.get_setting('ai.connection_generation', ''):
-            for pair, _, _, _, _, attempt_key in context_by_slot.values():
-                self._unmark_fit_attempt(*pair, attempt_key)
+            return {}
+        try:
+            items = _completion_data(response)['results']
+        except (KeyError, IndexError, TypeError, ValueError):
             return {}
         results = {}
         if not isinstance(items, list):
@@ -1320,6 +1505,8 @@ class AIService:
             raise ValueError()
         if not isinstance(quote, str) or len(quote) < 15 or not any(quote in source['text'] for source in card['sources'] if source['id'] in ids):
             raise ValueError()
+        if not any(quote in source['text'] for source in full_sources if source['id'] in ids):
+            raise ValueError()
         if status == 'FIT' and not reason.startswith('Гипотеза:'):
             raise ValueError()
         _check_numeric_claims({'subject': '', 'body': '', 'reason': reason, 'source_ids': ids}, card)
@@ -1339,7 +1526,7 @@ class AIService:
     def _save_fit_result(self, product_id, company_id, result, snapshot, attempt_key):
         with self.store.db as db:
             db.execute('BEGIN IMMEDIATE')
-            current = db.execute('SELECT status,reason,source_ids,manual,fit_key FROM company_fit WHERE product_id=? AND company_id=?',
+            current = db.execute('SELECT status,reason,source_ids,manual,fit_key,activity_profile FROM company_fit WHERE product_id=? AND company_id=?',
                                  (product_id, company_id)).fetchone()
             if current is None or dict(current) != snapshot:
                 raise ValueError('Оценка компании уже изменена. Обновите карточку; прежний ответ ИИ пропущен.')

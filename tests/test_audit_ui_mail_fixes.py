@@ -198,7 +198,9 @@ def test_rejected_automatic_candidate_can_be_found_and_reconsidered(window):
     window.open_product(pid)
     assert window.company_rows == []
     window.company_filter.setCurrentText('Не подходят')
-    assert [row['id'] for row in window.company_rows] == [cid]
+    assert window.company_rows == []
+    from sales_manager.core.company_listing import visible_companies
+    assert cid in {row['id'] for row in visible_companies(window.store, pid, include_rejected=True)}
     window.store.set_company_fit_manual(pid, cid, 'FIT', 'Проверено вручную')
     window.company_filter.setCurrentText('Все')
     assert [row['id'] for row in window.company_rows] == [cid]
@@ -288,7 +290,7 @@ def test_manual_research_does_not_switch_to_old_startup_context(window, monkeypa
     assert not window.recovery_timer.isActive()
 
 
-def test_startup_recovery_still_restores_saved_context(window, monkeypatch, qtbot):
+def test_startup_recovery_does_not_restart_saved_context(window, monkeypatch, qtbot):
     old = window.store.execute('INSERT INTO job_runs(kind,status,countries,created_at,updated_at) VALUES(?,?,?,?,?)',
                                ('market', 'interrupted', json.dumps(['Беларусь']), now(), now()))
     window.store.execute('INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,?)',
@@ -298,5 +300,6 @@ def test_startup_recovery_still_restores_saved_context(window, monkeypatch, qtbo
     monkeypatch.setattr(window.research, 'resume_market', lambda run_id, *args: calls.append(run_id) or {'status': 'interrupted'}, raising=False)
     window.recover_research()
     qtbot.waitUntil(lambda: not window.workers)
-    assert calls == [old]
-    assert window.countries == ['Беларусь']
+    assert calls == []
+    assert not window.recovery_timer.isActive()
+    assert window.store.one('SELECT status FROM job_runs WHERE id=?', (old,))['status'] == 'interrupted'

@@ -65,7 +65,10 @@ def apply_settings(store, secrets, settings, credentials, mail_values=None, mail
                         THEN mail_accounts.last_uid ELSE 0 END,
                     uidvalidity=CASE WHEN excluded.connected=1 AND mail_accounts.email=excluded.email
                         AND mail_accounts.imap_host=excluded.imap_host AND mail_accounts.imap_port=excluded.imap_port
-                        THEN mail_accounts.uidvalidity ELSE '' END
+                        THEN mail_accounts.uidvalidity ELSE '' END,
+                    reply_folders=CASE WHEN mail_accounts.email=excluded.email
+                        AND mail_accounts.imap_host=excluded.imap_host AND mail_accounts.imap_port=excluded.imap_port
+                        THEN mail_accounts.reply_folders ELSE '[]' END
                 ''', tuple(mail_values) + (int(sent_folder is not None), sent_folder or '', now()))
             for key, value in changed.items():
                 # Mark BEFORE set: a backend is allowed to modify the entry

@@ -1,5 +1,8 @@
 import re
+import socket
 import sqlite3
+import subprocess
+import sys
 import threading
 
 import httpx
@@ -73,6 +76,46 @@ def test_running_instance_lock_is_preserved(qapp, tmp_path, monkeypatch):
     assert 'PID' in messages[0]
     assert running.isLocked()
     running.unlock()
+
+
+@pytest.mark.skipif(sys.platform == 'win32' and not socket.gethostname().isascii(),
+                    reason='Qt cannot reliably recover a Windows lock on a host with a non-ASCII name')
+def test_lock_recovers_after_another_process_is_terminated(qtbot, tmp_path, monkeypatch):
+    path = tmp_path / 'application.lock'
+    ready = tmp_path / 'ready'
+    code = '''
+import os
+import sys
+from pathlib import Path
+from PySide6.QtCore import QCoreApplication, QLockFile
+
+application = QCoreApplication([])
+lock = QLockFile(sys.argv[1])
+lock.setStaleLockTime(0)
+assert lock.tryLock(0)
+Path(sys.argv[2]).write_text(str(os.getpid()), encoding='ascii')
+sys.stdin.read(1)
+os._exit(23)
+'''
+    monkeypatch.setattr(app, 'confirm', lambda *args: pytest.fail('Asked to remove a process lock'))
+    messages = []
+    monkeypatch.setattr(app.QMessageBox, 'information', lambda *args: messages.append(args[-1]))
+    with subprocess.Popen([sys.executable, '-c', code, str(path), str(ready)], stdin=subprocess.PIPE) as child:
+        try:
+            qtbot.waitUntil(lambda: ready.exists() and ready.stat().st_size > 0, timeout=5000)
+            assert not app.acquire_lock(QLockFile(str(path)))
+            assert f'PID {ready.read_text(encoding="ascii")}' in messages[0]
+        finally:
+            child.communicate(b'x', timeout=5)
+        assert child.returncode == 23
+
+    assert path.exists()
+    recovered = QLockFile(str(path))
+    try:
+        assert app.acquire_lock(recovered)
+        assert recovered.isLocked()
+    finally:
+        recovered.unlock()
 
 
 def test_lock_created_during_recovery_dialog_is_preserved(qapp, tmp_path, monkeypatch):

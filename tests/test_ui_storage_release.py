@@ -61,10 +61,10 @@ def test_manual_decision_updates_table_and_keeps_contact_rules(window, qtbot, st
     assert window.store.query('SELECT * FROM company_contacts') == contacts
     assert window.store.query('SELECT * FROM permissions') == permissions
     assert window.store.query('SELECT * FROM opt_out') == opt_out
-    assert window.company_rows[0]['fit_status'] == status
+    assert [row['fit_status'] for row in window.company_rows] == ([status] if status == 'FIT' else [])
     if status == 'FIT':
         control = window.company_table.cellWidget(0, 3)
-        assert any(button.text() == 'УТП' for button in [control] + control.findChildren(QPushButton))
+        assert any(button.text() == 'Отправить УТП' for button in [control] + control.findChildren(QPushButton))
     event = window.store.one("SELECT details FROM audit_events WHERE event='fit.manual_decision'")
     assert json.loads(event['details'])['status'] == status
     dialog.close()

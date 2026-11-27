@@ -61,6 +61,14 @@ def test_successful_refresh_keeps_manual_and_unvisited_contacts(service):
         'new@buyer.ru', 'manual@buyer.ru', 'other@buyer.ru'}
 
 
+def test_empty_static_refresh_keeps_previously_documented_email(service):
+    cid = crawl(service, saved_page(service, emails=['old@buyer.ru']))
+    original = service.store.one('SELECT source_id,checked_at FROM company_contacts')
+    crawl(service, saved_page(service, text='Кофейня. Контакты загружаются на странице.'))
+    assert [row['email'] for row in company_emails(service.store, cid)] == ['old@buyer.ru']
+    assert service.store.one('SELECT source_id,checked_at FROM company_contacts') == original
+
+
 def test_partial_crawl_does_not_retire_contacts(service):
     cid = crawl(service, saved_page(service, emails=['old@buyer.ru']))
     fresh = saved_page(service, emails=['new@buyer.ru'])
@@ -144,7 +152,8 @@ def test_xml_download_negotiates_supported_media_types(monkeypatch, media_type):
         def getresponse(self):
             pieces = iter([b'<feed/>', b''])
             return SimpleNamespace(status=200 if media_type in self.accept.split(',') else 406,
-                                   getheaders=lambda: [('Content-Type', media_type)], read=lambda _: next(pieces))
+                                   getheaders=lambda: [('Content-Type', media_type)], read=lambda _: next(pieces),
+                                   close=lambda: None)
 
         def close(self):
             pass

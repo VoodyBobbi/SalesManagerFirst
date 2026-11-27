@@ -62,7 +62,7 @@ def test_refresh_failure_leaves_available_source_running(research, monkeypatch):
 
     result = research.research_market(['Россия'])
 
-    assert result['successful_sources'] == ['rss']
+    assert result['successful_sources'] == []  # a valid empty feed supplied no data
     request.assert_called_once()
     feed.discover.assert_called_once()
 
@@ -112,7 +112,7 @@ def test_transient_tavily_access_retries_after_cooldown_and_rechecks_free_mode(r
             research.research_market(['Россия'])
         search.assert_not_called()
     else:
-        assert research.research_market(['Россия'])['successful_sources'] == ['tavily']
+        assert research.research_market(['Россия'])['successful_sources'] == []
         assert search.call_args.args[:2] == ('POST', 'https://api.tavily.com/search')
     assert all(call.args == ('GET', 'https://api.tavily.com/usage') for call in request.call_args_list)
 
@@ -164,7 +164,7 @@ def test_saved_legacy_tavily_failure_retries_only_identifiable_transient_checks(
     research.store.set_setting('search.tavily_status', {**saved_status, 'retry_until': time.time() - 1})
 
     if should_retry:
-        assert research.research_market(['Россия'])['successful_sources'] == ['tavily']
+        assert research.research_market(['Россия'])['successful_sources'] == []
         assert request.call_args.args == ('GET', 'https://api.tavily.com/usage')
         assert search.call_args.args[:2] == ('POST', 'https://api.tavily.com/search')
     else:

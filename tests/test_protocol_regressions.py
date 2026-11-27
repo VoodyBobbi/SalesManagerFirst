@@ -56,7 +56,7 @@ def test_charset_parameter_accepts_case_quotes_and_spacing(monkeypatch, charset)
 
 @pytest.mark.parametrize('month,name', list(enumerate(
     ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'], 1)))
-def test_first_imap_sync_uses_english_month_without_locale_formatting(monkeypatch, tmp_path, month, name):
+def test_first_imap_sync_does_not_exclude_old_messages(monkeypatch, tmp_path, month, name):
     import sales_manager.mail.service as module
 
     class NoLocaleDateTime(datetime):
@@ -83,12 +83,13 @@ def test_first_imap_sync_uses_english_month_without_locale_formatting(monkeypatc
                       ('<first@business.example>', 'outgoing', 'sender@business.example',
                        f'2026-{month:02d}-14T12:00:00+00:00'))
         mail = MailService(store, object())
-        account = {'email': 'sender@business.example', 'last_uid': 0, 'uidvalidity': ''}
+        account = {'email': 'sender@business.example', 'imap_host': 'imap.example', 'imap_port': 993,
+                   'last_uid': 0, 'uidvalidity': ''}
         monkeypatch.setattr(mail, '_account', lambda **kwargs: (account, 'synthetic'))
         monkeypatch.setattr(mail, 'reconcile', lambda: None)
         inbox = Inbox()
         monkeypatch.setattr(mail, '_imap', lambda *args: inbox)
         assert mail.sync() == 'Почта обновлена'
-        assert inbox.queries == (None, 'SINCE', f'13-{name}-2026')
+        assert inbox.queries == (None, 'ALL')
     finally:
         store.close()

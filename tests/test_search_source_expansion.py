@@ -52,3 +52,34 @@ def test_additional_feeds_are_loaded_once_and_failures_do_not_hide_later_feeds()
     assert provider.last_errors == {urls[0]: 'Source unavailable'}
     provider.search('планшет', 'Россия')
     assert fetch.call_count == 11
+
+
+def test_feed_discovery_accepts_only_explicit_same_origin_links():
+    from sales_manager.research.extraction import discover_feed_links
+    html = '''<link rel="alternate" type="application/rss+xml" href="/feed.xml">
+        <link rel="alternate" type="application/atom+xml" href="https://other.example/feed">
+        <link rel="alternate" type="application/rss+xml" href="http://news.example/insecure">
+        <link rel="alternate" type="application/rss+xml" href="https://news.example:8888/feed">
+        <link rel="alternate" type="application/rss+xml" href="https://news.example:bad/feed">
+        <link rel="alternate" type="text/html" href="/not-a-feed">
+        <link rel="alternate" type="application/rss+xml" href="/feed.xml">'''
+    assert discover_feed_links(html, 'https://news.example/') == ['https://news.example/feed.xml']
+
+
+def test_regional_feed_is_discovered_only_for_selected_country():
+    regional = 'https://www.inform.kz/feed.xml'
+    def document(url):
+        if url == 'https://www.inform.kz/':
+            return {'url': url, 'text': '<link rel="alternate" type="application/rss+xml" href="/feed.xml">'}
+        if url == regional:
+            return {'url': url, 'text': '<rss><channel><item><title>Кофе в Казахстане</title>'
+                    '<link>https://www.inform.kz/article</link></item></channel></rss>'}
+        return {'url': url, 'text': '<rss><channel/></rss>'}
+    fetch = Mock(side_effect=document)
+    provider = RSSProvider(fetch)
+    assert provider.discover('Россия') == []
+    assert not any(call.args[0] == regional for call in fetch.call_args_list)
+    results = provider.discover('Казахстан')
+    assert [item.url for item in results] == ['https://www.inform.kz/article']
+    provider.discover('Казахстан')
+    assert sum(call.args[0] == regional for call in fetch.call_args_list) == 1

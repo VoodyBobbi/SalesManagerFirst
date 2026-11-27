@@ -38,7 +38,7 @@ CATEGORIES = {
     'клининг и гигиена': ['моющее средство', 'мыло', 'туалетная бумага', 'бумажное полотенце'],
     'косметика и уход': ['шампунь', 'крем', 'зубная паста', 'косметика', 'парфюмерия', 'средства для макияжа', 'средства для ухода за кожей', 'косметические наборы'],
     'украшения': ['ювелирные украшения', 'наручные часы'],
-    'продукты питания': ['кофе', 'чай', 'крупа', 'мука', 'растительное масло', 'консервы', 'молоко', 'сыр', 'рыба', 'мясо', 'овощи', 'фрукты'],
+    'продукты питания': ['готовая еда', 'кофе', 'чай', 'крупа', 'мука', 'растительное масло', 'консервы', 'молоко', 'сыр', 'рыба', 'мясо', 'овощи', 'фрукты'],
     'сельское хозяйство': ['семена', 'садовый инструмент', 'теплица', 'система полива'],
     'зоотовары': ['корм для животных', 'наполнитель для животных', 'зоотовары'],
     'торговое оборудование': ['кассовый аппарат', 'витрина', 'холодильная витрина'],
@@ -48,6 +48,7 @@ CATEGORIES = {
 }
 PRODUCTS = tuple(dict.fromkeys(p for group in CATEGORIES.values() for p in group))
 ALIASES = {
+    'готовая еда': [r'готов\w*\s+(?:ед[аыуе]|блюд\w*)'],
     'виниловая пластинка': [r'винилов\w*\s+пластин\w*'],
     'офисное кресло': [r'офисн\w*\s+(?:кресл|кресел|стул|стуль)\w*', r'компьютерн\w*\s+(?:кресл|кресел)\w*'],
     'автофильтр': [r'автомобильн\w*\s+фильтр\w*', r'автофильтр\w*'],
@@ -106,6 +107,9 @@ _NON_GOODS = {'товар', 'изделие', 'продукция', 'решен�
               'литр', 'метр', 'километр', 'килограмм', 'единица',
               'технология', 'бренд', 'производитель', 'эффективность', 'мощность', 'скорость', 'производительность',
               'каталог', 'банк', 'сбербанк'}
+_UNNAMED_MODEL = re.compile(
+    r'(?:(?:эт|так|данн|указанн)(?:а|ая|ой|у|ую|и|ие|ые|их|ых|им|ым|ими|ыми)\s+)?'
+    r'модел(?:ь|и|ью|ей|ям|ями|ях)')
 _PRODUCT_LEAD = re.compile(
     r'\b(?:(?:спрос|интерес)[а-я]*\s+на\s+|(?:продаж|закупк|поставк|заказ)[а-я]*\s+|'
     r'(?:закупил|закуплен|приобрел|приобретен|купил|продал|продан|'
@@ -170,6 +174,21 @@ def clean_text(value):
     return ' '.join(unicodedata.normalize('NFKC', str(value)).casefold().replace('ё', 'е').split())
 
 
+def is_unnamed_model(name):
+    return bool(_UNNAMED_MODEL.fullmatch(clean_text(name)))
+
+
+def is_plausible_product_name(name):
+    """Reject orphaned context fragments without modifying saved workspaces."""
+    value = clean_text(name).strip(' .,;:!?')
+    words = re.findall(r'[а-яa-z]+', value)
+    if not words or words[0] in {'в', 'во', 'на', 'по', 'из', 'за', 'для', 'от', 'с', 'со', 'к', 'ко', 'о', 'об', 'при', 'у', 'до', 'без', 'под', 'над', 'перед', 'между'}:
+        return False
+    if len(words) == 1 and words[0] in {'россия', 'россии', 'казахстан', 'казахстана', 'беларусь', 'беларуси', 'данные', 'данным', 'компания', 'компании'}:
+        return False
+    return True
+
+
 @lru_cache(maxsize=1)
 def _morphology():
     from pymorphy3 import MorphAnalyzer
@@ -191,7 +210,7 @@ def _form(word, part, case=None):
 def _product_noun_phrase(text, *, require_goods=False, contextual=False):
     """Read a bounded nominal group with a material, species or purpose qualifier."""
     words = text.split()
-    if not 1 <= len(words) <= 8:
+    if not 1 <= len(words) <= 8 or not is_plausible_product_name(text):
         return ''
     modifiers = []
     for index, word in enumerate(words):
@@ -388,8 +407,9 @@ def unresolved_product_candidates(text):
     value = clean_text(text)
     output = []
     for name in dict.fromkeys(_discovered_products(value)):
-        if (len(name) > 100 or len(name.split()) > 8 or not re.fullmatch(r'[\w][\w +()/-]*', name)
-                or _exact_kind(name) or _product_noun_phrase(name, require_goods=True, contextual=True)):
+        if (not is_plausible_product_name(name) or len(name) > 100 or len(name.split()) > 8 or not re.fullmatch(r'[\w][\w +()/-]*', name)
+                or is_unnamed_model(name) or _exact_kind(name)
+                or _product_noun_phrase(name, require_goods=True, contextual=True)):
             continue
         words = re.findall(r'[а-яa-z]+', name)
         if not words or any(word in _NON_GOODS for word in words):
@@ -428,7 +448,7 @@ def product_candidates(text, *, structured_names=(), discover=True):
                 found.add(normalize_product(raw_name))
             except ValueError:
                 continue
-    return sorted(found)
+    return sorted(name for name in found if not is_unnamed_model(name) and is_plausible_product_name(name))
 
 
 def mentions_product(product, text):
@@ -490,6 +510,9 @@ def _catalog_buyer_segments(p):
     if p in ('кофе', 'чай'):
         return ['кафе кофейня', 'ресторан гостиница', 'дистрибьютор напитков',
                 'закупка снабжение офиса напитками']
+    if p == 'готовая еда':
+        return ['продуктовая торговая сеть закупки', 'дистрибьютор готовых блюд',
+                'магазин готовой еды', 'организация корпоративного питания', 'гостиница питание', 'кафе']
     if p in CATEGORIES['продукты питания'] or p in CATEGORIES['общественное питание']:
         return ['ресторан', 'кафе', 'гостиница', 'продуктовый магазин']
     if p in CATEGORIES['клининг и гигиена']:

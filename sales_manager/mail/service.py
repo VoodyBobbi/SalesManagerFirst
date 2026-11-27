@@ -14,7 +14,7 @@ import ssl
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, time as clock_time, timedelta, timezone
+from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
 from email.utils import format_datetime, formataddr, getaddresses, make_msgid, parseaddr, parsedate_to_datetime
@@ -64,7 +64,7 @@ def save_offer(store, offer_id, subject, body, recipient, approved=False, *, sou
 
 
 def contact_permission(store, company_id, email):
-    return store.one("SELECT * FROM permissions WHERE company_id=? AND lower(email)=? "
+    return store.one("SELECT * FROM permissions WHERE company_id=? AND normalize_email(email)=? "
                      "AND trim(basis)<>'' AND trim(evidence)<>'' ORDER BY id DESC LIMIT 1",
                      (company_id, normalize_email(email)))
 
@@ -78,7 +78,7 @@ def save_contact_permission(store, company_id, email, basis, evidence):
         db.execute('BEGIN IMMEDIATE')
         if email not in {row['email'] for row in recipient_emails(store, company_id)}:
             raise ValueError('Выберите действующий email из контактов компании.')
-        if db.execute('SELECT 1 FROM opt_out WHERE lower(email)=?', (email,)).fetchone():
+        if db.execute('SELECT 1 FROM opt_out WHERE normalize_email(email)=?', (email,)).fetchone():
             raise ValueError('Запрет сохранён. Для его отмены нужно новое подтверждённое согласие.')
         previous = contact_permission(store, company_id, email)
         if not previous or (previous['basis'], previous['evidence']) != (basis, evidence):
@@ -194,10 +194,12 @@ def _authentication_message(account):
     return 'Почта отклонила вход. Проверьте полный адрес и отдельный пароль приложения в настройках.'
 
 
-def address(value):
+def address(value, *, allow_utf8=False):
     parsed = normalize_email(parseaddr(str(value))[1])
     if not parsed or '\r' in str(value) or '\n' in str(value):
         raise ValueError('Укажите корректный email.')
+    if not allow_utf8 and not parsed.isascii():
+        raise ValueError('Для подключения почты укажите email с латинскими символами до @.')
     return parsed
 
 
@@ -526,7 +528,23 @@ class MailService:
                 archive.append(folder)
         return list(dict.fromkeys(sent + named + archive))
 
-    def list_folders(self, cancel=None):
+    @staticmethod
+    def _reply_folder_options(folders, account):
+        excluded = {'\\sent', '\\drafts', '\\junk', '\\trash'}
+        return [(folder, label, name, flags) for folder, label, name, flags in folders
+                if name != 'inbox' and not excluded.intersection(flags)
+                and (folder != account.get('sent_folder') or '\\all' in flags)]
+
+    @staticmethod
+    def get_reply_folders(account):
+        try:
+            stored = json.loads(account.get('reply_folders', '[]'))
+        except (TypeError, ValueError):
+            return []
+        return ([value for value in stored if isinstance(value, str) and _MAILBOX_WIRE.fullmatch(value)]
+                if isinstance(stored, list) else [])
+
+    def list_folders(self, cancel=None, *, replies=False):
         with self._lock, self._cancellable(cancel):
             account, password = self._account(require_connected=True)
             connection = None
@@ -536,6 +554,8 @@ class MailService:
                 self._check_cancelled()
                 if not folders:
                     raise RuntimeError('Почтовый сервер не вернул список доступных папок.')
+                if replies:
+                    return [(label, folder) for folder, label, _, _ in self._reply_folder_options(folders, account)]
                 return [('Автоматически', '')] + [(label, folder) for folder, label, _, _ in folders]
             except (imaplib.IMAP4.error, OSError) as exc:
                 self._check_cancelled()
@@ -548,6 +568,12 @@ class MailService:
         if folder and not _MAILBOX_WIRE.fullmatch(folder):
             raise ValueError('Выберите папку из списка почтового сервера.')
         self.store.execute('UPDATE mail_accounts SET sent_folder=?,updated_at=? WHERE id=1', (folder, now()))
+
+    def set_reply_folders(self, folders):
+        if any(not _MAILBOX_WIRE.fullmatch(folder) for folder in folders):
+            raise ValueError('Выберите папки из списка почтового сервера.')
+        self.store.execute('UPDATE mail_accounts SET reply_folders=?,updated_at=? WHERE id=1',
+                           (json.dumps(list(dict.fromkeys(folders)), ensure_ascii=False), now()))
 
     def test(self, cancel=None):
         with self._lock, self._cancellable(cancel):
@@ -616,8 +642,8 @@ class MailService:
         contacts = recipient_emails(self.store, offer['company_id'])
         if not contacts:
             raise ValueError('У компании нет email для отправки.')
-        recipient = address(recipient if recipient is not None else (offer['recipient'] or contacts[0]['email']))
-        if offer['recipient'] and address(offer['recipient']) != recipient:
+        recipient = address(recipient if recipient is not None else (offer['recipient'] or contacts[0]['email']), allow_utf8=True)
+        if offer['recipient'] and address(offer['recipient'], allow_utf8=True) != recipient:
             self.store.execute('UPDATE offers SET approved=0 WHERE id=?', (offer_id,))
             raise ValueError('Email получателя изменился. Проверьте его и повторно подтвердите отправку.')
         if recipient not in {contact['email'] for contact in contacts}:
@@ -626,37 +652,24 @@ class MailService:
                 (('subject', offer['subject']), ('body', offer['body']), ('recipient', recipient), ('sender', account['email']))):
             self.store.execute('UPDATE offers SET approved=0 WHERE id=?', (offer_id,))
             raise ValueError('Текст письма или получатель изменился. Проверьте письмо и повторно подтвердите отправку.')
-        if self.store.one('SELECT email FROM opt_out WHERE lower(email)=?', (recipient,)):
+        if self.store.one('SELECT email FROM opt_out WHERE normalize_email(email)=?', (recipient,)):
             raise ValueError('Отправка запрещена: получатель отказался от писем.')
         permission = contact_permission(self.store, offer['company_id'], recipient)
         if not permission:
             raise ValueError('Укажите подтверждённое основание для рекламного контакта в карточке компании.')
         contact = self.store.one(
-            "SELECT scope FROM company_contacts WHERE company_id=? AND kind='email' AND lower(value)=?",
+            "SELECT scope FROM company_contacts WHERE company_id=? AND kind='email' AND normalize_email(value)=?",
             (offer['company_id'], recipient))
         shared = (contact and contact['scope'] == 'hq') or email_purpose(recipient)[1] == 'Общий'
         if shared:
             duplicate = self.store.one(
                 "SELECT a.id FROM outbound_attempts a JOIN mail_messages m ON m.message_id=a.message_id "
-                "WHERE lower(m.sender)=? AND lower(m.recipient)=? AND m.subject=? AND m.body=? "
+                "WHERE lower(m.sender)=? AND normalize_email(m.recipient)=? AND m.subject=? AND m.body=? "
                 "AND a.status IN ('sent','sending','uncertain') AND a.offer_id<>? LIMIT 1",
                 (account['email'].casefold(), recipient, offer['subject'], offer['body'], offer['id']))
             if duplicate:
                 raise ValueError('Идентичное письмо на общий адрес уже отправлено или отправляется с этого ящика.')
         return account, password, offer, recipient
-
-    def _check_daily_limit(self, db, sender):
-        limit = daily_limit(self.store)
-        day = datetime.now().date()
-        start = datetime.combine(day, clock_time.min).astimezone(timezone.utc).isoformat()
-        end = datetime.combine(day + timedelta(days=1), clock_time.min).astimezone(timezone.utc).isoformat()
-        count = db.execute("""
-            SELECT COUNT(*) FROM mail_messages m JOIN outbound_attempts a ON a.message_id=m.message_id
-            WHERE m.direction='outgoing' AND lower(m.sender)=?
-              AND m.sent_at>=? AND m.sent_at<? AND a.status IN ('sending','uncertain','sent')
-        """, (sender.casefold(), start, end)).fetchone()[0]
-        if count >= limit:
-            raise ValueError(f'Достигнут дневной лимит почтового ящика ({limit}). Повторите отправку завтра.')
 
     def send_offer(self, offer_id, recipient=None, expected=None, cancel=None):
         """An explicit UI confirmation is required before this method is called."""
@@ -688,7 +701,8 @@ class MailService:
                 message_id = old['message_id']
             else:
                 message_id = make_msgid(domain=account['email'].split('@')[1])
-            msg = EmailMessage(policy=policy.SMTP)
+            requires_smtputf8 = not recipient.isascii()
+            msg = EmailMessage(policy=policy.SMTPUTF8 if requires_smtputf8 else policy.SMTP)
             display_name = str(self.store.get_setting('sender.name', 'Аргон')).replace('\r', '').replace('\n', '')
             msg['From'] = formataddr((display_name, account['email']))
             msg['To'] = recipient
@@ -706,7 +720,7 @@ class MailService:
             msg.set_content(delivery_body)
             # Keep the mailto URL a literal ASCII header even for a long address.
             # The already encoded MIME body keeps its normal short line width.
-            msg.policy = policy.SMTP.clone(max_line_length=998)
+            msg.policy = msg.policy.clone(max_line_length=998)
             timestamp = now()
             # One atomic transaction reserves the send and freezes exactly what will be sent.
             self._check_cancelled()
@@ -720,7 +734,6 @@ class MailService:
                     return 'Уже отправлено'
                 if any(row['status'] in ('sending', 'uncertain') for row in current):
                     raise ValueError('Исход отправки проверяется. Обновите почту, не отправляйте повторно.')
-                self._check_daily_limit(self.store.db, account['email'])
                 if old:
                     try:
                         cur = self.store.db.execute("UPDATE outbound_attempts SET status='sending',error='',updated_at=? WHERE id=? AND status='failed'", (timestamp, old['id']))
@@ -744,6 +757,10 @@ class MailService:
             submitted = False
             try:
                 smtp = self._smtp(account, password)
+                if requires_smtputf8:
+                    smtp.ehlo_or_helo_if_needed()
+                    if not smtp.has_extn('smtputf8'):
+                        raise ValueError('SMTP-сервер не поддерживает SMTPUTF8 для адреса получателя. Выберите другой адрес.')
                 # Check permission again immediately before DATA.
                 current_account, _, current_offer, current_recipient = self._send_gate(offer_id, recipient, expected)
                 if current_account['email'] != account['email'] or current_recipient != recipient or current_offer['subject'] != offer['subject'] or current_offer['body'] != offer['body']:
@@ -800,10 +817,16 @@ class MailService:
         connection = None
         try:
             connection = self._imap(account, password)
+            can_append = not message.policy.utf8
+            if message.policy.utf8 and {'UTF8=ACCEPT', 'UTF8=ONLY'}.intersection(connection.capabilities):
+                status, _ = connection.enable('UTF8=ACCEPT')
+                can_append = status == 'OK'
             folder = account.get('sent_folder') or self._sent_folder(connection)
             if folder:
                 if not self._find_message(connection, folder, message['Message-ID'], self._check_cancelled):
                     self._check_cancelled()
+                    if not can_append:
+                        raise SentReconciliationError('IMAP-сервер не принимает копии писем с адресами UTF-8.')
                     status, _ = connection.append(_mailbox_argument(folder), '\\Seen',
                                                   imaplib.Time2Internaldate(time.time()), message.as_bytes())
                     if status != 'OK':
@@ -939,24 +962,63 @@ class MailService:
         peer = normalize_email(parseaddr(str(message.get('From', '')))[1])
         if not peer or peer == account['email']:
             return None
+        parent = self._reply_parent(message, account)
+        return parent if parent and self._company_peer(peer, parent) else None
+
+    def _known_reply_parent(self, identifier, mailbox):
+        return self.store.one("""SELECT m.* FROM mail_messages m
+            LEFT JOIN outbound_attempts a ON a.message_id=m.message_id
+            WHERE m.message_id=? AND ((m.direction='outgoing' AND lower(m.sender)=? AND a.status IN ('sent','uncertain'))
+            OR (m.direction='incoming' AND lower(m.recipient)=? AND m.is_reply=1))""",
+            (identifier, mailbox, mailbox))
+
+    def _reply_parent(self, message, account, *, entire_chain=False):
         if account['email'] not in _recipient_addresses(message):
             return None
         # The immediate parent wins over older References, including parents that
         # are already matched inbound messages in the same product workspace.
         parents = re.findall(r'<[^<>\s]+>', str(message.get('In-Reply-To', '')))
         references = re.findall(r'<[^<>\s]+>', str(message.get('References', '')))
-        def known(identifier):
-            return self.store.one("""SELECT m.* FROM mail_messages m
-                LEFT JOIN outbound_attempts a ON a.message_id=m.message_id
-                WHERE m.message_id=? AND ((m.direction='outgoing' AND lower(m.sender)=? AND a.status IN ('sent','uncertain'))
-                OR (m.direction='incoming' AND lower(m.recipient)=? AND m.is_reply=1))""",
-                (identifier, account['email'].casefold(), account['email'].casefold()))
-        direct = [row for identifier in dict.fromkeys(reversed(parents)) if (row := known(identifier))]
-        candidates = direct or [row for identifier in dict.fromkeys(reversed(references)) if (row := known(identifier))]
+        mailbox = normalize_email(account['email'])
+        direct = [row for identifier in dict.fromkeys(reversed(parents))
+                  if (row := self._known_reply_parent(identifier, mailbox))]
+        candidates = direct
+        if entire_chain or not direct:
+            candidates = direct + [row for identifier in dict.fromkeys(reversed(references)) if identifier not in parents
+                                   and (row := self._known_reply_parent(identifier, mailbox))]
         if not candidates or len({(row['product_id'], row['company_id']) for row in candidates}) != 1:
             return None
-        row = candidates[0]
-        return row if self._company_peer(peer, row) else None
+        return candidates[0]
+
+    def pending_reply_reviews(self):
+        return self.store.query("""SELECT r.message_id,r.sender,r.subject,r.sent_at,p.name AS product,c.name AS company
+            FROM mail_reply_reviews r JOIN products p ON p.id=r.product_id JOIN companies c ON c.id=r.company_id
+            JOIN mail_accounts a ON a.id=1 AND a.connected=1 AND lower(a.email)=r.mailbox
+                AND lower(a.imap_host)=r.imap_host AND a.imap_port=r.imap_port
+            WHERE r.dismissed=0 AND NOT EXISTS (SELECT 1 FROM mail_messages m WHERE m.message_id=r.message_id)
+            ORDER BY r.sent_at, r.message_id""")
+
+    def resolve_reply_review(self, message_id, confirmed):
+        with self._lock, self.store.db as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("""SELECT r.* FROM mail_reply_reviews r JOIN mail_accounts a
+                ON a.id=1 AND a.connected=1 AND lower(a.email)=r.mailbox
+                AND lower(a.imap_host)=r.imap_host AND a.imap_port=r.imap_port
+                WHERE r.message_id=? AND r.dismissed=0""", (message_id,)).fetchone()
+            if row is None:
+                raise ValueError('Письмо уже проверено или относится к другому ящику.')
+            if not confirmed:
+                db.execute("UPDATE mail_reply_reviews SET dismissed=1,sender='',subject='' WHERE message_id=?", (message_id,))
+                return False
+            parent = self._known_reply_parent(row['parent_id'], row['mailbox'])
+            if not parent or (parent['product_id'], parent['company_id']) != (row['product_id'], row['company_id']):
+                raise ValueError('Цепочка письма изменилась. Проверьте ответ в почтовом ящике.')
+            inserted = db.execute("""INSERT OR IGNORE INTO mail_messages(product_id,company_id,message_id,in_reply_to,
+                direction,sender,recipient,subject,body,sent_at,is_reply) VALUES(?,?,?,?,'incoming',?,?,?,'',?,1)""",
+                (row['product_id'], row['company_id'], message_id, row['parent_id'], row['sender'], row['mailbox'],
+                 row['subject'], row['sent_at']))
+            db.execute('DELETE FROM mail_reply_reviews WHERE message_id=?', (message_id,))
+            return bool(inserted.rowcount)
 
     def _company_peer(self, peer, parent):
         if not is_contact_email(peer):
@@ -989,7 +1051,7 @@ class MailService:
             return False
         outbound = self.store.query("""
             SELECT m.message_id FROM mail_messages m JOIN outbound_attempts a ON a.message_id=m.message_id
-            WHERE m.direction='outgoing' AND lower(m.sender)=? AND lower(m.recipient)=?
+            WHERE m.direction='outgoing' AND lower(m.sender)=? AND normalize_email(m.recipient)=?
               AND a.status IN ('sent','uncertain')
         """, (account['email'], peer))
         if not outbound or (encoded and not any(_unsubscribe_token(row['message_id']) == encoded[1]
@@ -1046,124 +1108,209 @@ class MailService:
             except SentReconciliationError as exc:
                 sent_warning = f'{exc} Неясные отправки сохранены.'
             connection = None
-            matched = unsubscribed = possible = 0
             try:
                 connection = self._imap(account, password)
-                status, _ = connection.select('INBOX', readonly=True)
-                self._check_cancelled()
-                if status != 'OK':
-                    raise RuntimeError('Входящие письма недоступны.')
-                validity_data = connection.response('UIDVALIDITY')[1] or [b'']
-                validity = validity_data[0].decode('ascii', errors='ignore') if isinstance(validity_data[0], bytes) else str(validity_data[0])
-                last_uid = int(account['last_uid'] or 0)
-                if validity != account['uidvalidity']:
-                    last_uid = 0
-                elif last_uid and validity.isdecimal():
-                    # A cursor at or beyond the next UID cannot belong to this
-                    # mailbox state. Older builds could preserve an old cursor.
-                    next_data = connection.response('UIDNEXT')[1]
-                    next_value = next_data[0] if next_data else None
-                    if (isinstance(next_value, bytes) and re.fullmatch(rb'[1-9][0-9]{0,9}', next_value)
-                            and int(next_value) <= min(last_uid, 2**32 - 1)):
-                        last_uid = 0
-                if last_uid:
-                    criteria = ('UID', str(last_uid + 1) + ':*')
-                else:
-                    earliest = self.store.one("SELECT MIN(sent_at) AS first FROM mail_messages WHERE direction='outgoing' AND sender=?", (account['email'],))['first']
-                    try:
-                        since = datetime.fromisoformat(earliest) - timedelta(days=1) if earliest else datetime.now(timezone.utc) - timedelta(days=7)
-                    except ValueError:
-                        since = datetime.now(timezone.utc) - timedelta(days=30)
-                    # IMAP requires English month names regardless of LC_TIME.
-                    criteria = ('SINCE', f'{since.day:02d}-{_IMAP_MONTHS[since.month - 1]}-{since.year:04d}')
-                state, result = connection.uid('search', None, *criteria)
-                self._check_cancelled()
-                if state != 'OK' or not result or (result[0] is not None and not isinstance(result[0], bytes)):
-                    raise RuntimeError('Не удалось получить новые письма.')
-                uids = sorted({int(x) for x in (result[0] or b'').split() if x.isdigit() and int(x) > last_uid})[:100]
-                for uid in uids:
-                    # Fetch size first, then a bounded body. Never set Seen.
-                    self._check_cancelled()
-                    state, size_data = connection.uid('fetch', str(uid), '(RFC822.SIZE)')
-                    self._check_cancelled()
-                    size_blob = b' '.join(item for item in size_data or [] if isinstance(item, bytes))
-                    sizes = re.findall(rb'RFC822.SIZE (\d+)', size_blob)
-                    if state != 'OK' or not sizes:
-                        raise RuntimeError('Не удалось прочитать письмо. Проверка продолжится с него при следующем обновлении.')
-                    large = int(sizes[0]) > MAX_MESSAGE_BYTES
-                    if large:
-                        state, data = connection.uid('fetch', str(uid), '(BODY.PEEK[HEADER]<0.262144>)')
-                    else:
-                        state, data = connection.uid('fetch', str(uid), '(BODY.PEEK[]<0.' + str(MAX_MESSAGE_BYTES) + '>)')
-                    self._check_cancelled()
-                    if state != 'OK':
-                        raise RuntimeError('Не удалось прочитать письмо. Проверка продолжится с него при следующем обновлении.')
-                    raw = next((item[1] for item in data or [] if isinstance(item, tuple)), None)
-                    if not isinstance(raw, bytes) or not raw:
-                        raise RuntimeError('Сервер не вернул содержимое письма. Повторите обновление почты.')
-                    if not large and len(raw) < int(sizes[0]):
-                        raise RuntimeError('Сервер вернул неполное письмо. Повторите обновление почты.')
-                    if large and b'\r\n\r\n' not in raw and b'\n\n' not in raw:
-                        raise RuntimeError('Не удалось прочитать полные заголовки большого письма. Повторите обновление почты.')
-                    if raw:
-                        message = email.message_from_bytes(raw, policy=policy.default)
-                        source = self._match_reply(message, account)
-                        message_id = str(message.get('Message-ID', '')).strip()
-                        if not message_id:
-                            # UIDs are unique only within an account, folder and UIDVALIDITY.
-                            mailbox = normalize_email(account['email']) + '@' + account['imap_host'].casefold()
-                            identity = f'{mailbox}:INBOX:{validity}:{uid}'.encode() if validity.isdecimal() else raw
-                            message_id = 'imap:' + hashlib.sha256(identity).hexdigest()
-                        elif len(message_id) >= 500:
-                            message_id = 'sha256:' + hashlib.sha256(message_id.encode()).hexdigest()
-                        unsubscribed += self._automatic_opt_out(message, account, message_id)
-                        matched_reply = source is not None
-                        auto = is_automatic(message, matched_reply=matched_reply)
-                        peer = normalize_email(parseaddr(str(message.get('From', '')))[1])
-                        body = 'Текст не загружен: письмо больше 2 МБ.' if large else message_text(message)
-                        review = (is_contact_email(peer) and not auto and self._possible_opt_out(message, body)
-                                  and not self.store.one('SELECT email FROM opt_out WHERE lower(email)=?', (peer,)))
-                        if not source and review and normalize_email(account['email']) in _recipient_addresses(message):
-                            source = self.store.one("""SELECT product_id,company_id FROM mail_messages
-                                WHERE direction='outgoing' AND lower(sender)=? AND lower(recipient)=?
-                                ORDER BY id DESC LIMIT 1""", (normalize_email(account['email']), peer))
-                            if not source:
-                                source = self.store.one("""SELECT f.product_id,f.company_id FROM company_fit f
-                                    JOIN company_contacts c ON c.company_id=f.company_id
-                                    WHERE c.kind='email' AND lower(c.value)=? ORDER BY f.checked_at DESC LIMIT 1""", (peer,))
-                        if source:
-                            try:
-                                sent_at = parsedate_to_datetime(str(message.get('Date', ''))).astimezone(timezone.utc).isoformat()
-                            except (TypeError, ValueError, OverflowError):
-                                sent_at = now()
-                            self._check_cancelled()
-                            with self.store.db as db:
-                                inserted = db.execute('INSERT OR IGNORE INTO mail_messages(product_id,company_id,message_id,in_reply_to,refs,direction,sender,recipient,subject,body,sent_at,is_reply,opt_out_review) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                                    (source['product_id'], source['company_id'], message_id, str(message.get('In-Reply-To', '')),
-                                     str(message.get('References', '')), 'incoming', peer, account['email'],
-                                     str(message.get('Subject', ''))[:500], body, sent_at, int(matched_reply and not auto), int(review)))
-                            if inserted.rowcount:
-                                matched += matched_reply and not auto
-                                possible += review
-                    # Commit checkpoint only after successful processing.
-                    self._check_cancelled()
-                    self.store.execute('UPDATE mail_accounts SET last_uid=?,uidvalidity=?,updated_at=? WHERE id=1',
-                                       (uid, validity, now()))
-                if not uids:
-                    self._check_cancelled()
-                    self.store.execute('UPDATE mail_accounts SET last_uid=?,uidvalidity=?,updated_at=? WHERE id=1',
-                                       (last_uid, validity, now()))
+                (matched, unsubscribed, possible), folder_warning = self._sync_reply_folders(connection, account)
                 result = f'Новых ответов: {matched}' if matched else 'Почта обновлена'
                 if unsubscribed:
                     result += f'. Отказов от писем: {unsubscribed}'
                 if possible:
                     result += f'. Запросов на отписку для проверки: {possible}'
-                return f'{result}. {sent_warning}' if sent_warning else result
+                warnings = [message for message in (sent_warning, folder_warning) if message]
+                return '. '.join([result, *warnings])
             except (imaplib.IMAP4.error, OSError) as exc:
                 self._check_cancelled()
                 raise RuntimeError('Не удалось обновить почту. Проверьте соединение.') from exc
             finally:
                 self._close_imap(connection)
+
+    def _sync_reply_folders(self, connection, account):
+        try:
+            folders = self._folders(connection) if callable(getattr(connection, 'list', None)) else []
+        except (imaplib.IMAP4.error, OSError):
+            self._check_cancelled()
+            folders = []
+        options = self._reply_folder_options(folders, account)
+        archives = {'all mail', 'all messages', 'archive', 'archives', 'архив', 'вся почта',
+                    'tous les messages', 'alle nachrichten', 'archiv'}
+        all_mail = next((folder for folder, _, name, flags in options if '\\all' in flags
+                         or (account['provider'] == 'gmail' and name in ('all mail', 'вся почта'))), None)
+        selected = set(self.get_reply_folders(account))
+        extra = [folder for folder, _, name, flags in options
+                 if '\\archive' in flags or name in archives or folder in selected]
+        targets = ([all_mail] if all_mail else []) + ['INBOX'] + extra
+        failures, completed = [], 0
+        matched = unsubscribed = possible = 0
+        for folder in dict.fromkeys(targets):
+            self._check_cancelled()
+            try:
+                count, opt_outs, reviews = self._sync_reply_folder(connection, account, folder)
+            except MailCancelled:
+                raise
+            except (RuntimeError, imaplib.IMAP4.error, OSError) as exc:
+                self._check_cancelled()
+                failures.append(exc)
+                continue
+            matched += count
+            unsubscribed += opt_outs
+            possible += reviews
+            completed += 1
+            if folder == all_mail:
+                break
+        if not completed:
+            raise failures[0]
+        warning = f'Проверены не все папки ответов. Папок с ошибками: {len(failures)}' if failures else ''
+        return (matched, unsubscribed, possible), warning
+
+    @staticmethod
+    def _cursor_identity(account, folder):
+        return normalize_email(account['email']), account['imap_host'].casefold(), account['imap_port'], _mailbox_name(folder)
+
+    def _save_reply_cursor(self, account, folder, validity, uid):
+        if folder == 'INBOX':
+            self.store.execute("""UPDATE mail_accounts SET last_uid=?,uidvalidity=?,updated_at=? WHERE id=1
+                AND email=? AND imap_host=? AND imap_port=?""",
+                (uid, validity, now(), account['email'], account['imap_host'], account['imap_port']))
+        else:
+            self.store.execute("""INSERT INTO mail_folder_cursors(email,imap_host,imap_port,folder,uidvalidity,last_uid)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(email,imap_host,imap_port,folder) DO UPDATE SET
+                uidvalidity=excluded.uidvalidity,last_uid=excluded.last_uid""",
+                (*self._cursor_identity(account, folder), validity, uid))
+
+    def _incoming_message_id(self, message, raw, account, folder, validity, uid):
+        message_id = str(message.get('Message-ID', '')).strip()
+        if message_id:
+            return 'sha256:' + hashlib.sha256(message_id.encode()).hexdigest() if len(message_id) >= 500 else message_id
+        mailbox = normalize_email(account['email']) + '@' + account['imap_host'].casefold()
+        if folder == 'INBOX' and validity.isdecimal():
+            legacy = 'imap:' + hashlib.sha256(f'{mailbox}:INBOX:{validity}:{uid}'.encode()).hexdigest()
+            if self.store.one('''SELECT 1 FROM mail_messages WHERE message_id=?
+                UNION ALL SELECT 1 FROM mail_opt_out_requests WHERE message_id=? LIMIT 1''', (legacy, legacy)):
+                return legacy
+        # A copy or move changes a mailbox UID. Identical messages still share
+        # the same fingerprint when the server does not supply a Message-ID.
+        return 'imap:' + hashlib.sha256(mailbox.encode() + b'\0' + raw).hexdigest()
+
+    def _sync_reply_folder(self, connection, account, folder):
+        cursor = account if folder == 'INBOX' else self.store.one(
+            'SELECT uidvalidity,last_uid FROM mail_folder_cursors WHERE email=? AND imap_host=? AND imap_port=? AND folder=?',
+            self._cursor_identity(account, folder)) or {}
+        matched = unsubscribed = possible = 0
+        status, _ = connection.select(folder, readonly=True)
+        self._check_cancelled()
+        if status != 'OK':
+            raise RuntimeError('Папка входящих ответов недоступна.')
+        validity_data = connection.response('UIDVALIDITY')[1] or [b'']
+        validity = validity_data[0].decode('ascii', errors='ignore') if isinstance(validity_data[0], bytes) else str(validity_data[0])
+        last_uid = int(cursor.get('last_uid') or 0)
+        if validity != cursor.get('uidvalidity'):
+            last_uid = 0
+        elif last_uid and validity.isdecimal():
+            # A cursor at or beyond the next UID cannot belong to this
+            # mailbox state. Older builds could preserve an old cursor.
+            next_data = connection.response('UIDNEXT')[1]
+            next_value = next_data[0] if next_data else None
+            if (isinstance(next_value, bytes) and re.fullmatch(rb'[1-9][0-9]{0,9}', next_value)
+                    and int(next_value) <= min(last_uid, 2**32 - 1)):
+                last_uid = 0
+        if last_uid:
+            criteria = ('UID', str(last_uid + 1) + ':*')
+        else:
+            # The first pass must also consider older unprocessed replies.
+            # Subsequent passes advance the persisted UID in bounded batches.
+            criteria = ('ALL',)
+        state, result = connection.uid('search', None, *criteria)
+        self._check_cancelled()
+        if state != 'OK' or not result or (result[0] is not None and not isinstance(result[0], bytes)):
+            raise RuntimeError('Не удалось получить новые письма.')
+        uids = sorted({int(x) for x in (result[0] or b'').split() if x.isdigit() and int(x) > last_uid})[:100]
+        for uid in uids:
+            # Fetch size first, then a bounded body. Never set Seen.
+            self._check_cancelled()
+            state, size_data = connection.uid('fetch', str(uid), '(RFC822.SIZE)')
+            self._check_cancelled()
+            size_blob = b' '.join(item for item in size_data or [] if isinstance(item, bytes))
+            sizes = re.findall(rb'RFC822.SIZE (\d+)', size_blob)
+            if state != 'OK' or not sizes:
+                raise RuntimeError('Не удалось прочитать письмо. Проверка продолжится с него при следующем обновлении.')
+            large = int(sizes[0]) > MAX_MESSAGE_BYTES
+            if large:
+                state, data = connection.uid('fetch', str(uid), '(BODY.PEEK[HEADER]<0.262144>)')
+            else:
+                state, data = connection.uid('fetch', str(uid), '(BODY.PEEK[]<0.' + str(MAX_MESSAGE_BYTES) + '>)')
+            self._check_cancelled()
+            if state != 'OK':
+                raise RuntimeError('Не удалось прочитать письмо. Проверка продолжится с него при следующем обновлении.')
+            raw = next((item[1] for item in data or [] if isinstance(item, tuple)), None)
+            if not isinstance(raw, bytes) or not raw:
+                raise RuntimeError('Сервер не вернул содержимое письма. Повторите обновление почты.')
+            if not large and len(raw) < int(sizes[0]):
+                raise RuntimeError('Сервер вернул неполное письмо. Повторите обновление почты.')
+            if large and b'\r\n\r\n' not in raw and b'\n\n' not in raw:
+                raise RuntimeError('Не удалось прочитать полные заголовки большого письма. Повторите обновление почты.')
+            if raw:
+                message = email.message_from_bytes(raw, policy=policy.default)
+                source = self._match_reply(message, account)
+                message_id = self._incoming_message_id(message, raw, account, folder, validity, uid)
+                unsubscribed += self._automatic_opt_out(message, account, message_id)
+                matched_reply = source is not None
+                auto = is_automatic(message, matched_reply=matched_reply)
+                peer = normalize_email(parseaddr(str(message.get('From', '')))[1])
+                body = 'Текст не загружен: письмо больше 2 МБ.' if large else message_text(message)
+                review = (is_contact_email(peer) and not auto and self._possible_opt_out(message, body)
+                          and not self.store.one('SELECT email FROM opt_out WHERE normalize_email(email)=?', (peer,)))
+                if source and review and self.store.one("""SELECT 1 FROM mail_messages m
+                        JOIN outbound_attempts a ON a.message_id=m.message_id
+                        WHERE m.direction='outgoing' AND lower(m.sender)=? AND normalize_email(m.recipient)=?
+                        AND m.product_id=? AND m.company_id=? AND a.status IN ('sent','uncertain') LIMIT 1""",
+                        (account['email'].casefold(), peer, source['product_id'], source['company_id'])):
+                    self._check_cancelled()
+                    with self.store.db as db:
+                        unsubscribed += self._record_opt_out(db, peer, 'Просьба об отписке в ответе', 'mail.opt_out_received')
+                    review = False
+                if not source and review and normalize_email(account['email']) in _recipient_addresses(message):
+                    source = self.store.one("""SELECT product_id,company_id FROM mail_messages
+                        WHERE direction='outgoing' AND lower(sender)=? AND normalize_email(recipient)=?
+                        ORDER BY id DESC LIMIT 1""", (normalize_email(account['email']), peer))
+                    if not source:
+                        source = self.store.one("""SELECT f.product_id,f.company_id FROM company_fit f
+                            JOIN company_contacts c ON c.company_id=f.company_id
+                            WHERE c.kind='email' AND normalize_email(c.value)=? ORDER BY f.checked_at DESC LIMIT 1""", (peer,))
+                external_parent = None
+                if not source and not auto and is_contact_email(peer) and peer != account['email']:
+                    external_parent = self._reply_parent(message, account, entire_chain=True)
+                if source or external_parent:
+                    try:
+                        sent_at = parsedate_to_datetime(str(message.get('Date', ''))).astimezone(timezone.utc).isoformat()
+                    except (TypeError, ValueError, OverflowError):
+                        sent_at = now()
+                    subject = str(message.get('Subject', ''))[:500]
+                if source:
+                    self._check_cancelled()
+                    with self.store.db as db:
+                        inserted = db.execute('INSERT OR IGNORE INTO mail_messages(product_id,company_id,message_id,in_reply_to,refs,direction,sender,recipient,subject,body,sent_at,is_reply,opt_out_review) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                            (source['product_id'], source['company_id'], message_id, str(message.get('In-Reply-To', '')),
+                             str(message.get('References', '')), 'incoming', peer, account['email'],
+                             subject, body, sent_at, int(matched_reply and not auto), int(review)))
+                        if inserted.rowcount:
+                            db.execute('DELETE FROM mail_reply_reviews WHERE message_id=?', (message_id,))
+                    if inserted.rowcount:
+                        matched += matched_reply and not auto
+                        possible += review
+                elif external_parent:
+                    self._check_cancelled()
+                    self.store.execute("""INSERT OR IGNORE INTO mail_reply_reviews(message_id,mailbox,imap_host,imap_port,
+                        parent_id,product_id,company_id,sender,subject,sent_at) SELECT ?,?,?,?,?,?,?,?,?,?
+                        WHERE NOT EXISTS (SELECT 1 FROM mail_messages WHERE message_id=?)""",
+                        (message_id, *self._cursor_identity(account, folder)[:3], external_parent['message_id'],
+                         external_parent['product_id'], external_parent['company_id'], peer, subject, sent_at, message_id))
+            # Commit checkpoint only after successful processing.
+            self._check_cancelled()
+            self._save_reply_cursor(account, folder, validity, uid)
+        if not uids:
+            self._check_cancelled()
+            self._save_reply_cursor(account, folder, validity, last_uid)
+        return matched, unsubscribed, possible
 
     def disconnect(self):
         with self._lock:

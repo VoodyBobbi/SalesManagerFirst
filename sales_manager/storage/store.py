@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from sales_manager.core.contacts import normalize_email
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -178,6 +180,7 @@ class Store:
         if not hasattr(self._local, 'connection'):
             conn = sqlite3.connect(self.path, timeout=30)
             conn.row_factory = sqlite3.Row
+            conn.create_function('normalize_email', 1, normalize_email, deterministic=True)
             conn.execute('PRAGMA foreign_keys=ON')
             if conn.execute('PRAGMA user_version').fetchone()[0] == 0:
                 conn.execute('PRAGMA auto_vacuum=INCREMENTAL')

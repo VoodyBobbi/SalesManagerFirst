@@ -2,6 +2,7 @@ import email
 import imaplib
 import smtplib
 import socket
+import socketserver
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -12,8 +13,11 @@ from unittest.mock import Mock
 
 import pytest
 
+from sales_manager.core.contacts import normalize_email, recipient_emails
 from sales_manager.mail import MailService
-from sales_manager.mail.service import MailCancelled, is_automatic, message_text, offer_delivery_body
+from sales_manager.mail import service as mail_service
+from sales_manager.mail.service import MailCancelled, contact_permission, is_automatic, message_text, offer_delivery_body
+from sales_manager.research.extraction import parse_page
 from sales_manager.storage import Store, now
 
 
@@ -68,7 +72,100 @@ def test_send_is_idempotent_and_snapshot_exact(mail_case):
     assert store.one('SELECT status FROM outbound_attempts')['status'] == 'sent'
 
 
-def test_default_daily_limit_counts_local_day_for_this_mailbox(mail_case):
+@pytest.mark.parametrize('supports_utf8', [False, True])
+def test_international_recipient_uses_smtputf8_only_when_advertised(mail_case, supports_utf8):
+    store, mail, _, offer, _, company = mail_case
+    recipient = 'Инфо@Фирма.рф'
+    wire = 'Инфо@xn--80apmps.xn--p1ai'
+    store.execute('UPDATE company_contacts SET value=?', (recipient,))
+    store.execute('UPDATE permissions SET email=?', (recipient,))
+    assert recipient_emails(store, company) == [{'email': wire, 'purpose': 'Общий'}]
+    assert contact_permission(store, company, wire)
+    commands, messages = [], []
+
+    class Server(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.wfile.write(b'220 localhost\r\n')
+            while command := self.rfile.readline().rstrip(b'\r\n'):
+                commands.append(command)
+                verb = command.split()[0].upper()
+                if verb == b'EHLO':
+                    self.wfile.write(b'250-localhost\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n' if supports_utf8
+                                     else b'250 localhost\r\n')
+                elif verb == b'DATA':
+                    self.wfile.write(b'354 send data\r\n')
+                    lines = []
+                    while (line := self.rfile.readline()) and line != b'.\r\n':
+                        lines.append(line)
+                    messages.append(b''.join(lines))
+                    self.wfile.write(b'250 received\r\n')
+                elif verb == b'QUIT':
+                    self.wfile.write(b'221 bye\r\n')
+                    return
+                else:
+                    self.wfile.write(b'250 ok\r\n')
+
+    with socketserver.TCPServer(('127.0.0.1', 0), Server) as server:
+        server.timeout = 3
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        mail._smtp = lambda *_: smtplib.SMTP('127.0.0.1', server.server_address[1], timeout=3)
+        try:
+            if supports_utf8:
+                assert mail.send_offer(offer, recipient) == 'Отправлено'
+            else:
+                with pytest.raises(ValueError, match='SMTPUTF8'):
+                    mail.send_offer(offer, recipient)
+        finally:
+            thread.join(5)
+        assert not thread.is_alive()
+    if supports_utf8:
+        assert any(command.startswith(b'mail ') and b'SMTPUTF8' in command for command in commands)
+        assert b'rcpt TO:<' + wire.encode('utf-8') + b'>' in commands
+        assert b'To: ' + wire.encode('utf-8') in messages[0]
+        assert store.one('SELECT status FROM outbound_attempts') == {'status': 'sent'}
+        original = store.one('SELECT message_id FROM mail_messages')['message_id']
+        account = store.one('SELECT * FROM mail_accounts')
+        reply = email.message_from_bytes(make_reply(original, recipient).as_bytes(policy=policy.SMTPUTF8),
+                                         policy=policy.default)
+        assert mail._match_reply(reply, account)
+        reply.replace_header('Subject', 'unsubscribe ' + mail_service._unsubscribe_token(original))
+        reply.replace_header('From', recipient.lower())
+        assert not mail._automatic_opt_out(reply, account, '<wrong-case@example.org>')
+        reply.replace_header('From', recipient)
+        assert mail._automatic_opt_out(reply, account, '<requested@example.org>')
+        assert store.one('SELECT email FROM opt_out') == {'email': wire}
+    else:
+        assert not any(command.startswith(b'mail ') for command in commands)
+        assert not messages
+        assert store.one('SELECT status FROM outbound_attempts') == {'status': 'failed'}
+
+
+def test_cyrillic_email_extraction_and_address_byte_limits():
+    html = ('<address>Инфо@фирма.рф; <a href="mailto:%D0%B7%D0%B0%D0%BA%D0%B0%D0%B7@сбыт.рус">Заказ</a>; '
+            'Info@фирма.рф</address>')
+    page = parse_page(html, 'https://фирма.рф/')
+    assert set(page['emails']) == {normalize_email(address) for address in (
+        'Инфо@фирма.рф', 'заказ@сбыт.рус', 'info@фирма.рф')}
+    assert normalize_email('и' * 32 + '@фирма.рф')
+    assert not normalize_email('и' * 33 + '@фирма.рф')
+    long_domain = '.'.join(('x' * 63, 'x' * 63, 'x' * 62, 'ru'))
+    assert normalize_email('и' * 30 + '@' + long_domain)
+    assert not normalize_email('и' * 32 + '@' + long_domain)
+
+
+def test_legacy_ascii_permissions_and_opt_out_match_canonical_address(mail_case):
+    store, mail, smtp, offer, _, company = mail_case
+    store.execute("UPDATE permissions SET email='Buyer@CLIENT.RU'")
+    store.execute("INSERT INTO opt_out(email,reason,created_at) VALUES('Buyer@CLIENT.RU','Отказ',?)", (now(),))
+    store.close()
+    assert contact_permission(store, company, 'buyer@client.ru')
+    with pytest.raises(ValueError, match='отказался'):
+        mail.send_offer(offer, 'buyer@client.ru')
+    assert not smtp.messages
+
+
+def test_no_local_daily_limit_for_manually_approved_offers(mail_case):
     store, mail, smtp, original, _, cid = mail_case
     assert mail.send_offer(original) == 'Отправлено'
     for number in range(2, 22):
@@ -77,17 +174,10 @@ def test_default_daily_limit_counts_local_day_for_this_mailbox(mail_case):
         candidate = store.execute(
             'INSERT INTO offers(product_id,company_id,subject,body,approved,created_at,updated_at) VALUES(?,?,?,?,1,?,?)',
             (product, cid, f'Предложение {number}', 'Текст', now(), now()))
-        if number <= 20:
-            assert mail.send_offer(candidate) == 'Отправлено'
-    with pytest.raises(ValueError, match='дневной лимит.*20'):
-        mail.send_offer(candidate)
+        assert mail.send_offer(candidate) == 'Отправлено'
     assert mail.send_offer(original) == 'Уже отправлено'
-    assert len(smtp.messages) == 20
-    assert not store.one('SELECT id FROM outbound_attempts WHERE offer_id=?', (candidate,))
-
-    past = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
-    store.execute('UPDATE mail_messages SET sent_at=? WHERE id=1', (past,))
-    assert mail.send_offer(candidate) == 'Отправлено'
+    assert len(smtp.messages) == 21
+    assert store.one('SELECT status FROM outbound_attempts WHERE offer_id=?', (candidate,))['status'] == 'sent'
 
 
 def test_shared_address_send_ignores_its_own_reservation_but_blocks_other_offer(mail_case):
@@ -275,6 +365,37 @@ def test_employee_reply_requires_known_thread_and_company_relation(mail_case):
     assert store.one("SELECT sender,is_reply FROM mail_messages WHERE direction='incoming'") == {'sender':'manager@client.ru','is_reply':1}
 
 
+def test_external_reply_requires_same_mailbox_and_manual_confirmation(mail_case):
+    store, mail, smtp, offer, product, company = mail_case
+    mail.send_offer(offer)
+    original = store.one('SELECT message_id FROM mail_messages')['message_id']
+    peer = 'manager@unrelated.ru'
+    reply = make_reply(original, peer=peer)
+    mail._imap = lambda *args: Inbox(reply.as_bytes())
+    mail.reconcile = lambda: ''
+
+    assert mail.sync() == 'Почта обновлена'
+    assert not store.one("SELECT id FROM mail_messages WHERE direction='incoming'")
+    review, = mail.pending_reply_reviews()
+    assert review['message_id'] == reply['Message-ID'] and review['sender'] == peer
+    assert 'Ответ клиента' not in repr(store.query('SELECT * FROM mail_reply_reviews'))
+
+    store.execute("UPDATE mail_accounts SET imap_host='different.sender.test'")
+    assert not mail.pending_reply_reviews()
+    with pytest.raises(ValueError, match='другому ящику'):
+        mail.resolve_reply_review(review['message_id'], confirmed=True)
+    store.execute("UPDATE mail_accounts SET imap_host='imap.sender.test'")
+    assert mail.resolve_reply_review(review['message_id'], confirmed=True)
+    assert not mail.pending_reply_reviews()
+    assert store.query("SELECT product_id,company_id,sender,is_reply FROM mail_messages WHERE direction='incoming'") == [
+        {'product_id': product, 'company_id': company, 'sender': peer, 'is_reply': 1}]
+    mail._imap = lambda *args: Inbox(reply.as_bytes(), b'456')
+    assert mail.sync() == 'Почта обновлена'
+    assert not mail.pending_reply_reviews()
+    assert not store.one('SELECT email FROM permissions WHERE email=?', (peer,))
+    assert mail.send_offer(offer) == 'Уже отправлено' and len(smtp.messages) == 1
+
+
 def test_shared_mail_domain_does_not_make_stranger_a_company_employee(mail_case):
     store, mail, _, offer, _, _ = mail_case
     store.execute("UPDATE company_contacts SET value='client@gmail.com'")
@@ -347,21 +468,16 @@ def test_direct_unsubscribe_alias_ignores_out_of_office(mail_case, auto):
     assert bool(store.one('SELECT email FROM opt_out')) is not auto
 
 
-@pytest.mark.parametrize('confirmed', [False, True])
-def test_text_refusal_waits_for_user_confirmation(mail_case, confirmed):
+def test_text_refusal_from_matched_recipient_is_applied_automatically(mail_case):
     store, mail, _, offer, _, _ = mail_case
     mail.send_offer(offer)
     original = store.one('SELECT message_id FROM mail_messages')['message_id']
     request = make_reply(original)
     request.set_content('Спасибо за предложение.\nПожалуйста, не пишите больше.')
     mail._imap = lambda *args: Inbox(request.as_bytes())
-    assert 'Запросов на отписку для проверки: 1' in mail.sync()
-    assert not store.query('SELECT email FROM opt_out')
-    pending = mail.pending_opt_outs()
-    assert len(pending) == 1 and pending[0]['sender'] == 'buyer@client.ru'
-    mail.resolve_opt_out(pending[0]['id'], confirmed)
+    assert 'Отказов от писем: 1' in mail.sync()
+    assert store.one('SELECT email FROM opt_out')['email'] == 'buyer@client.ru'
     assert not mail.pending_opt_outs()
-    assert bool(store.one('SELECT email FROM opt_out')) is confirmed
 
 
 def test_sync_cancels_blocked_socket_and_preserves_checkpoint(mail_case, monkeypatch):
@@ -407,6 +523,50 @@ def test_incremental_sync_preserves_branch_and_ignores_duplicates(mail_case):
     assert mail.sync() == 'Почта обновлена'
     assert len(store.query("SELECT * FROM mail_messages WHERE direction='incoming'")) == 1
     assert any('21:*' in args for op, args in inbox.queries if op == 'search')
+
+
+@pytest.mark.parametrize('all_mail', [False, True])
+@pytest.mark.parametrize('with_message_id', [False, True])
+def test_sync_finds_archived_and_filtered_replies_with_separate_cursors(mail_case, all_mail, with_message_id):
+    store, mail, _, offer, pid, cid = mail_case
+    mail.send_offer(offer)
+    original = store.one('SELECT message_id FROM mail_messages')['message_id']
+    reply = make_reply(original)
+    if not with_message_id:
+        del reply['Message-ID']
+    archive = '"All Mail"' if all_mail else '"Archive"'
+    calls = []
+
+    class Folders(Inbox):
+        def list(self):
+            flag = r'\All' if all_mail else r'\Archive'
+            return 'OK', [f'({flag}) "/" {archive}'.encode(), b'() "/" "Sales"', b'(\\Junk) "/" "Spam"']
+
+        def select(self, folder, readonly=True):
+            assert readonly
+            calls.append(folder)
+            self.folder = folder
+            return 'OK', [b'1']
+
+        def response(self, name):
+            return name, [b'123' if self.folder == 'INBOX' else b'91'] if name == 'UIDVALIDITY' else []
+
+        def uid(self, operation, *args):
+            if self.folder == 'INBOX' and operation == 'search':
+                return 'OK', [b'']
+            return super().uid(operation, *args)
+
+    mail.set_reply_folders(['"Sales"', '"Spam"'])
+    store.execute("UPDATE mail_accounts SET last_uid=600,uidvalidity='123'")
+    mail._imap = lambda *args: Folders(reply.as_bytes())
+    mail.reconcile = lambda: ''
+    assert mail.sync() == 'Новых ответов: 1'
+    assert calls == ([archive] if all_mail else ['INBOX', archive, '"Sales"'])
+    assert store.one('SELECT last_uid FROM mail_accounts')['last_uid'] == 600
+    assert store.one('SELECT uidvalidity,last_uid FROM mail_folder_cursors ORDER BY folder')['last_uid'] == 20
+    assert mail.sync() == 'Почта обновлена'
+    assert store.query("SELECT product_id,company_id,is_reply FROM mail_messages WHERE direction='incoming'") == [
+        {'product_id': pid, 'company_id': cid, 'is_reply': 1}]
 
 
 @pytest.mark.parametrize('oversized', [False, True])
@@ -622,6 +782,39 @@ def test_reconcile_checks_selected_folder_then_archive(mail_case):
     assert selected == ['"Copy of my mail"', '"[Gmail]/All Mail"']
 
 
+def test_reconcile_continues_after_unreadable_message_header(mail_case):
+    store, mail, smtp, first_offer, _, company = mail_case
+    product = store.ensure_product('Планшет')['id']
+    store.execute("INSERT INTO company_fit(product_id,company_id,status) VALUES(?,?,'FIT')", (product, company))
+    second_offer = store.execute(
+        'INSERT INTO offers(product_id,company_id,subject,body,approved,created_at,updated_at) VALUES(?,?,?,?,1,?,?)',
+        (product, company, 'Ещё одно предложение', 'Второе письмо', now(), now()))
+    smtp.send_message = Mock(side_effect=smtplib.SMTPServerDisconnected())
+    for offer in (first_offer, second_offer):
+        with pytest.raises(RuntimeError, match='неизвестен'):
+            mail.send_offer(offer)
+    smtp.send_message.reset_mock()
+    first, second = [row['message_id'] for row in store.query('SELECT message_id FROM outbound_attempts ORDER BY id')]
+    server = Mock()
+    server.select.return_value = ('OK', [])
+    server.list.return_value = ('OK', [rb'(\Sent) "/" Sent'])
+
+    def uid(operation, *args):
+        if operation == 'search':
+            assert args[:3] == (None, 'HEADER', 'Message-ID') and len(args) == 4
+            return 'OK', [{first: b'11', second: b'22'}[args[-1].strip('"')]]
+        header = ('Message-ID: ' + second + '\r\n\r\n') if args[0] == b'22' else 'From: broken@example.test\r\n\r\n'
+        return 'OK', [(b'header', header.encode())]
+
+    server.uid.side_effect = uid
+    mail.set_sent_folder('Sent')
+    mail._imap = lambda *_: server
+    assert mail.reconcile() == 'Подтверждено отправок: 1. Не удалось проверить отправок: 1.'
+    assert store.query('SELECT message_id,status FROM outbound_attempts ORDER BY id') == [
+        {'message_id': first, 'status': 'uncertain'}, {'message_id': second, 'status': 'sent'}]
+    smtp.send_message.assert_not_called()
+
+
 def test_failed_permission_test_clears_previous_connection(mail_case):
     store, mail, smtp, _, _, _ = mail_case
     class NoInbox:
@@ -645,6 +838,29 @@ def test_sent_search_requires_exact_identifier():
             return 'OK', [(b'', b'Message-ID: <prefix-original@client.ru>\r\n\r\n')]
     assert not MailService._find_message(Sent(), 'Sent', '<original@client.ru>')
     assert MailService._find_message(Sent(), 'Sent', '<prefix-original@client.ru>')
+
+
+@pytest.mark.parametrize('supports_utf8', [False, True])
+def test_international_sent_copy_requires_imap_utf8_accept(mail_case, supports_utf8):
+    store, mail, _, _, _, _ = mail_case
+    server = Mock()
+    server.capabilities = ('IMAP4REV1', 'ENABLE', 'UTF8=ACCEPT') if supports_utf8 else ('IMAP4REV1',)
+    server.enable.return_value = 'OK', []
+    server.select.return_value = 'OK', []
+    server.uid.return_value = 'OK', [b'']
+    server.append.return_value = 'OK', []
+    mail._imap = lambda *_: server
+    message = EmailMessage(policy=policy.SMTPUTF8)
+    message['Message-ID'] = '<original@client.ru>'
+    message['To'] = 'инфо@client.ru'
+    MailService._append_sent(mail, {'sent_folder': 'Sent'}, 'password', message)
+    if supports_utf8:
+        server.enable.assert_called_once_with('UTF8=ACCEPT')
+        assert 'To: инфо@client.ru'.encode() in server.append.call_args.args[-1]
+    else:
+        server.enable.assert_not_called()
+        server.append.assert_not_called()
+    assert bool(store.one("SELECT id FROM audit_events WHERE event='mail.sent_copy_pending'")) != supports_utf8
 
 
 @pytest.mark.parametrize('failure', ['select', 'search', 'fetch', 'empty_fetch', 'missing_header'])
@@ -786,6 +1002,11 @@ def test_immediate_outbound_parent_wins_over_other_product_references(mail_case)
     response = make_reply(outgoing_a)
     response.replace_header('References', outgoing_b)
     assert mail._match_reply(response, store.one('SELECT * FROM mail_accounts'))['product_id'] == product_a
+    response.replace_header('From', 'manager@unrelated.ru')
+    mail._imap = lambda *args: Inbox(response.as_bytes())
+    mail.reconcile = lambda: ''
+    assert mail.sync() == 'Почта обновлена'
+    assert not mail.pending_reply_reviews()
 
 
 def test_completed_send_after_initial_read_cannot_be_sent_again(mail_case, monkeypatch):

@@ -7,7 +7,6 @@ from PySide6.QtWidgets import QLabel, QPushButton
 
 from test_ui_workflow import window, MemorySecrets
 from sales_manager.research import reporting
-from sales_manager.research.registry import market_source_names
 from sales_manager.storage import Store, now
 from sales_manager.ui import app
 
@@ -37,13 +36,11 @@ def test_market_has_no_import_button_and_keeps_three_tabs(window):
     assert [window.tabs.tabText(i) for i in range(3)] == ['Рынок', 'Компании', 'Настройки']
 
 
-def test_bottom_status_bar_stays_hidden_and_old_indicator_is_unused(window, qtbot):
+def test_bottom_status_bar_stays_hidden_and_legacy_progress_bar_is_removed(window, qtbot):
     window.statusBar().showMessage('Телефон скопирован.')
     qtbot.waitUntil(lambda: window.action_notice.text() == 'Телефон скопирован.')
     assert window.statusBar().isHidden()
-    assert window.busy_indicator.parentWidget() is window.market_start.parentWidget()
-    assert window.busy_indicator.parentWidget() is window.tabs.widget(0)
-    assert window.busy_indicator.isHidden()
+    assert not hasattr(window, 'busy_indicator')
 
 
 @pytest.mark.parametrize('status,count,pending,prefix', [
@@ -62,7 +59,7 @@ def test_restored_market_summary_is_short_and_uses_real_saved_source_count(windo
     assert text.startswith(prefix)
     if not pending:
         assert ('Найдено товаров: ' + str(count)) in text
-        assert f'Использовано источников: 2/{len(market_source_names())}' in text
+        assert 'Данные получены из 2 источников' in text
     for technical in ('HTTP', 'WEB:', 'GDELT', '429', 'ответ не получен'):
         assert technical not in text
     assert not window.market_research_notice.isHidden()
@@ -146,7 +143,7 @@ def test_market_progress_does_not_expose_transport_messages(window, monkeypatch,
     try:
         qtbot.waitUntil(started.is_set, timeout=2000)
         assert window.busy_overlay.isVisible()
-        assert 'HTTP' not in window.busy_overlay.message.text()
+        assert window.busy_overlay.message.text() == 'Идёт поиск…'
         assert window.statusBar().isHidden()
         texts = [label.text() for label in window.tabs.widget(0).findChildren(QLabel)]
         texts.append(window.action_notice.text())

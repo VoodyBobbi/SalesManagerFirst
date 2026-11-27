@@ -1,5 +1,7 @@
 """Desktop workflow tests; network services and secrets are isolated here only."""
+import json
 import threading
+from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import Qt
@@ -33,6 +35,9 @@ class StubService:
         pass
 
     def pending_opt_outs(self):
+        return []
+
+    def pending_reply_reviews(self):
         return []
 
 
@@ -131,7 +136,7 @@ def test_all_sources_exhausted_finishes_without_resume_control(window, qtbot, mo
     work = window.store.one('SELECT status,error FROM job_queue WHERE run_id=?', (first['run_id'],))
     assert run['status'] == 'complete'
     assert work['status'] == 'done' and work['error']
-    assert window.market_pause.isHidden() and window.company_pause.isHidden()
+    assert not hasattr(window, 'market_pause') and not hasattr(window, 'company_pause')
 
 
 def test_custom_product_is_entered_in_companies_without_starting_search(window, qtbot, monkeypatch):
@@ -153,7 +158,6 @@ def test_custom_product_is_entered_in_companies_without_starting_search(window, 
 
 
 def test_find_companies_resumes_saved_manual_run(window, qtbot, monkeypatch):
-    import json
     product = window.store.ensure_product('Кофе')
     window.open_product(product['id'])
     run_id = window.store.execute('INSERT INTO job_runs(kind,product_id,status,countries,created_at,updated_at,message) VALUES(?,?,?,?,?,?,?)',
@@ -165,11 +169,87 @@ def test_find_companies_resumes_saved_manual_run(window, qtbot, monkeypatch):
     monkeypatch.setattr(window.research, 'find_companies', lambda pid,countries,emit,cancel,manual_url=None: calls.append(('ordinary',pid)) or {'status':'complete'}, raising=False)
     monkeypatch.setattr(window.research, 'available_sources', lambda kind: ['rss'], raising=False)
     window.restore_research_notices()
-    assert 'автоматического восстановления' in window.company_research_notice.text()
+    assert 'Незавершённый поиск сохранён' in window.company_research_notice.text()
     qtbot.mouseClick(window.company_start, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: not window.workers, timeout=3000)
     assert calls == [('ordinary', product['id'])]
     assert window.store.one('SELECT status FROM job_runs WHERE id=?',(run_id,))['status'] == 'paused'
+
+
+def test_research_cancellation_keeps_ui_responsive(window, qtbot, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    def slow(countries, emit, cancel):
+        started.set()
+        release.wait(3)
+        return {'status': 'interrupted'}
+    monkeypatch.setattr(window.research, 'research_market', slow, raising=False)
+    monkeypatch.setattr(window.research, 'available_sources', lambda kind: ['rss'], raising=False)
+    window.start_research('market')
+    try:
+        qtbot.waitUntil(started.is_set, timeout=3000)
+        assert not window.tabs.isEnabled()
+        assert window.busy_overlay.isVisible()
+        assert window.busy_overlay.message.text() == 'Идёт поиск…'
+        qtbot.mouseClick(window.busy_overlay.cancel_button, Qt.MouseButton.LeftButton)
+        assert window.research_cancel.is_set()
+        assert 'Остановка' in window.busy_overlay.message.text()
+        assert window.busy_overlay.isVisible()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: window.research_cancel is None, timeout=3000)
+
+
+def test_new_search_waits_for_cancelled_worker_to_stop(window, qtbot, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    def research(countries, emit, cancel):
+        calls.append(cancel)
+        if len(calls) == 1:
+            started.set()
+            release.wait(3)
+        return {'status': 'interrupted'}
+    monkeypatch.setattr(window.research, 'research_market', research, raising=False)
+    monkeypatch.setattr(window.research, 'available_sources', lambda kind: ['rss'], raising=False)
+    window.start_research('market')
+    try:
+        qtbot.waitUntil(started.is_set, timeout=3000)
+        window.cancel_research()
+        window.start_research('market')
+        assert len(calls) == 1
+        assert window.busy_overlay.isVisible()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not window.workers, timeout=3000)
+    assert len(calls) == 1 and calls[0].is_set()
+    window.start_research('market')
+    qtbot.waitUntil(lambda: len(calls) == 2 and not window.workers, timeout=3000)
+    assert not calls[1].is_set()
+
+
+def test_add_company_accepts_new_url_while_another_manual_run_is_saved(window, monkeypatch):
+    pid = window.store.ensure_product('Кофе')['id']
+    window.open_product(pid)
+    run_id = window.store.execute("""INSERT INTO job_runs(kind,product_id,status,countries,created_at,updated_at)
+        VALUES('manual:previous',?,'interrupted',?,?,?)""", (pid, json.dumps(window.countries, ensure_ascii=False), now(), now()))
+    old_url = 'https://previous.example/'
+    payload = json.dumps({'phase': 'company', 'manual': True, 'result': {'url': old_url}})
+    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload) VALUES(?,'previous',?)", (run_id, payload))
+    dialog = Mock()
+    dialog.exec.return_value = True
+    dialog.textValue.return_value = 'https://new.example/'
+    menu = Mock(return_value=dialog)
+    menu.getItem.side_effect = lambda parent, title, label, entries, *args: (entries[0], True)
+    monkeypatch.setattr(app, 'QInputDialog', menu)
+    start = Mock()
+    monkeypatch.setattr(window, 'start_research', start)
+    window.add_company()
+    start.assert_called_once_with('companies', 'https://new.example/')
+    assert window.store.one('SELECT status FROM job_runs WHERE id=?', (run_id,))['status'] == 'interrupted'
+    start.reset_mock()
+    window.resume_manual_company()
+    assert old_url in menu.getItem.call_args.args[3][0]
+    start.assert_called_once_with('companies', run_id=run_id, manual_resume=True)
 
 
 def test_market_selection_opens_branch_without_search(window, qtbot, monkeypatch):
@@ -187,36 +267,24 @@ def test_market_selection_opens_branch_without_search(window, qtbot, monkeypatch
     assert window.store.get_setting('product.branches') == [product['id']]
 
 
-def test_market_demand_percentage_colors_are_subtle_and_unknown_uncolored(window, monkeypatch, qtbot):
+def test_market_demand_shows_only_percent_or_dash(window, monkeypatch, qtbot):
     rows = [dict(id=i, name=str(i), basis='факт', demand_percent=value) for i, value in enumerate((0, 50, 100, None), 1)]
     monkeypatch.setattr(app, 'market_ranking', lambda *args: {'rows': rows, 'preliminary': True})
     window.refresh_market()
     qtbot.waitUntil(lambda: window.market_table.rowCount() == 4)
     cells = [window.market_table.item(i, 1) for i in range(4)]
-    assert [cell.text() for cell in cells] == ['0%', '50%', '100%', 'факт']
-    low, mid, high = [cell.background().color() for cell in cells[:3]]
-    assert low.blue() > low.red() and high.red() > high.blue()
-    assert low.red() < mid.red() < high.red()
-    assert max(low.red(), low.green(), low.blue(), high.red(), high.green(), high.blue()) <= 80
-    assert cells[3].background().style() == Qt.BrushStyle.NoBrush
+    assert [cell.text() for cell in cells] == ['0%', '50%', '100%', '—']
+    assert all(cell.background().style() == Qt.BrushStyle.NoBrush for cell in cells)
 
 
-def test_demand_badges_are_actually_painted_in_dark_theme(window, monkeypatch, qtbot):
-    rows = [dict(id=i, name=str(i), basis='факт', demand_percent=value) for i, value in enumerate((0, 100), 1)]
+def test_demand_percentage_keeps_metric_details_separate(window, monkeypatch, qtbot):
+    rows = [dict(id=i, name=str(i), basis='факт', percent_basis='Рост продаж · Россия · 2026', demand_percent=value)
+            for i, value in enumerate((15.3, 155), 1)]
     monkeypatch.setattr(app, 'market_ranking', lambda *args: {'rows': rows, 'preliminary': True})
     window.refresh_market()
     qtbot.waitUntil(lambda: window.market_table.rowCount() == 2)
-    app.QApplication.processEvents()
-    viewport = window.market_table.viewport()
-    pixmap = viewport.grab()
-    image = pixmap.toImage()
-    scale = pixmap.devicePixelRatioF()
-    colors = []
-    for row in (0, 1):
-        cell = window.market_table.visualRect(window.market_table.model().index(row, 1))
-        colors.append(image.pixelColor(round((cell.left() + 10) * scale), round(cell.center().y() * scale)))
-    assert colors[0].blue() > colors[0].red()
-    assert colors[1].red() > colors[1].blue()
+    assert [window.market_table.item(i, 1).text() for i in (0, 1)] == ['15,3%', '155%']
+    assert 'Рост продаж · Россия · 2026' in window.market_table.item(0, 1).toolTip()
 
 
 def test_market_sources_button_opens_its_product_without_selecting_another(window, qtbot, monkeypatch):
@@ -238,7 +306,7 @@ def test_market_sources_button_opens_its_product_without_selecting_another(windo
     qtbot.waitUntil(lambda: window.market_table.rowCount() == 1)
     assert [window.market_table.horizontalHeaderItem(i).text() for i in range(3)] == ['Товар', 'Спрос', 'Источники']
     control = window.market_table.cellWidget(0, 2)
-    assert control.text() == 'Источники · 2'
+    assert control.text() == 'Подтверждения · 2'
     qtbot.mouseClick(control, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: shown == [1, 2])
     assert shown == [1, 2]
@@ -285,25 +353,22 @@ def test_phone_only_and_manual_missing_contacts_remain_visible(window, qtbot):
     window.open_product(product_id)
     assert {r['name'] for r in window.company_rows} == {'Только телефон', 'Ручная карточка', 'Без контактов'}
     for row in range(window.company_table.rowCount()):
-        assert window.company_table.item(row, 3).text() == 'Нет email'
+        assert window.company_table.item(row, 3).text() == 'Email не найден'
     index = next(i for i, row in enumerate(window.company_rows) if row['name'] == 'Только телефон')
     qtbot.mouseClick(window.company_table.cellWidget(index, 2), Qt.MouseButton.LeftButton)
     assert app.QApplication.clipboard().text() == '+79991234567'
 
 
-def test_company_without_contact_is_visible_as_needs_review_not_fit(window):
+def test_unconfirmed_company_is_not_in_final_table(window):
     product_id = window.store.ensure_product('Картон')['id']
     company_id = window.store.execute('INSERT INTO companies(name,created_at) VALUES(?,?)',
                                       ('Новый кандидат', now()))
     window.store.execute('INSERT INTO company_fit(product_id,company_id,status,reason,source_ids,checked_at,potential) '
-                         'VALUES(?,?,?,?,?,?,0)',
+                         'VALUES(?,?,?,?,?,?,1)',
                          (product_id, company_id, 'INSUFFICIENT_EVIDENCE', 'Нужно проверить.', '[]', now()))
     window.open_product(product_id)
-    index = next(i for i, row in enumerate(window.company_rows) if row['id'] == company_id)
-    assert window.company_table.item(index, 3).text() == 'Нужна проверка'
-    assert window.company_table.cellWidget(index, 3) is None
-    window.company_filter.setCurrentText('Подходят')
     assert company_id not in {row['id'] for row in window.company_rows}
+    assert window.store.one('SELECT id FROM companies WHERE id=?', (company_id,))
 
 
 def test_table_controls_fit_full_labels_inside_cells_at_minimum_window(window, qtbot, monkeypatch):
@@ -554,8 +619,8 @@ def test_gmail_default_and_credentials_saved_only_to_secret_store(window):
     row = window.store.one('SELECT * FROM mail_accounts WHERE id=1')
     assert (row['provider'], row['imap_host'], row['imap_port'], row['smtp_host'], row['smtp_port']) == ('gmail', 'imap.gmail.com', 993, 'smtp.gmail.com', 465)
     assert window.secrets.get('mail_password') == 'abcd efgh ijkl mnop'
-    assert 'двухэтап' in window.mail_help.text().lower()
-    assert 'OAuth' in window.mail_help_detail.text()
+    assert 'пароль приложения' in window.mail_help.text().lower()
+    assert window.mail_provider.isHidden() and window.mail_advanced.isHidden()
 
 
 def test_saved_yandex_connection_not_replaced_by_gmail_default(window, qtbot):
@@ -625,7 +690,6 @@ def test_each_source_test_calls_selected_provider_outside_ui(window, qtbot, monk
         return 'GDELT: Работает'
     monkeypatch.setattr(window.research, 'test_provider', test_source, raising=False)
     window.tabs.setCurrentIndex(2)
-    window.source_selector.setCurrentIndex(window.source_selector.findData('gdelt'))
     qtbot.mouseClick(window.source_checks['gdelt'], Qt.MouseButton.LeftButton)
     assert window.search_check_busy
     assert not window.source_checks['gdelt'].isEnabled()
@@ -647,20 +711,17 @@ def test_unavailable_keyed_source_does_not_offer_a_checkbox_activation(window):
     assert window.free_confirmed.isHidden()
 
 
-def test_source_switch_keeps_unsaved_keys_and_uses_selected_check(window, qtbot):
+def test_source_list_keeps_unsaved_keys_and_shows_all_checks(window, qtbot):
     window.tabs.setCurrentIndex(2)
-    window.source_selector.setCurrentIndex(window.source_selector.findData('tavily'))
     window.source_keys['tavily'].setText('test-key-not-a-real-account')
     window.source_enabled['tavily'].setChecked(True)
-    assert window.source_stack.currentWidget().isAncestorOf(window.source_checks['tavily'])
+    assert window.source_list.isAncestorOf(window.source_checks['tavily'])
     assert not window.source_checks['tavily'].isHidden()
-
-    window.source_selector.setCurrentIndex(window.source_selector.findData('gdelt'))
     window.source_enabled['gdelt'].setChecked(False)
-    assert window.source_stack.currentWidget().isAncestorOf(window.source_checks['gdelt'])
-    assert not window.source_checks['tavily'].isVisibleTo(window.source_stack)
-
-    window.source_selector.setCurrentIndex(window.source_selector.findData('tavily'))
+    assert window.source_list.isAncestorOf(window.source_checks['gdelt'])
+    assert window.source_checks['tavily'].isVisibleTo(window.source_list)
+    assert window.source_checks['gdelt'].isVisibleTo(window.source_list)
+    assert all(field.isHidden() for field in window.extra_source_fields.values())
     assert window.source_keys['tavily'].text() == 'test-key-not-a-real-account'
     assert window.source_enabled['tavily'].isChecked()
     assert not window.source_enabled['gdelt'].isChecked()
@@ -699,7 +760,7 @@ def test_known_company_url_works_when_search_sources_disabled(window, monkeypatc
     assert window.company_start.isEnabled()
 
 
-def test_search_control_shows_busy_card_and_blocks_duplicate_search(window, monkeypatch, qtbot):
+def test_search_control_stays_visible_and_blocks_duplicate_search(window, monkeypatch, qtbot):
     calls = []
     def research(countries, emit, cancel):
         calls.append(cancel)
@@ -707,21 +768,21 @@ def test_search_control_shows_busy_card_and_blocks_duplicate_search(window, monk
         return {'status': 'complete'}
     monkeypatch.setattr(window.research, 'available_sources', lambda operation: ['rss'], raising=False)
     monkeypatch.setattr(window.research, 'research_market', research, raising=False)
-    assert window.market_pause.isHidden()
-    assert window.company_pause.isHidden()
+    assert not hasattr(window, 'market_pause') and not hasattr(window, 'company_pause')
     qtbot.mouseClick(window.market_start, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: bool(calls))
     assert window.busy_overlay.isVisible()
-    assert window.busy_overlay.cancel_button.isVisible()
+    assert not window.tabs.isEnabled()
     assert not window.market_start.isEnabled()
-    assert window.market_pause.isHidden()
+    assert window.busy_overlay.cancel_button.isVisible()
+    assert window.busy_overlay.cancel_button.text() == 'Отменить'
     window.start_market()
     qtbot.mouseClick(window.busy_overlay.cancel_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: not window.workers, timeout=3000)
     assert len(calls) == 1 and calls[0].is_set()
     assert window.busy_overlay.isHidden()
     assert window.market_start.isVisible()
-    assert window.market_pause.isHidden()
-    assert window.company_pause.isHidden()
+    assert not hasattr(window, 'market_pause') and not hasattr(window, 'company_pause')
 
 
 def test_candidates_have_separate_status_filter_and_no_offer_action(window, qtbot):
@@ -730,13 +791,9 @@ def test_candidates_have_separate_status_filter_and_no_offer_action(window, qtbo
     candidate = company(window.store, product, name='Кандидат')
     window.store.execute("UPDATE company_fit SET status='INSUFFICIENT_EVIDENCE',potential=1,reason='Производитель продукции; упаковка используется в отгрузке.' WHERE company_id=?", (candidate,))
     window.open_product(product)
-    assert [row['id'] for row in window.company_rows] == [confirmed, candidate]
-    assert window.company_table.item(1, 3).text() == 'Нужна проверка'
-    assert window.company_table.cellWidget(1, 3) is None
-    window.company_filter.setCurrentText('Нужна проверка')
-    assert [row['id'] for row in window.company_rows] == [candidate]
-    window.company_filter.setCurrentText('Подходят')
     assert [row['id'] for row in window.company_rows] == [confirmed]
+    assert window.company_filter.isHidden() and window.company_more.isHidden()
+    assert window.store.one('SELECT id FROM companies WHERE id=?', (candidate,))
 
 
 def test_downgraded_fit_removes_previous_send_button(window):
@@ -746,8 +803,17 @@ def test_downgraded_fit_removes_previous_send_button(window):
     assert window.company_table.cellWidget(0, 3) is not None
     window.store.execute("UPDATE company_fit SET status='INSUFFICIENT_EVIDENCE',potential=1 WHERE company_id=?", (target,))
     window.refresh_companies()
-    assert window.company_table.cellWidget(0, 3) is None
-    assert window.company_table.item(0, 3).text() == 'Нужна проверка'
+    assert window.company_table.rowCount() == 0
+
+
+def test_unverified_cards_have_no_check_button(window, qtbot, monkeypatch):
+    pid = window.store.ensure_product('Кофе')['id']
+    ids = [company(window.store, pid, name=name) for name in ('Кафе А', 'Кафе Б')]
+    window.store.execute("UPDATE company_fit SET status='INSUFFICIENT_EVIDENCE',potential=1 WHERE product_id=?", (pid,))
+    window.open_product(pid)
+    assert window.company_table.rowCount() == 0
+    assert not hasattr(window, 'check_company')
+    assert window.store.one('SELECT COUNT(*) AS n FROM companies')['n'] == len(ids)
 
 
 def test_without_offer_filter_excludes_saved_unsent_draft(window):
@@ -803,6 +869,48 @@ def test_empty_offer_draft_can_be_created_and_saved_without_gigachat(window, qtb
                              (product_id, company_id))
     assert saved == {'subject': 'Черновая тема', 'body': '', 'approved': 0}
     dialog.close()
+
+
+@pytest.mark.parametrize('edited', [False, True])
+def test_connecting_gigachat_fills_only_an_untouched_blank_draft(window, qtbot, monkeypatch, edited):
+    pid = window.store.ensure_product('Картон')['id']
+    cid = company(window.store, pid)
+    window.open_product(pid)
+    dialog = OfferDialog(window, cid)
+    qtbot.addWidget(dialog)
+    if edited:
+        dialog.subject.setText('Моя тема')
+        assert dialog.save()
+    dialog.close()
+    window.secrets.set('gigachat_key', 'test')
+    calls = []
+    def generate(product_id, company_id, force=False):
+        calls.append((product_id, company_id, force))
+        window.store.execute("UPDATE offers SET subject='УТП из фактов',body='Содержание УТП' WHERE id=?", (dialog.offer['id'],))
+        return window.store.one('SELECT * FROM offers')
+    monkeypatch.setattr(window.ai, 'generate_offer', generate, raising=False)
+    reopened = OfferDialog(window, cid)
+    qtbot.addWidget(reopened)
+    qtbot.waitUntil(lambda: not window.workers)
+    assert reopened.subject.text() == ('Моя тема' if edited else 'УТП из фактов')
+    assert calls == ([] if edited else [(pid, cid, False)])
+    reopened.close()
+
+
+def test_budget_details_include_names_reconciliation_and_new_operations(window):
+    from sales_manager.ai import AIService
+    window.ai = AIService(window.store, window.secrets)
+    for operation, tokens in [('product_names', 12), ('manual_reconciliation', 20), ('new_review', 3)]:
+        window.store.execute("""INSERT INTO usage_log(provider,operation,input_tokens,output_tokens,created_at)
+            VALUES('gigachat',?,?,0,?)""", (operation, tokens, now()))
+    window.store.set_setting('ai.unconfirmed_tokens', 8)
+    window.update_ai_budget()
+    lines = window.ai_budget_status.toolTip().splitlines()
+    assert 'Проверка названий товаров · 12 токенов / 1 запросов' in lines
+    assert 'Ручная сверка · 20 токенов' in lines
+    assert 'new_review · 3 токенов / 1 запросов' in lines
+    assert 'Неподтверждённый расход · 8 токенов зарезервировано' in lines
+    assert str(30000 - 12 - 20 - 3 - 8) in window.ai_budget_status.text()
 
 
 def test_manual_contact_is_saved_with_user_provided_source(window, qtbot, monkeypatch):
@@ -963,18 +1071,14 @@ def test_offer_numeric_warning_is_visible_and_rechecked_after_edit(window, qtbot
     dialog.close()
 
 
-def test_invalid_rss_url_never_partially_saves_other_settings(window, monkeypatch):
-    shown = []
-    monkeypatch.setattr(app.QMessageBox, 'information', lambda *args: shown.append(str(args[-1])))
-    old_name = window.store.get_setting('sender.name', 'Аргон')
-    old_secret = window.secrets.get('gigachat_key')
+def test_saved_source_urls_are_preserved_when_other_settings_change(window):
+    urls = ['https://example.org/feed']
+    window.store.set_setting('search.rss_urls', urls)
     window.sender_name.setText('Изменённая компания')
-    window.giga_key.setText('new-secret')
     window.extra_source_fields['rss_urls'].setText('not-an-http-url')
-    assert not window.save_settings()
-    assert shown and 'URL' in shown[-1]
-    assert window.store.get_setting('sender.name', 'Аргон') == old_name
-    assert window.secrets.get('gigachat_key') == old_secret
+    assert window.save_settings()
+    assert window.store.get_setting('search.rss_urls') == urls
+    assert window.store.get_setting('sender.name') == 'Изменённая компания'
 
 
 def test_mail_busy_rejection_keeps_every_setting_unchanged(window, monkeypatch):

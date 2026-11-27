@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from sales_manager.research.providers import SearchResult
-from sales_manager.research.service import ResearchService
+from sales_manager.research.providers import PublicPagesProvider, SearchResult
+from sales_manager.research.service import RSS_PAGE_BATCH, ResearchService
 from sales_manager.storage import Store, now
 
 
@@ -41,7 +41,7 @@ def test_category_queries_continue_between_large_feed_batches(tmp_path, monkeypa
         assert second_query <= 4  # One initial query, at most three article reads.
         assert sum(kind == 'page' for kind, _ in events) == 24
         assert result['pending'] == 0
-        assert result['successful_sources'] == ['firecrawl', 'rss']
+        assert result['successful_sources'] == ['rss']
         queries = [value for kind, value in events if kind == 'search']
         assert len(queries) == len(set(queries))
         assert not any('смартфон ноутбук' in query for query in queries)
@@ -83,6 +83,66 @@ def test_fixed_procurement_pages_are_scanned_once_for_all_selected_countries(tmp
         assert calls == [('закупки товаров', '')]
         assert len(seen) == 1
         assert seen[0].metadata['selected_countries'] == ['Россия', 'Казахстан', 'Беларусь']
+    finally:
+        store.close()
+
+
+def test_procurement_resume_reads_every_configured_url(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'procurement.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    cancel = threading.Event()
+    urls = [f'https://procurement.example/notice/{i}' for i in range(12)]
+    seen, reads = [], []
+    def fetch(url, country):
+        reads.append(url)
+        return {'url': url, 'title': 'Закупки принтеров', 'text': 'В России закупили принтеры.'}
+    def observe(result, emit):
+        seen.append(result.url)
+        if len(seen) == 3:
+            cancel.set()
+    adapter = PublicPagesProvider('procurement', urls + [urls[-1]], fetch)
+    monkeypatch.setattr(service, '_providers', lambda: {'procurement': adapter})
+    monkeypatch.setattr(service, '_market_evidence', observe)
+    try:
+        first = service.research_market(['Россия', 'Казахстан'], cancel=cancel)
+        assert first['status'] == 'interrupted' and reads == urls[:3]
+        second = service.resume_market(first['run_id'], ['Россия', 'Казахстан'])
+        assert second['status'] == 'complete' and second['pending'] == 0
+        assert reads == urls and seen == urls
+    finally:
+        store.close()
+
+
+def test_rss_continues_saved_publications_after_first_batch(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'feeds.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    cancel = threading.Event()
+    stamp = datetime.now(timezone.utc).isoformat()
+    urls = [f'https://publisher.example/{i}' for i in range(RSS_PAGE_BATCH + 5)]
+    discover_calls, seen = [], []
+
+    class Feed:
+        last_errors = {}
+        def discover(self, country, limit=None):
+            discover_calls.append(country)
+            return [SearchResult(url, 'Спрос на кофе растёт в России', '', country, stamp) for url in urls]
+
+    def observe(result, emit):
+        seen.append(result.url)
+        if len(seen) == 2:
+            cancel.set()
+
+    monkeypatch.setattr(service, '_providers', lambda: {'rss': Feed()})
+    monkeypatch.setattr(service, '_market_evidence', observe)
+    try:
+        first = service.research_market(['Россия'], cancel=cancel)
+        assert first['status'] == 'interrupted'
+        assert first['pending'] == RSS_PAGE_BATCH - 2 + 1
+        assert first['rss_remaining'] == 5
+        assert 'ещё 5 публикаций' in first['message']
+        second = service.resume_market(first['run_id'], ['Россия'])
+        assert second['status'] == 'complete' and second['pending'] == 0
+        assert seen == urls and discover_calls == ['Россия']
     finally:
         store.close()
 

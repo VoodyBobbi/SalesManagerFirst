@@ -88,7 +88,8 @@ def test_budget_and_autorun_controls_are_persisted(window):
     window.auto_recovery.setChecked(False)
     assert window.save_settings()
     assert window.store.get_setting('ai.auto_assess') is False
-    assert window.store.get_setting('research.auto_recovery') is False
+    assert window.auto_recovery.isHidden()
+    assert not window._auto_recovery_enabled
     assert not window.recovery_timer.isActive()
     assert '35000 из 35000' in window.ai_budget_status.text()
 

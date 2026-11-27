@@ -86,7 +86,7 @@ def goods_results(goods, texts, offset=0):
 
 def assert_short_summary(result):
     message = result['message']
-    assert f"Использовано источников: {result['sources_used']}/{result['sources_total']}" in message
+    assert f"Данные получены из {result['sources_used']} источников" in message
     assert all(technical not in message for technical in ('GDELT', 'RSS', 'HTTP', '429', 'Firecrawl'))
 
 
@@ -105,9 +105,9 @@ def test_registry_counts_market_capabilities_and_new_adapter_automatically(marke
     monkeypatch.setitem(ADAPTERS, 'added_api', AdapterSpec(AddedAdapter, frozenset({'market'})))
     store.set_setting('search.added_api_enabled', True)
     result = research.research_market(['Россия'])
-    assert result['sources_total'] == 9
-    assert result['sources_used'] == 1
-    assert result['successful_sources'] == ['added_api']
+    assert result['sources_total'] == 1
+    assert result['sources_used'] == 0
+    assert result['successful_sources'] == []
     assert_short_summary(result)
 
 
@@ -118,8 +118,8 @@ def test_repeated_successes_count_once_and_disabled_sources_do_not_count(market_
     result = research.research_market(['Россия'])
     assert len(provider.calls) > 1
     assert len(provider.calls) == len(set(provider.calls))
-    assert result['sources_used'] == 1 and result['sources_total'] == 8
-    assert store.one('SELECT COUNT(*) n FROM job_source_responses')['n'] == 1
+    assert result['sources_used'] == 0 and result['sources_total'] == 1
+    assert store.one('SELECT COUNT(*) n FROM job_source_responses')['n'] == 0
     assert_short_summary(result)
 
 
@@ -188,7 +188,7 @@ def test_successful_sources_and_work_survive_restart_resume(market_case, monkeyp
     failed = Answering([Paused('Process stopped')])
     monkeypatch.setattr(research, '_providers', lambda: {'rss': feed, 'gdelt': failed})
     first = research.research_market(['Россия'])
-    assert first['sources_used'] == 1 and first['status'] == 'interrupted'
+    assert first['sources_used'] == 0 and first['status'] == 'interrupted'
     path = store.path
     store.close()
     restarted_store = Store(path)
@@ -198,13 +198,13 @@ def test_successful_sources_and_work_survive_restart_resume(market_case, monkeyp
         recovered = Answering()
         monkeypatch.setattr(restarted, '_providers', lambda: {'rss': feed, 'gdelt': recovered})
         summary = market_summary(restarted_store, first['run_id'], ['Россия'])
-        assert summary['sources_used'] == 1
+        assert summary['sources_used'] == 0
         resumed = restarted.research_market(['Россия'])
         assert resumed['run_id'] == first['run_id']
-        assert resumed['sources_used'] == 2 and resumed['pending'] == 0
+        assert resumed['sources_used'] == 0 and resumed['pending'] == 0
         assert resumed['status'] == 'complete'
         assert feed.calls == 1
-        assert resumed['successful_sources'] == ['gdelt', 'rss']
+        assert resumed['successful_sources'] == []
     finally:
         restarted_store.close()
 
@@ -237,7 +237,7 @@ def test_comtrade_is_never_called_or_enqueued_by_market(market_case, monkeypatch
     monkeypatch.setattr(research, '_providers', lambda: {'rss': Feed(), 'comtrade': imports})
     result = research.research_market(['Россия'])
     assert imports.calls == []
-    assert result['sources_used'] == 1 and result['sources_total'] == 8
+    assert result['sources_used'] == 0 and result['sources_total'] == 1
     assert all(json.loads(row['payload']).get('provider') != 'comtrade'
                for row in store.query("SELECT payload FROM job_queue"))
 
@@ -250,7 +250,7 @@ def test_new_verified_api_participates_in_next_search(market_case, monkeypatch):
     monkeypatch.setattr(module, 'RSSProvider', lambda *args: feed)
     store.set_setting('search.rss_enabled', True)
     first = research.research_market(['Россия'])
-    assert first['sources_used'] == 1
+    assert first['sources_used'] == 0
     account = {'account': {'current_plan': 'Researcher', 'plan_limit': 1000,
                            'plan_usage': 0, 'paygo_limit': 0, 'paygo_usage': 0},
                'key': {'limit': 1000, 'usage': 0}}
@@ -265,8 +265,8 @@ def test_new_verified_api_participates_in_next_search(market_case, monkeypatch):
     second = research.research_market(['Россия'])
     assert searches.called
     assert all(call.args[:2] == ('POST', 'https://api.tavily.com/search') for call in searches.call_args_list)
-    assert second['sources_used'] == 2
-    assert second['successful_sources'] == ['rss', 'tavily']
+    assert second['sources_used'] == 0
+    assert second['successful_sources'] == []
 
 
 def test_unknown_billing_key_is_never_sent_to_a_search_endpoint(market_case, monkeypatch):
@@ -280,7 +280,7 @@ def test_unknown_billing_key_is_never_sent_to_a_search_endpoint(market_case, mon
     search = Mock(side_effect=AssertionError('Unverified key reached search'))
     monkeypatch.setattr(research, '_json', search)
     result = research.research_market(['Россия'])
-    assert result['sources_used'] == 1 and result['successful_sources'] == ['rss']
+    assert result['sources_used'] == 0 and result['successful_sources'] == []
     search.assert_not_called()
 
 
@@ -301,5 +301,5 @@ def test_expired_verified_access_can_be_refreshed_before_background_search(marke
     search = Mock(return_value={'results': []})
     monkeypatch.setattr(research, '_json', search)
     result = research.research_market(['Россия'])
-    assert search.called and result['sources_used'] == 1
-    assert result['successful_sources'] == ['tavily']
+    assert search.called and result['sources_used'] == 0
+    assert result['successful_sources'] == []

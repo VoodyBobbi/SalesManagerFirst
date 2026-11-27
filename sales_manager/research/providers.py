@@ -143,6 +143,18 @@ def close_provider_http():
             _http_client = None
 
 
+def cancel_provider_http():
+    """Interrupt the active provider connection when the user cancels research."""
+    global _http_client
+    with _http_client_lock:
+        client, _http_client = _http_client, None
+    if client is not None:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 def json_http(method, url, **kwargs):
     """Only fixed provider endpoints are passed here; page URLs use SafeFetcher."""
     try:
@@ -241,25 +253,40 @@ class GDELTProvider:
     }
     GOODS = {'смартфон': 'smartphones', 'ноутбук': 'laptops', 'кофе': 'coffee',
              'офисное кресло': '"office chairs"', 'картонная коробка': '"cardboard boxes"',
-             'бумажное полотенце': '"paper towels"'}
+             'бумажное полотенце': '"paper towels"',
+             'криостат': 'cryostat OR cryostats', 'гироскоп': 'gyroscope OR gyroscopes',
+             'оптический гироскоп': '"optical gyroscope" OR "optical gyroscopes"',
+             'волоконно-оптический гироскоп': '"fiber optic gyroscope" OR "fiber optic gyroscopes"'}
+    GOODS_ALIASES = {'криостаты': 'криостат', 'гироскопы': 'гироскоп'}
+    MARKET_NAMES = {'Россия': 'Russia OR Russian', 'Беларусь': 'Belarus OR Belarusian',
+                    'Казахстан': 'Kazakhstan OR Kazakh', 'Армения': 'Armenia OR Armenian',
+                    'Азербайджан': 'Azerbaijan OR Azerbaijani', 'Кыргызстан': 'Kyrgyzstan OR Kyrgyz',
+                    'Молдова': 'Moldova OR Moldovan', 'Таджикистан': 'Tajikistan OR Tajik',
+                    'Туркменистан': 'Turkmenistan OR Turkmen', 'Узбекистан': 'Uzbekistan OR Uzbek'}
 
     def __init__(self, request=json_http):
         self.request = request
 
     @classmethod
+    def product_topic(cls, name):
+        from .normalization import normalize_product
+        try:
+            name = normalize_product(name)
+        except ValueError:
+            return ''
+        return cls.GOODS.get(cls.GOODS_ALIASES.get(name, name), '')
+
+    @classmethod
     def topic_for(cls, query):
-        from .normalization import clean_text, normalize_product, product_candidates
+        from .normalization import clean_text, product_candidates
         original = clean_text(query)
         for category, words in cls.TOPICS.items():
             if original == category or original.startswith(category + ' '):
                 return words
         if not original:
             return ''
-        try:
-            if topic := cls.GOODS.get(normalize_product(query)):
-                return topic
-        except ValueError:
-            pass
+        if topic := cls.product_topic(query):
+            return topic
         candidates = product_candidates(original)
         known = [word for product, word in cls.GOODS.items() if product in candidates]
         if len(known) == 1:
@@ -268,17 +295,22 @@ class GDELTProvider:
             return '"' + original + '"'
         return ''
 
-    def search(self, query, country, limit=10):
-        # The DOC index searches English translations, also for Russian outlets.
+    def search(self, query, country, limit=10, *, countries=()):
+        # The DOC index searches English translations of the monitored languages.
         topic = self.topic_for(query)
         if not topic:
             return []
-        query = '(' + topic + ') (demand OR sales OR purchases OR orders) sourcelang:russian'
+        markets = [self.MARKET_NAMES[name] for name in dict.fromkeys(countries or (country,))
+                   if name in self.MARKET_NAMES]
+        query = '(' + topic + ') (demand OR sales OR purchases OR orders)'
+        if markets:
+            query += ' (' + ' OR '.join(markets) + ')'
         data = self.request('GET', 'https://api.gdeltproject.org/api/v2/doc/doc',
                             params={'query': query, 'mode': 'ArtList', 'format': 'json',
                                     'timespan': '3months', 'maxrecords': min(limit, 30), 'sort': 'DateDesc'})
         return [SearchResult(r['url'], r.get('title', ''), r.get('title', ''), country,
-                             r.get('seendate', ''), {'provider': self.name, 'source_country': r.get('sourcecountry', '')})
+                             r.get('seendate', ''), {'provider': self.name, 'source_country': r.get('sourcecountry', ''),
+                                                     'language': r.get('language', '')})
                 for r in rows(data, 'articles') if isinstance(r, dict) and r.get('url')]
 
 def overpass_elements(data):
@@ -485,6 +517,10 @@ class RSSProvider:
                         'https://www.vedomosti.ru/rss/rubric/business/retail',
                         'https://www.vedomosti.ru/rss/rubric/business/industry']
     LEGACY_DEFAULT_URLS = ['https://www.cbr.ru/rss/RssPress']
+    # Published news organisations. Their pages must advertise the feed; a
+    # homepage or an old announcement alone is not evidence that RSS works.
+    REGIONAL_DISCOVERY = {'Казахстан': ('https://www.inform.kz/',),
+                          'Беларусь': ('https://interfax.by/',)}
     PREVIOUS_DEFAULT_URLS = ['https://www.retail.ru/rss/news/',
                              'https://www.retail.ru/rss/tovar_na_polku/']
 
@@ -498,8 +534,12 @@ class RSSProvider:
     def __init__(self, fetch, urls=None):
         self.fetch = fetch
         self.urls = self.effective_urls(urls)
+        self._use_regional_discovery = self.urls == self.DEFAULT_URLS
+        self._regional_items = {}
         self.last_errors = {}
         self.last_responded = 0
+        self.last_cached = 0
+        self.last_response_cached = False
         self.last_attempted = 0
         self._items = None
 
@@ -512,6 +552,7 @@ class RSSProvider:
         groups = []
         self.last_errors = {}
         self.last_responded = 0
+        self.last_cached = 0
         urls = list(dict.fromkeys(self.urls))[:16]
         self.last_attempted = len(urls)
         for url in urls:
@@ -522,6 +563,8 @@ class RSSProvider:
                 self.last_errors[url] = str(exc)
                 continue
             self.last_responded += 1
+            self.last_response_cached = bool(document.get('cached'))
+            self.last_cached += self.last_response_cached
             callback = getattr(self, 'on_response', None)
             if callable(callback):
                 callback()
@@ -540,7 +583,10 @@ class RSSProvider:
 
     def discover(self, country, limit=200):
         """Discover publications broadly; demand is assessed from their article text."""
-        items = self._load_items()
+        items = list(self._load_items())
+        if self._use_regional_discovery:
+            seen = {item.url for item in items}
+            items.extend(item for item in self._discover_regional(country) if item.url not in seen)
         if not self.last_responded:
             raise ProviderError('RSS недоступны. Проверьте адреса лент и разрешение чтения; используем другие источники.')
         if limit is not None:
@@ -548,6 +594,42 @@ class RSSProvider:
         # Country here is a search context, never proof of an article's geography.
         return [SearchResult(item.url, item.title, item.snippet, country,
                              item.published_at, dict(item.metadata)) for item in items]
+
+    def _discover_regional(self, country):
+        from .extraction import discover_feed_links, parse_feed
+        if country in self._regional_items:
+            return self._regional_items[country]
+        items = []
+        seen = set()
+        for seed in self.REGIONAL_DISCOVERY.get(country, ()):
+            try:
+                page = self.fetch(seed)
+                if urlsplit(page['url']).hostname != urlsplit(seed).hostname:
+                    continue
+                feeds = discover_feed_links(page['text'], page['url'], limit=2)
+                for url in feeds:
+                    self.last_attempted += 1
+                    try:
+                        document = self.fetch(url)
+                        entries = parse_feed(document['text'], document['url'])
+                    except (FetchError, ProviderError) as exc:
+                        self.last_errors[url] = str(exc)
+                        continue
+                    self.last_responded += 1
+                    self.last_cached += bool(document.get('cached'))
+                    callback = getattr(self, 'on_response', None)
+                    if callable(callback):
+                        self.last_response_cached = bool(document.get('cached'))
+                        callback()
+                    for item in entries:
+                        if item.url not in seen:
+                            seen.add(item.url)
+                            item.metadata['source_type'] = 'industry_publication'
+                            items.append(item)
+            except (FetchError, ProviderError) as exc:
+                self.last_errors[seed] = str(exc)
+        self._regional_items[country] = items
+        return items
 
     def search(self, query, country, limit=10):
         from .normalization import CATEGORIES, clean_text, product_candidates, normalize_product
@@ -647,23 +729,24 @@ class ComtradeProvider:
 class PublicPagesProvider:
     """User-configured allowed catalog/procurement pages; no invented APIs."""
     def __init__(self, name, urls, fetch):
-        self.name, self.urls, self.fetch = name, urls, fetch
+        self.name, self.urls, self.fetch = name, list(dict.fromkeys(urls)), fetch
+
+    def read(self, url, country):
+        page = self.fetch(url, country)
+        return SearchResult(page['url'], page['title'], page['text'][:5000], country,
+            metadata={'provider': self.name, 'discovery_urls': page.get('external_links', []), 'publication': True})
 
     def search(self, query, country, limit=10):
         if not self.urls:
             raise ProviderError('Добавьте разрешённые публичные URL этого источника в настройках.')
-        results, responded = [], False
-        errors = []
-        for url in self.urls[:3]:
+        results = []
+        for url in self.urls:
             try:
-                page = self.fetch(url, country)
-            except FetchError as exc:
-                errors.append(str(exc))
+                results.append(self.read(url, country))
+            except FetchError:
                 continue
-            responded = True
-            results.append(SearchResult(page['url'], page['title'], page['text'][:5000], country,
-                metadata={'provider': self.name, 'discovery_urls': page.get('external_links', []),
-                          'publication': True}))
-        if not responded:
+            if len(results) >= limit:
+                break
+        if not results:
             raise ProviderError('Публичные страницы недоступны или запрещают чтение. Проверьте URL источника.')
         return results[:limit]

@@ -34,7 +34,8 @@ def test_two_metric_types_never_create_a_shared_scale(market, connector):
     assert {r['name']: [(m['metric'], m['value']) for m in r['measurements']] for r in rows} == {
         'кофе': [('sales_growth', 8)], 'чай': [('orders_growth', 60)],
     }
-    assert all(r['demand_percent'] is None for r in rows)
+    assert {r['name']: r['demand_percent'] for r in rows} == {'кофе': 8, 'чай': 60}
+    assert all(r['percent_basis'] for r in rows)
 
 
 @pytest.mark.parametrize('claim,expected', [
@@ -214,7 +215,7 @@ def test_reprinted_body_with_new_headline_keeps_one_independent_report(market, l
     for result in (copy, independent):
         market._market_evidence(result, lambda _: None)
     rows = market_ranking(market.store, ['Россия'], as_of=stamp)['rows']
-    assert [(row['name'], row['count']) for row in rows] == [('кофе', 1), ('чай', 2)]
+    assert [(row['name'], row['count']) for row in rows] == [('кофе', 1), ('чай', 1)]
     saved = market.store.one('''SELECT COUNT(*) n FROM market_observations o
         JOIN products p ON p.id=o.product_id WHERE p.name='чай' ''')
     assert saved == {'n': 2 if legacy_key else 1}

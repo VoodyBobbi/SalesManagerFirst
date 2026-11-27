@@ -157,7 +157,7 @@ def test_saved_queue_continues_after_billing_guard_blocks_source(service):
 
 def test_unexpected_company_failure_does_not_stop_remaining_queue(service):
     calls = []
-    def process_company(product_id, result, manual, emit):
+    def process_company(product_id, result, manual, emit, **kwargs):
         calls.append(result.url)
         if len(calls) == 1:
             raise RuntimeError('unexpected company parser failure')
@@ -254,6 +254,7 @@ def test_rate_limit_not_quota_and_retry_after_respected(service):
 
 @pytest.mark.parametrize('failure', [QuotaError('Бесплатный лимит исчерпан'), ProviderError('Недоступен')])
 def test_web_quota_or_unavailable_falls_back_once(service, failure):
+    service.store.set_setting('search.tavily_enabled', True)
     first = Mock(search=Mock(side_effect=failure))
     second = Mock(search=Mock(return_value=[SearchResult('https://real.example/')]))
     task = {'phase': 'search', 'provider': 'web', 'query': 'кофе', 'country': 'Россия',
@@ -415,6 +416,25 @@ def test_public_catalog_is_explicit_configured_source_and_checked(service):
     with patch.object(service, '_page', return_value=page) as fetch:
         assert 'проверено' in service.test_provider('catalog')
     assert fetch.call_args.args[0] == 'https://catalog.example/companies'
+
+
+def test_source_status_distinguishes_disabled_unconfigured_and_empty(service):
+    assert service.provider_status('catalog')['status'] == 'Отключён'
+    service.store.set_setting('search.catalog_enabled', True)
+    assert service.provider_status('catalog')['status'] == 'Не настроен'
+    service._search('overpass', Mock(search=Mock(return_value=[])), 'кофе', 'Россия', force=True)
+    assert service.provider_status('overpass')['status'] == 'Нет результатов'
+    service._search('overpass', Mock(search=Mock(return_value=[SearchResult('https://example.org/')])),
+                    'кофе', 'Россия', force=True)
+    assert service.provider_status('overpass')['status'] == 'Работает'
+
+
+def test_available_sources_uses_declared_capabilities(service):
+    assert 'comtrade' in service.available_sources('imports')
+    assert 'comtrade' not in service.available_sources('companies')
+    assert 'overpass' in service.available_sources('companies')
+    assert 'overpass' not in service.available_sources('market')
+    assert service.available_sources('unknown') == []
 
 
 def test_directory_discovery_never_makes_directory_a_buyer(service):

@@ -147,9 +147,91 @@ CREATE INDEX mail_outgoing_sender_time ON mail_messages(lower(sender),sent_at) W
 # schema allowed multiple active attempts. Only new reservations are restricted.
 LEGACY_OUTBOUND_RESERVATION = 'DROP INDEX IF EXISTS outbound_single_active;\n' + OUTBOUND_RESERVATION
 
+RESUMABLE_REVIEWS_AND_COVERAGE = '''
+CREATE TABLE ai_review_holds(review_key TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO ai_review_holds(review_key)
+SELECT key FROM cache WHERE value='[]' AND expires_at>unixepoch() AND (
+    key GLOB 'market_review:*' OR key GLOB 'product_names:*' OR key GLOB 'buyer_plan:*'
+) AND EXISTS (SELECT 1 FROM settings WHERE key='ai.unconfirmed_tokens' AND CAST(value AS INTEGER)>0);
+INSERT OR IGNORE INTO ai_review_holds(review_key)
+SELECT ai_checked_key FROM company_fit
+WHERE ai_checked_key GLOB 'semantic-v6:*' AND instr(COALESCE(reason,''),' Основание: «')=0
+AND EXISTS (SELECT 1 FROM settings WHERE key='ai.unconfirmed_tokens' AND CAST(value AS INTEGER)>0);
+DELETE FROM cache WHERE value='[]' AND (
+    key GLOB 'market_review:*' OR key GLOB 'product_names:*' OR key GLOB 'buyer_plan:*'
+);
+
+-- Older builds wrote the same key for an attempt and for an accepted result.
+UPDATE company_fit SET ai_checked_key=''
+WHERE ai_checked_key GLOB 'semantic-v6:*' AND instr(COALESCE(reason,''),' Основание: «')=0;
+UPDATE job_queue AS q SET status='pending',error=''
+WHERE status='done' AND json_valid(q.payload) AND json_extract(q.payload,'$.phase')='fit_review'
+AND EXISTS (
+    SELECT 1 FROM job_runs r JOIN company_fit f ON f.product_id=r.product_id
+    WHERE r.id=q.run_id AND f.company_id=json_extract(q.payload,'$.company_id')
+    AND f.status='INSUFFICIENT_EVIDENCE' AND f.fit_key NOT LIKE 'manual:%' AND f.ai_checked_key=''
+);
+UPDATE job_runs AS r SET status='complete_partial',reason='ai_pending',
+    message='Поиск завершён. Остались компании для оценки GigaChat.'
+WHERE status='complete' AND EXISTS (
+    SELECT 1 FROM job_queue q WHERE q.run_id=r.id AND q.status='pending'
+    AND json_valid(q.payload) AND json_extract(q.payload,'$.phase')='fit_review'
+);
+
+CREATE TABLE job_source_coverage(
+    run_id INTEGER NOT NULL REFERENCES job_runs(id),
+    provider TEXT NOT NULL,
+    live INTEGER NOT NULL DEFAULT 0,
+    cached INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(run_id,provider)
+);
+INSERT OR IGNORE INTO job_source_coverage(run_id,provider)
+SELECT run_id,provider FROM job_source_responses;
+INSERT OR IGNORE INTO job_source_coverage(run_id,provider)
+SELECT DISTINCT run_id,json_extract(payload,'$.provider') FROM job_queue
+WHERE json_valid(payload) AND json_extract(payload,'$.phase')='search'
+AND json_extract(payload,'$.provider') NOT IN ('web','')
+AND COALESCE(error,'') NOT LIKE 'Пропущено:%';
+
+ALTER TABLE mail_accounts ADD COLUMN reply_folders TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE mail_folder_cursors(
+    email TEXT NOT NULL,
+    imap_host TEXT NOT NULL,
+    imap_port INTEGER NOT NULL,
+    folder TEXT NOT NULL,
+    uidvalidity TEXT NOT NULL,
+    last_uid INTEGER NOT NULL,
+    PRIMARY KEY(email,imap_host,imap_port,folder)
+);
+'''
+
+EMPTY_REVIEW_EXPIRY = '''
+UPDATE cache SET expires_at=unixepoch()+86400
+WHERE value='[]' AND expires_at>unixepoch()+86400
+AND (key GLOB 'product_names:*' OR key GLOB 'buyer_plan:*');
+'''
+
+MAIL_REPLY_REVIEW = '''
+CREATE TABLE mail_reply_reviews(
+    message_id TEXT PRIMARY KEY,
+    mailbox TEXT NOT NULL,
+    imap_host TEXT NOT NULL,
+    imap_port INTEGER NOT NULL,
+    parent_id TEXT NOT NULL,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    company_id INTEGER NOT NULL REFERENCES companies(id),
+    sender TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    sent_at TEXT NOT NULL,
+    dismissed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX mail_reply_reviews_mailbox ON mail_reply_reviews(mailbox,imap_host,imap_port,dismissed);
+'''
+
 MIGRATIONS = {1: SCHEMA, 2: MARKET_AND_FIT, 3: MARKET_SOURCES, 4: PREDICTABLE_ACTIONS,
               5: MARKET_PROGRESS, 6: COMPANY_LOCATIONS, 7: USAGE_ACCOUNTING, 8: MAIL_DELIVERY_AND_OPT_OUT,
-              9: LEGACY_OUTBOUND_RESERVATION}
+              9: LEGACY_OUTBOUND_RESERVATION, 10: RESUMABLE_REVIEWS_AND_COVERAGE, 11: EMPTY_REVIEW_EXPIRY,
+              12: MAIL_REPLY_REVIEW}
 
 def migrate(connection):
     current = connection.execute('PRAGMA user_version').fetchone()[0]

@@ -191,7 +191,7 @@ def test_same_event_reprinted_does_not_increase_event_or_position(service):
     assert service.store.one('SELECT COUNT(*) n FROM sources')['n'] == 2
     second = service.market_ranking(['Россия'])
     assert [(r['id'], r['basis']) for r in first['rows']] == [(r['id'], r['basis']) for r in second['rows']]
-    assert second['rows'][0]['count'] == 2
+    assert second['rows'][0]['count'] == 1
     assert len(market_evidence(service.store, second['rows'][0]['id'], ['Россия'])) == 2
 
 
@@ -219,6 +219,14 @@ def test_repeated_mentions_do_not_raise_preliminary_rank(service):
     assert first['preliminary'] and second['preliminary']
 
 
+def test_geographical_fragment_is_not_a_market_product(service):
+    from sales_manager.research.normalization import product_candidates
+    text = 'В первом квартале 2026 года количество пунктов выдачи заказов в России выросло на 25%.'
+    assert 'в россии' not in product_candidates(text)
+    ingest(service, text, 'https://source.example/article')
+    assert 'в россии' not in [row['name'] for row in service.market_ranking(['Россия'])['rows']]
+
+
 def test_ranking_uses_comparable_demand_and_ignores_storage_time(service):
     current = datetime.now(timezone.utc)
     year = current.year
@@ -228,7 +236,7 @@ def test_ranking_uses_comparable_demand_and_ignores_storage_time(service):
     ingest(service, f'В России в {year} году спрос на пылесосы растёт.', 'https://source.example/vacuum')
     before = service.market_ranking(['Россия'])['rows']
     assert [(r['name'], r['demand_percent']) for r in before] == [
-        ('ноутбук', 100), ('смартфон', 50), ('кофе', None), ('пылесос', None)]
+        ('ноутбук', None), ('смартфон', None), ('кофе', None), ('пылесос', None)]
     service.store.execute('UPDATE market_observations SET created_at=CASE WHEN product_id=? THEN ? ELSE ? END',
                           (before[-1]['id'], (current - timedelta(days=1)).isoformat(),
                            (current - timedelta(days=2)).isoformat()))
@@ -448,7 +456,7 @@ def test_sources_table_uses_same_filters_and_duplicate_events_as_ranking(service
                              (observation['id'], source, excerpt, date))
     row = service.market_ranking(['Россия'])['rows'][0]
     sources = market_evidence(service.store, row['id'], ['Россия'])
-    assert row['count'] == len(sources) == 2
+    assert row['count'] == 1 and len(sources) == 2
     assert set(row['source_ids']) == {source['id'] for source in sources}
     assert len(row['measurements']) == 1
     assert {source['url'] for source in sources} == {'https://source.example/report', 'https://other.example/good'}

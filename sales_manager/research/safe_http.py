@@ -8,11 +8,13 @@ import codecs
 import ipaddress
 import math
 import re
+import select
 import socket
 import ssl
 import threading
 import time
 from collections import OrderedDict
+from contextlib import ExitStack
 from dataclasses import dataclass
 from email.message import Message
 from html.parser import HTMLParser
@@ -21,6 +23,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 _PRODUCT_TOKEN = 'SalesManagerFirst'
 USER_AGENT = f'{_PRODUCT_TOKEN}/1.0 (public business research; robots respected)'
 _DNS_SLOTS = threading.BoundedSemaphore(4)
+_HTTP_SLOTS = threading.BoundedSemaphore(6)
 _ROBOTS_BACKOFF = 45
 _ROBOTS_TTL = 86400
 _ROBOTS_ORIGINS = 256
@@ -149,43 +152,108 @@ def public_addresses(host, port):
     return addresses
 
 
-def _bounded_dns(host, port, deadline, check_cancel):
-    # The OS may block in getaddrinfo. Timed-out calls retain their slot until
-    # they actually exit, so repeated attempts cannot accumulate threads.
+def _bounded_call(slots, name, call, deadline, check_cancel, busy_error, timeout_error):
+    # OS DNS and certificate checks can block independently of socket I/O.
+    # Retain the slot until the call exits so repeated stops cannot accumulate threads.
     while True:
         check_cancel()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TransientFetchError('Служба DNS занята; используем другие источники.')
-        if _DNS_SLOTS.acquire(timeout=min(.1, remaining)):
+            raise busy_error
+        if slots.acquire(timeout=min(.1, remaining)):
             break
     finished = threading.Event()
     result = []
 
-    def resolve():
+    def run():
         try:
-            result.append(public_addresses(host, port))
-        except Exception as exc:
+            result.append(call())
+        except BaseException as exc:
             result.append(exc)
         finally:
-            _DNS_SLOTS.release()
+            slots.release()
             finished.set()
 
     try:
-        threading.Thread(target=resolve, name='market-dns', daemon=True).start()
+        threading.Thread(target=run, name=name, daemon=True).start()
     except RuntimeError:
-        _DNS_SLOTS.release()
-        raise TransientFetchError('Не удалось запустить проверку DNS.') from None
+        slots.release()
+        raise busy_error from None
     while True:
         check_cancel()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TransientFetchError('Превышено время определения адреса DNS.')
+            raise timeout_error
         if finished.wait(min(.1, remaining)):
             check_cancel()
-            if isinstance(result[0], Exception):
+            if time.monotonic() >= deadline:
+                raise timeout_error
+            if isinstance(result[0], BaseException):
                 raise result[0]
             return result[0]
+
+
+def _bounded_dns(host, port, deadline, check_cancel):
+    return _bounded_call(
+        _DNS_SLOTS, 'market-dns', lambda: public_addresses(host, port), deadline, check_cancel,
+        TransientFetchError('Служба DNS занята; используем другие источники.'),
+        TransientFetchError('Превышено время определения адреса DNS.'),
+    )
+
+
+class _PinnedRequest:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self._lock = threading.Lock()
+        self._stopped = threading.Event()
+        self._interrupt_socket = None
+
+    def remaining(self):
+        if self._stopped.is_set() or (remaining := self.deadline - time.monotonic()) <= 0:
+            raise FetchError('Превышено время загрузки.')
+        return remaining
+
+    def connect(self, destination, _timeout, _source_address=None):
+        address, _ = destination
+        self.remaining()
+        raw = socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET)
+        try:
+            raw.setblocking(False)
+            try:
+                raw.connect(destination)
+            except BlockingIOError:
+                while True:
+                    _, writable, failed = select.select([], [raw], [raw], min(.1, self.remaining()))
+                    if writable or failed:
+                        error = raw.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        if error:
+                            raise OSError(error, 'TCP connection failed')
+                        break
+            with self._lock:
+                raw.settimeout(self.remaining())
+                # TLS wrap detaches the original socket. A duplicate can still
+                # wake the handshake or HTTP reader via shutdown().
+                self._interrupt_socket = raw.dup()
+            return raw
+        except BaseException:
+            raw.close()
+            raise
+
+    def release(self):
+        with self._lock:
+            if self._interrupt_socket is not None:
+                self._interrupt_socket.close()
+                self._interrupt_socket = None
+
+    def stop(self):
+        self._stopped.set()
+        with self._lock:
+            if self._interrupt_socket is not None:
+                try:
+                    self._interrupt_socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
 
 class _PinnedHTTPS(http.client.HTTPSConnection):
     def __init__(self, host, port, address, timeout):
@@ -198,7 +266,7 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
         self.address = address
 
     def connect(self):
-        raw = socket.create_connection((self.address, self.port), self.timeout)
+        raw = self._create_connection((self.address, self.port), self.timeout)
         try:
             self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
         except BaseException:
@@ -296,54 +364,61 @@ class SafeFetcher:
         port = parsed.port or (443 if parsed.scheme == 'https' else 80)
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         addresses = _bounded_dns(parsed.hostname, port, deadline, self._check_cancel)
-        conn = None
+        request = _PinnedRequest(deadline)
+        try:
+            return _bounded_call(
+                _HTTP_SLOTS, 'market-http',
+                lambda: self._read_response(parsed, port, addresses, request, limit, truncate),
+                deadline, self._check_cancel,
+                TransientFetchError('Загрузка сайтов временно занята; повторите позже.'),
+                FetchError('Превышено время загрузки.'),
+            )
+        finally:
+            request.stop()
+
+    def _read_response(self, parsed, port, addresses, request, limit, truncate):
         error = None
         for address in addresses[:3]:
-            self._check_cancel()
             try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                if parsed.scheme == 'https':
-                    conn = _PinnedHTTPS(parsed.hostname, port, address, remaining)
-                else:
-                    conn = http.client.HTTPConnection(address, port, timeout=remaining)
-                conn.request('GET', urlunsplit(('', '', parsed.path or '/', parsed.query, '')),
-                             headers={'Host': parsed.netloc, 'User-Agent': USER_AGENT,
-                                      'Accept': ('text/html,text/plain,application/xhtml+xml,'
-                                                 'application/xml,text/xml,application/rss+xml,application/atom+xml'),
-                                      'Accept-Encoding': 'identity', 'Connection': 'close'})
-                if conn.sock is not None:
-                    conn.sock.settimeout(max(.01, deadline - time.monotonic()))
-                response = conn.getresponse()
-                headers = {k.lower(): v for k, v in response.getheaders()}
-                if response.status in (301, 302, 303, 307, 308):
-                    return response.status, headers, b''
-                length = headers.get('content-length', '')
-                if not truncate and length.isdigit() and int(length) > limit:
-                    raise FetchError('Страница превышает допустимый размер.')
-                chunks, total = [], 0
-                while True:
-                    self._check_cancel()
-                    if time.monotonic() >= deadline:
-                        raise FetchError('Превышено время загрузки.')
-                    chunk = response.read(min(65536, limit + 1 - total))
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    total += len(chunk)
-                    if total > limit and truncate:
-                        return response.status, headers, b''.join(chunks)[:limit]
-                    if total > limit or time.monotonic() > deadline:
-                        raise FetchError('Превышен лимит размера или времени загрузки.')
-                return response.status, headers, b''.join(chunks)
-            except FetchError:
-                raise
+                with ExitStack() as cleanup:
+                    cleanup.callback(request.release)
+                    remaining = request.remaining()
+                    if parsed.scheme == 'https':
+                        conn = _PinnedHTTPS(parsed.hostname, port, address, remaining)
+                    else:
+                        conn = http.client.HTTPConnection(address, port, timeout=remaining)
+                    cleanup.callback(conn.close)
+                    conn._create_connection = request.connect
+                    conn.request('GET', urlunsplit(('', '', parsed.path or '/', parsed.query, '')),
+                                 headers={'Host': parsed.netloc, 'User-Agent': USER_AGENT,
+                                          'Accept': ('text/html,text/plain,application/xhtml+xml,'
+                                                     'application/xml,text/xml,application/rss+xml,application/atom+xml'),
+                                          'Accept-Encoding': 'identity', 'Connection': 'close'})
+                    if conn.sock is not None:
+                        conn.sock.settimeout(request.remaining())
+                    response = conn.getresponse()
+                    cleanup.callback(response.close)
+                    headers = {k.lower(): v for k, v in response.getheaders()}
+                    if response.status in (301, 302, 303, 307, 308):
+                        return response.status, headers, b''
+                    length = headers.get('content-length', '')
+                    if not truncate and length.isdigit() and int(length) > limit:
+                        raise FetchError('Страница превышает допустимый размер.')
+                    chunks, total = [], 0
+                    while True:
+                        request.remaining()
+                        chunk = response.read(min(65536, limit + 1 - total))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if total > limit and truncate:
+                            return response.status, headers, b''.join(chunks)[:limit]
+                        if total > limit:
+                            raise FetchError('Превышен лимит размера загрузки.')
+                    return response.status, headers, b''.join(chunks)
             except (OSError, http.client.HTTPException) as exc:
                 error = exc
-            finally:
-                if conn:
-                    conn.close()
         raise FetchError('Сайт недоступен или не прошёл проверку TLS.') from error
 
     def _raw(self, url, limit, respect_robots=False, truncate=False):

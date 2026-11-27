@@ -54,7 +54,7 @@ class BusyOverlay(QWidget):
         self.message.setStyleSheet('background: transparent; color: #f0f0f0; border: none; font-size: 23px; font-weight: 600;')
         layout.addWidget(self.message)
         self.cancel_callback = None
-        self.cancel_button = QPushButton('Отменить поиск', self)
+        self.cancel_button = QPushButton('Отменить', self)
         self.cancel_button.clicked.connect(self._cancel)
         self.cancel_button.hide()
         layout.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -84,8 +84,8 @@ class BusyOverlay(QWidget):
         self.cancel_callback = cancel
         self.cancel_button.setVisible(cancel is not None)
         self.cancel_button.setEnabled(cancel is not None)
-        self.cancel_button.setText('Отменить поиск')
-        self.cancel_button.setToolTip('Останавливает исследование после текущего сетевого действия и сохраняет очередь.')
+        self.cancel_button.setText('Отменить')
+        self.cancel_button.setToolTip('Остановить текущий поиск и сохранить уже найденные результаты.')
         self.recenter()
         self.spinner.timer.start()
         self.show()

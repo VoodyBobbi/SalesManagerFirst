@@ -132,7 +132,7 @@ def test_candidates_needing_review_remain_visible_without_contact(research):
     pid = store.ensure_product('кофе')['id']
     cid = store.execute('INSERT INTO companies(name,created_at) VALUES(?,?)', ('Неизвестная компания', now()))
     store.execute('INSERT INTO company_fit(product_id,company_id,status,reason,source_ids,checked_at,potential) '
-                  'VALUES(?,?,?,?,?,?,?)', (pid, cid, 'INSUFFICIENT_EVIDENCE', 'Нужна проверка.', '[]', now(), 0))
+                  'VALUES(?,?,?,?,?,?,?)', (pid, cid, 'INSUFFICIENT_EVIDENCE', 'Нужна проверка.', '[]', now(), 1))
     rows = visible_companies(store, pid)
     assert [row['id'] for row in rows] == [cid]
     assert rows[0]['fit_status'] == 'INSUFFICIENT_EVIDENCE' and not rows[0]['email']
@@ -303,8 +303,8 @@ def test_company_first_page_rejects_directory_but_keeps_canonical_website(resear
                     "WHERE c.domain='old-buyer.ru'")
     assert row == {'url': '', 'status': 'INSUFFICIENT_EVIDENCE'}
     visible = visible_companies(store, pid)
-    assert len(visible) == 2
-    assert next(row for row in visible if row['domain'] == 'old-buyer.ru')['fit_status'] == 'INSUFFICIENT_EVIDENCE'
+    assert len(visible) == 1
+    assert all(row['domain'] != 'old-buyer.ru' for row in visible)
 
 
 @pytest.mark.parametrize('reported', ['Мы не закупаем кофе', 'Кофе отсутствует в ассортименте',

@@ -210,6 +210,34 @@ def test_gdelt_followups_use_product_translations_and_do_not_repeat_base_query(r
     assert len({task['query'] for task in tasks}) == len(tasks)
 
 
+def test_gdelt_adds_translated_emerging_goods_to_saved_run_once(research, monkeypatch):
+    from sales_manager.research.providers import GDELTProvider
+    from sales_manager.storage import now
+
+    store = research.store
+    countries = ['Казахстан', 'Россия']
+    run_id = store.execute('INSERT INTO job_runs(kind,status,created_at,updated_at) VALUES(?,?,?,?)',
+                           ('market', 'running', now(), now()))
+    store.set_setting(f'research.followups.v2.{run_id}', ['gdelt'])
+    monkeypatch.setattr('sales_manager.research.service.market_ranking', lambda *args, **kwargs: {'rows': [
+        {'name': name, 'count': 1} for name in ('криостаты', 'оптические гироскопы', 'флюксорезонатор')]})
+    request = Mock(return_value={'articles': []})
+    provider = GDELTProvider(request)
+
+    assert research._market_followups(run_id, countries, {'gdelt': provider}, set())
+    assert not research._market_followups(run_id, countries[::-1], {'gdelt': provider}, set())
+    tasks = [json.loads(row['payload']) for row in store.query('SELECT payload FROM job_queue')]
+    assert len(tasks) == 2
+    assert {provider.topic_for(task['query']) for task in tasks} == {
+        'cryostat OR cryostats', '"optical gyroscope" OR "optical gyroscopes"'}
+    for task in tasks:
+        research._search('gdelt', provider, task['query'], '', selected_countries=countries)
+    research._search('gdelt', provider, 'криостат', '', selected_countries=countries[::-1])
+    assert request.call_count == 2
+    assert all('Kazakhstan' in call.kwargs['params']['query'] and 'Russia' in call.kwargs['params']['query']
+               for call in request.call_args_list)
+
+
 def test_explicit_market_recovery_selects_requested_run_among_same_countries(research, monkeypatch):
     signature = json.dumps(['Россия'], ensure_ascii=False)
     from sales_manager.storage import now

@@ -3,7 +3,7 @@ import re
 
 import idna
 
-LOCAL_PART = r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+"
+LOCAL_PART = r"(?:[.!#$%&'*+/=?^_`{|}~\u0300-\u036f-]|[^\W_])+"
 
 
 def ascii_domain(value):
@@ -14,16 +14,19 @@ def ascii_domain(value):
 
 
 def normalize_email(value):
+    """Canonical domain and legacy ASCII local part, opaque UTF-8 local part."""
     local, _, domain = str(value).strip().rpartition('@')
-    local = local.lower()
-    if not re.fullmatch(LOCAL_PART, local, re.ASCII):
+    if not re.fullmatch(LOCAL_PART, local):
         return ''
+    if local.isascii():
+        local = local.lower()
     domain = ascii_domain(domain)
     tld = domain.rpartition('.')[2]
     if '.' not in domain or not (tld.startswith('xn--') or re.fullmatch(r'[a-z]{2,63}', tld)):
         return ''
     value = f'{local}@{domain}'
-    if len(value) > 254 or len(local) > 64 or local.startswith('.') or local.endswith('.') or '..' in local:
+    if (len(value.encode('utf-8')) > 254 or len(local.encode('utf-8')) > 64
+            or local.startswith('.') or local.endswith('.') or '..' in local):
         return ''
     return value
 
@@ -51,9 +54,9 @@ def is_service_mailbox(value):
 def email_purpose(value):
     local = value.split('@', 1)[0].casefold()
     rules = (
-        (0, 'Закупки', r'(?:otdel[._-]?)?zakup(?:ki|ka|ok)?|purchas(?:e|es|ing)|procure(?:ment)?|buying|snab(?:zhenie)?|supply|tenders?'),
-        (1, 'Продажи', r'sales?|commercial|kommer|wholesale|opt(?:om)?|b2b|partner'),
-        (2, 'Общий', r'info|contact|office|hello|mail|reception|general'),
+        (0, 'Закупки', r'(?:otdel[._-]?)?zakup(?:ki|ka|ok)?|purchas(?:e|es|ing)|procure(?:ment)?|buying|snab(?:zhenie)?|supply|tenders?|закупки|снабжение'),
+        (1, 'Продажи', r'sales?|commercial|kommer|wholesale|opt(?:om)?|b2b|partner|продажи|сбыт|заказ(?:ы)?'),
+        (2, 'Общий', r'info|contact|office|hello|mail|reception|general|инфо|контакты|офис|почта'),
         (4, 'Поддержка', r'support|help|service'),
         (5, 'Бухгалтерия', r'accounts?|accounting|billing|finance|buh(?:galter(?:ia|iya)?)?|schet'),
         (5, 'Кадры', r'hr|jobs?|career|recruit|kadry|personal'),

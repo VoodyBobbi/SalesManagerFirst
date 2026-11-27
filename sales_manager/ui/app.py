@@ -6,16 +6,16 @@ import sys
 import threading
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QLockFile, QSize, QSignalBlocker, QThreadPool, QTimer
 from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFormLayout, QGridLayout,
-    QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit,
-    QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
-    QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout,
+    QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+    QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
 
@@ -23,16 +23,16 @@ from sales_manager import __version__
 from sales_manager.ai import AIService
 from sales_manager.mail import MailService
 from sales_manager.mail.service import daily_limit
-from sales_manager.research import COUNTRIES, ResearchService, normalize_product
+from sales_manager.research import COUNTRIES, ResearchService
 from sales_manager.research.market import MARKET_PERIOD_LABEL, import_statistics, market_evidence, market_ranking
 from sales_manager.research.providers import RSSProvider, close_provider_http
-from sales_manager.research.reporting import market_summary
-from sales_manager.storage import Secrets, Store, now
-from sales_manager.storage.settings_save import apply_settings, validate_extra_urls
+from sales_manager.research.reporting import coverage_message, market_summary
+from sales_manager.storage import Secrets, Store
+from sales_manager.storage.settings_save import apply_settings
 from sales_manager.core.company_listing import visible_companies
 from sales_manager.core.diagnostics import configure_diagnostics, humanize_error, log_exception
 from .dialogs import CompanyDialog, CountriesDialog, HistoryDialog, OfferDialog, SourcesDialog, confirm, label, open_site
-from .theme import COLORS, STYLE, DemandDelegate, demand_background, enable_row_hover, font as theme_font, notice_tone, palette as theme_palette
+from .theme import COLORS, STYLE, DemandDelegate, enable_row_hover, font as theme_font, notice_tone, palette as theme_palette
 from .workers import Worker
 from .busy import BusyOverlay
 
@@ -176,20 +176,16 @@ class Window(QMainWindow):
         action_layout.addWidget(self.force_close_button)
         layout.insertWidget(1, self.action_row)
         self.action_row.hide()
-        self.busy_indicator = QProgressBar()
-        self.busy_indicator.setRange(0, 0)
-        self.busy_indicator.setTextVisible(False)
-        self.busy_indicator.setFixedWidth(90)
         self.statusBar().hide()
         self.statusBar().messageChanged.connect(self.status_notice)
-        self.busy_indicator.hide()
         self.build_market()
         self.build_companies()
         self.build_settings()
         self.busy_overlay = BusyOverlay(self)
         self._foreground_worker = None
         self._recovery_attempted = set()
-        self._auto_recovery_enabled = self.store.get_setting('research.auto_recovery', True)
+        # Saved searches are resumed only after an explicit user action.
+        self._auto_recovery_enabled = False
         self.refresh_branches()
         self.refresh_market()
         self.refresh_companies()
@@ -216,7 +212,7 @@ class Window(QMainWindow):
             self.recovery_timer.start(400)
 
     def submit(self, function, success=None, owner=None, failed=None, finished=None, busy_message=None, silent=False,
-               cancel=None, *, context=None, run_id=None, company_id=None):
+               cancel=None, *, context=None, run_id=None, company_id=None, progress_callback=None):
         if busy_message and self._foreground_worker is not None:
             return None
         worker = Worker(function, cleanup=self.store.close, context=context or busy_message or 'Фоновая операция',
@@ -255,15 +251,15 @@ class Window(QMainWindow):
                     self.guide(message, settings='настройк' in message.casefold() or 'ключ' in message.casefold() or 'источник' in message.casefold(), tone='error')
         def progress(message):
             if not self._closing and isValid(self):
-                if busy_message:
+                if busy_message and busy_message != 'Идёт поиск…':
                     self.busy_overlay.message.setText(self.operation_stage(message, busy_message))
+                if progress_callback:
+                    progress_callback(message)
         def cleanup():
             release_busy()
             self.workers.discard(worker)
             if not isValid(self):
                 return
-            if not self.workers and isValid(self.busy_indicator):
-                self.busy_indicator.hide()
             if hasattr(self, 'ai_status') and not self._closing:
                 self.update_ai_budget()
             if finished:
@@ -319,17 +315,16 @@ class Window(QMainWindow):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
         row = QHBoxLayout()
-        self.country_button = button(self.country_text(), self.choose_countries)
+        self.country_button = button('Выбрать регионы', self.choose_countries)
         self.market_start = button('Найти товары', self.start_market, True)
-        self.market_pause = button('Пауза', self.pause_research)
-        self.market_pause.setEnabled(False)
-        self.market_pause.hide()
         row.addWidget(self.country_button)
         row.addWidget(self.market_start)
-        row.addWidget(self.market_pause)
-        row.addWidget(self.busy_indicator)
         row.addStretch()
         layout.addLayout(row)
+        self.country_labels = label(' · '.join(self.countries))
+        self.country_labels.setWordWrap(True)
+        self.country_labels.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.country_labels)
         self.search_mode_label = label('Режим поиска: базовый — без API-ключей')
         self.search_mode_label.setObjectName('muted')
         layout.addWidget(self.search_mode_label)
@@ -366,7 +361,7 @@ class Window(QMainWindow):
         self.tabs.addTab(page, 'Рынок')
 
     def country_text(self):
-        return 'Россия + СНГ' if len(self.countries) == len(COUNTRIES) else ', '.join(self.countries[:2]) + ('…' if len(self.countries) > 2 else '')
+        return 'Выбрать регионы'
 
     def choose_countries(self):
         dialog = CountriesDialog(COUNTRIES, self.countries, self)
@@ -378,6 +373,7 @@ class Window(QMainWindow):
             self.countries = selected
             self.store.set_setting('research.countries', selected)
             self.country_button.setText(self.country_text())
+            self.country_labels.setText(' · '.join(self.countries))
             self.refresh_market()
             self.restore_research_notices()
 
@@ -414,9 +410,7 @@ class Window(QMainWindow):
 
     def _show_market(self, ranking):
         self.market_rows = ranking['rows']
-        self.market_caption = (f'По данным публикаций {MARKET_PERIOD_LABEL}'
-                               if ranking['preliminary'] else
-                               f'Спрос относительно лидера среди сопоставимых показателей · {MARKET_PERIOD_LABEL}')
+        self.market_caption = f'По данным публикаций {MARKET_PERIOD_LABEL}'
         if newest := ranking.get('latest_publication'):
             self.market_caption += f' · Последняя публикация {date.fromisoformat(newest):%d.%m.%Y}'
         self.market_hint.setText(self.market_caption)
@@ -441,14 +435,12 @@ class Window(QMainWindow):
                              'emerging': 'новая тенденция', 'unclear': 'динамика неясна'}.get(trend['direction'], '')
                 basis += f'\nОценка GigaChat · {direction}. {trend["reason"]}'
             percent = row.get('demand_percent')
-            evidence = QTableWidgetItem(basis if percent is None else f'{percent:.1f}%'.replace('.0%', '%').replace('.', ','))
-            evidence.setToolTip(basis + '\n' + row.get('rank_reason', '') + ('\nНет сопоставимых показателей для расчёта процента.' if percent is None else
-                                         '\nПроцент относительно лидера среди сопоставимых показателей.'))
-            if percent is not None:
-                evidence.setBackground(demand_background(percent))
+            evidence = QTableWidgetItem('—' if percent is None else f'{percent:g}%'.replace('.', ','))
+            evidence.setToolTip((row.get('percent_basis') or basis) + '\n' + row.get('rank_reason', '') +
+                                ('\nПодтверждённого процентного показателя нет.' if percent is None else ''))
             self.market_table.setItem(index, 0, name)
             self.market_table.setItem(index, 1, evidence)
-            sources = button('Источники · ' + str(row.get('count', len(row.get('source_ids', [])))),
+            sources = button('Подтверждения · ' + str(row.get('count', len(row.get('source_ids', [])))),
                              lambda checked=False, product_id=row['id']: self.market_sources(product_id))
             sources.setObjectName('cellAction')
             sources.setToolTip('Факты и ссылки, на которых основана эта строка')
@@ -531,23 +523,25 @@ class Window(QMainWindow):
         self.branches.currentIndexChanged.connect(self.branch_changed)
         self.branches.editTextChanged.connect(self.branch_changed)
         self.company_start = button('Найти компании', self.start_companies, True)
-        self.company_pause = button('Пауза', self.pause_research)
-        self.company_pause.setEnabled(False)
-        self.company_pause.hide()
         self.company_more = QPushButton('Ещё')
         self.company_more.setObjectName('more')
         more = QMenu(self.company_more)
         self.manual_company = more.addAction('Добавить компанию по ссылке')
         self.manual_company.triggered.connect(self.add_company)
+        self.resume_manual_action = more.addAction('Продолжить поиск по ссылке')
+        self.resume_manual_action.triggered.connect(self.resume_manual_company)
+        more.aboutToShow.connect(lambda: self.resume_manual_action.setEnabled(
+            self.research_cancel is None and bool(self._saved_manual_runs())))
         self.refresh_mail_button = more.addAction('Проверить ответы')
         self.refresh_mail_button.triggered.connect(lambda: self.sync_mail(manual=True))
+        self.review_reply_button = more.addAction('Проверить ответы с других адресов')
+        self.review_reply_button.triggered.connect(self.review_external_replies)
         self.review_opt_out_button = more.addAction('Проверить просьбы об отписке')
         self.review_opt_out_button.triggered.connect(self.review_opt_outs)
         self.company_more.setMenu(more)
         row.addWidget(self.branches, 1)
         row.addWidget(self.company_start)
-        row.addWidget(self.company_pause)
-        row.addWidget(self.company_more)
+        self.company_more.hide()
         layout.addLayout(row)
         row = QHBoxLayout()
         self.company_search = field('Поиск по компаниям')
@@ -556,7 +550,7 @@ class Window(QMainWindow):
         self.company_filter.addItems(['Все', 'Подходят', 'Нужна проверка', 'Без УТП', 'Отправлено', 'Ответили', 'Не подходят'])
         self.company_filter.currentIndexChanged.connect(self.refresh_companies)
         row.addWidget(self.company_search, 1)
-        row.addWidget(self.company_filter)
+        self.company_filter.hide()
         layout.addLayout(row)
         self.company_empty = label('Выберите товар в «Рынке» или введите свой выше.')
         self.company_empty.setObjectName('notice')
@@ -579,6 +573,10 @@ class Window(QMainWindow):
         for column in range(1, 6):
             self.company_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.company_table.cellDoubleClicked.connect(self.company_details)
+        self.company_table.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        for action in (self.manual_company, self.resume_manual_action, self.refresh_mail_button,
+                       self.review_reply_button, self.review_opt_out_button):
+            self.company_table.addAction(action)
         layout.addWidget(self.company_table, 1)
         self.tabs.addTab(page, 'Компании')
 
@@ -614,7 +612,7 @@ class Window(QMainWindow):
             return
         mode = self.company_filter.currentText()
         rows = visible_companies(self.store, self.product_id, include_rejected=mode == 'Не подходят',
-                                 include_history=True) if self.product_id else []
+                                 include_history=True, ready_only=True) if self.product_id else []
         if mode == 'Не подходят':
             rows = [row for row in rows if row['fit_status'] == 'NOT_FIT']
         search = self.company_search.text().strip().casefold()
@@ -633,7 +631,8 @@ class Window(QMainWindow):
             company.setObjectName('tableLink')
             company.setCursor(Qt.CursorShape.PointingHandCursor)
             company.setEnabled(bool(row['url']))
-            company.setToolTip(row['name'] + '\n' + (row['url'] or '') + '\nДвойной щелчок по строке — карточка компании')
+            company.setToolTip(row['name'] + '\n' + (row['url'] or '') + '\n' + (row['reason'] or '') +
+                               '\nДвойной щелчок по строке — карточка компании')
             self.company_table.setCellWidget(index, 0, company)
             email_item = QTableWidgetItem(row['email'] or 'Email не найден')
             email_item.setToolTip((row['email'] + '\nСлужебный адрес, отправка недоступна')
@@ -661,13 +660,16 @@ class Window(QMainWindow):
                 review.setToolTip('Проверить состояние отправки')
                 cell_control(self.company_table, index, 3, review)
             elif row['sendable_email'] and row['fit_status'] == 'FIT':
-                offer = button('УТП', lambda checked=False, company_id=row['id']: self.preview_offer(company_id))
+                offer = button('Отправить УТП', lambda checked=False, company_id=row['id']: self.preview_offer(company_id))
                 offer.setObjectName('cellAction')
                 offer.setToolTip('Подготовить и посмотреть письмо перед отправкой')
+                account = self.store.one('SELECT connected FROM mail_accounts WHERE id=1') or {}
+                if not account.get('connected'):
+                    offer.setEnabled(False)
+                    offer.setToolTip('Сначала подключите почту в настройках.')
                 cell_control(self.company_table, index, 3, offer)
             else:
-                status = {'INSUFFICIENT_EVIDENCE': 'Нужна проверка', 'NOT_FIT': 'Не подходит'}.get(
-                    row['fit_status'], 'Нет email для отправки' if row['email'] else 'Нет email')
+                status = 'Email не подходит для отправки' if row['email'] else 'Email не найден'
                 item = QTableWidgetItem(status)
                 if row['fit_status'] == 'INSUFFICIENT_EVIDENCE':
                     item.setForeground(QColor(COLORS['warning']))
@@ -690,7 +692,7 @@ class Window(QMainWindow):
             cell_control(self.company_table, index, 5, history)
             self.company_table.setRowHeight(index, max(50, self.fontMetrics().height() + 28))
         self.company_empty.setVisible(not self.company_rows)
-        self.company_empty.setText('Нажмите «Найти компании» или добавьте сайт через «Ещё».' if self.product_id else 'Выберите товар в «Рынке» или введите свой выше.')
+        self.company_empty.setText('Нажмите «Найти компании».' if self.product_id else 'Выберите товар в «Рынке» или введите свой выше.')
 
     def copy_phone(self, value):
         QApplication.clipboard().setText(value)
@@ -723,13 +725,6 @@ class Window(QMainWindow):
     def add_company(self):
         if not self.product_id:
             return
-        run = self.store.one("""SELECT id FROM job_runs WHERE product_id=? AND countries=? AND kind LIKE 'manual:%'
-            AND status IN ('paused','failed','running','interrupted') AND EXISTS
-            (SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id) ORDER BY id DESC LIMIT 1""",
-                             (self.product_id, json.dumps(self.countries, ensure_ascii=False)))
-        if run:
-            self.start_research('companies', run_id=run['id'], manual_resume=True)
-            return
         dialog = QInputDialog(self)
         dialog.setWindowTitle('Добавить компанию')
         dialog.setLabelText('Ссылка на официальный сайт')
@@ -737,8 +732,30 @@ class Window(QMainWindow):
         dialog.setOkButtonText('Добавить')
         dialog.setCancelButtonText('Отмена')
         dialog.resize(480, 140)
+        recovery_scheduled = self.recovery_timer.isActive()
+        self.recovery_timer.stop()
         if dialog.exec() and dialog.textValue().strip():
             self.start_research('companies', dialog.textValue().strip())
+        if recovery_scheduled and self._auto_recovery_enabled:
+            self.recovery_timer.start(100)
+
+    def _saved_manual_runs(self):
+        return self.store.query("""SELECT r.id, (SELECT json_extract(q.payload,'$.result.url')
+            FROM job_queue q WHERE q.run_id=r.id AND json_extract(q.payload,'$.manual')=1
+            ORDER BY q.id LIMIT 1) AS url FROM job_runs r
+            WHERE r.product_id=? AND r.countries=? AND r.kind LIKE 'manual:%'
+            AND r.status IN ('paused','failed','running','interrupted','complete_partial')
+            AND EXISTS (SELECT 1 FROM job_queue q WHERE q.run_id=r.id AND q.status!='done')
+            ORDER BY r.id DESC""", (self.product_id, json.dumps(self.countries, ensure_ascii=False)))
+
+    def resume_manual_company(self):
+        runs = self._saved_manual_runs()
+        if not runs:
+            return
+        names = [f"{row['url'] or 'Сохранённый поиск'} (№ {row['id']})" for row in runs]
+        name, accepted = QInputDialog.getItem(self, 'Поиск по ссылке', 'Выберите сохранённый поиск', names, 0, False)
+        if accepted:
+            self.start_research('companies', run_id=runs[names.index(name)]['id'], manual_resume=True)
 
     def start_research(self, kind, manual_url=None, run_id=None, manual_resume=False, recovery=False):
         if self._foreground_worker is not None:
@@ -813,22 +830,18 @@ class Window(QMainWindow):
                 self.guide(message, tone='error')
             else:
                 self.guide(message, tone='error')
-        message = ('Исследуем рынок. Ищем востребованные товары' if kind == 'market' else
-                   'Изучаем сайты и собираем контакты' if manual_url or manual_resume else
-                   'Ищем компании, которым может подойти товар')
         self.submit(operation, self.research_done, finished=self.research_finished, failed=failed,
-                    busy_message=message, cancel=self.pause_research, run_id=run_id)
+                    context='Исследование', busy_message='Идёт поиск…', cancel=self.cancel_research, run_id=run_id)
 
-    def pause_research(self):
+    def cancel_research(self):
         if self.research_cancel is not None:
             self.research_cancel.set()
-            self.market_pause.setEnabled(False)
-            self.company_pause.setEnabled(False)
-            self.market_pause.setText('Сохраняем…')
-            self.company_pause.setText('Сохраняем…')
-            self.busy_overlay.cancel_button.setText('Сохраняем…')
+            self.busy_overlay.message.setText('Остановка…')
             self.busy_overlay.cancel_button.setEnabled(False)
-            self.statusBar().showMessage('Сохраняем прогресс…')
+            notice = self.market_research_notice if self.research_kind == 'market' else self.company_research_notice
+            notice.setText('Остановка… Найденные результаты сохраняются.')
+            notice.show()
+            self.statusBar().showMessage('Остановка…')
 
     def research_done(self, result):
         if isinstance(result, dict):
@@ -847,8 +860,10 @@ class Window(QMainWindow):
             exhausted = 'Доступные источники исчерпаны. ' if result.get('reason') == 'sources_exhausted' else ''
             message = (f'Поиск завершён. {exhausted}Найдено компаний: {count}.' if status in ('complete', 'completed', 'complete_partial') else
                        'Не удалось закончить поиск. Найденные результаты сохранены.')
-            if 'sources_used' in result and 'sources_total' in result and status in ('complete', 'completed', 'complete_partial'):
-                message += f" Использовано источников: {result['sources_used']}/{result['sources_total']}."
+            if result.get('sources_total') and status in ('complete', 'completed', 'complete_partial'):
+                message += coverage_message(result)
+            if result.get('fit_pending'):
+                message += f" Ожидают оценки GigaChat: {result['fit_pending']}."
             self.clear_guide()
             self.company_research_notice.setText(message)
             self.company_research_notice.show()
@@ -865,10 +880,6 @@ class Window(QMainWindow):
         self.country_button.setEnabled(True)
         for check in self.source_checks.values():
             check.setEnabled(True)
-        self.market_pause.setEnabled(False)
-        self.company_pause.setEnabled(False)
-        self.market_pause.hide()
-        self.company_pause.hide()
         self.market_start.show()
         self.company_start.show()
         if kind == 'market':
@@ -920,11 +931,13 @@ class Window(QMainWindow):
             elif kind == 'market' and getattr(self, '_market_notice_countries', None) == signature:
                 text = widget.text()
             else:
-                if row and row['status'] in ('paused', 'failed', 'running', 'interrupted', 'complete_partial'):
+                if row and row['status'] == 'complete_partial' and self.research_cancel is None:
+                    text = row['message']
+                elif row and row['status'] in ('paused', 'failed', 'running', 'interrupted', 'complete_partial'):
                     text = ('Поиск идёт. Ищем компании, которым может подойти товар.' if self.research_cancel is not None else
                             'Незавершённый поиск сохранён.' + (
                                 ' Продолжится в режиме автоматического восстановления.' if self._auto_recovery_enabled else
-                                ' Нажмите «Добавить компанию», чтобы продолжить.' if row['kind'].startswith('manual:') else
+                                 ' В меню «Ещё» выберите «Продолжить поиск по ссылке».' if row['kind'].startswith('manual:') else
                                 ' Нажмите «Найти компании», чтобы продолжить.'))
                 else:
                     text = row['message'] if row else ''
@@ -934,10 +947,8 @@ class Window(QMainWindow):
     def refresh_research(self):
         if self._closing:
             return
-        if self.research_cancel is not None:
-            if self.research_kind == 'companies':
-                self.refresh_companies()
-            self.restore_research_notices()
+        # The final table is refreshed after the worker has safely stopped.
+        return
 
     def recover_research(self):
         """Recover saved work one run at a time, with no user queue controls."""
@@ -948,7 +959,7 @@ class Window(QMainWindow):
             return
         runs = self.store.query("""SELECT * FROM job_runs WHERE status IN
             ('paused','failed','running','interrupted','complete_partial')
-            AND reason!='pass_limit'
+            AND reason NOT IN ('pass_limit','ai_pending')
             AND (status!='complete_partial' OR EXISTS(SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id AND q.status!='done'))
             AND (kind NOT LIKE 'manual:%' OR EXISTS(SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id))
             ORDER BY id""")
@@ -1061,7 +1072,8 @@ class Window(QMainWindow):
         self.smtp_port = QComboBox()
         self.smtp_port.addItems(['465', '587'])
         self.smtp_port.setCurrentText(str(account.get('smtp_port', 465)))
-        form.addRow('Провайдер', self.mail_provider)
+        self.mail_provider.setParent(self)
+        self.mail_provider.hide()
         form.addRow('Email', self.mail_email)
         form.addRow('Пароль', self.mail_password)
         self.mail_advanced = QWidget()
@@ -1079,25 +1091,39 @@ class Window(QMainWindow):
         self.mail_help_detail = label('')
         self.mail_help_detail.setObjectName('muted')
         self.mail_help_toggle.toggled.connect(lambda expanded: self.mail_help_detail.setVisible(expanded))
-        form.addRow(self.mail_help_toggle)
-        form.addRow(self.mail_help_detail)
+        self.mail_help_toggle.setParent(self)
+        self.mail_help_detail.setParent(self)
+        self.mail_help_toggle.hide()
+        self.mail_help_detail.hide()
         self.mail_password_link = button('Создать пароль Google', lambda: open_site('https://myaccount.google.com/apppasswords'))
         self.mail_password_link.setObjectName('textLink')
-        form.addRow(self.mail_password_link)
+        self.mail_password_link.setParent(self)
+        self.mail_password_link.hide()
         self.mail_provider.currentIndexChanged.connect(self.mail_provider_changed)
+        self.mail_email.textChanged.connect(self.mail_provider_changed)
         self.mail_provider_changed()
         self.mail_status = label('Подключено' if account.get('connected') else 'Не подключено')
         self.mail_status.setObjectName('muted')
         form.addRow(self.mail_status)
         self.mail_daily_limit = spin(1, 1000, daily_limit(self.store))
-        form.addRow('Писем в день', self.mail_daily_limit)
+        self.mail_daily_limit.setParent(self)
+        self.mail_daily_limit.hide()
         self.mail_warmup = label('Для нового ящика начните с нескольких писем в день и увеличивайте объём постепенно.')
         self.mail_warmup.setObjectName('warningNotice')
         self.mail_warmup.hide()
-        form.addRow(self.mail_warmup)
+        self.mail_warmup.setParent(self)
         self.mail_folder = button('Выбрать папку отправленных', self.choose_sent_folder)
-        self.mail_folder.setVisible(bool(account.get('connected')))
-        form.addRow(self.mail_folder)
+        self.mail_folder.setParent(self)
+        self.mail_folder.hide()
+        self.mail_reply_folders = button('Выбрать дополнительные папки ответов', self.choose_reply_folders)
+        self.mail_reply_folders.setParent(self)
+        self.mail_reply_folders.hide()
+        self.mail_context = QMenu(mail_group)
+        self.mail_context.addAction('Выбрать папку отправленных', self.choose_sent_folder)
+        self.mail_context.addAction('Выбрать папки ответов', self.choose_reply_folders)
+        mail_group.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        for action in self.mail_context.actions():
+            mail_group.addAction(action)
         row = QHBoxLayout()
         self.mail_test = button('Подключить', self.test_mail)
         self.mail_disconnect = button('Отключить', self.disconnect_mail)
@@ -1118,12 +1144,10 @@ class Window(QMainWindow):
         search_group.setObjectName('searchCard')
         search_layout = QVBoxLayout(search_group)
         search_layout.addWidget(label('Доступен поиск без ключей. Для API-источников бесплатный доступ проверяется отдельно; Tavily Researcher поддерживает бесплатную квоту.'))
-        self.source_selector = QComboBox()
-        self.source_selector.setObjectName('sourceSelector')
-        self.source_stack = QStackedWidget()
-        self.source_selector.currentIndexChanged.connect(self.source_stack.setCurrentIndex)
-        search_layout.addWidget(self.source_selector)
-        search_layout.addWidget(self.source_stack)
+        self.source_list = QWidget()
+        source_list_layout = QVBoxLayout(self.source_list)
+        source_list_layout.setContentsMargins(0, 0, 0, 0)
+        search_layout.addWidget(self.source_list)
         self.source_enabled = {}
         self.source_keys = {}
         self.source_status = {}
@@ -1131,7 +1155,7 @@ class Window(QMainWindow):
         self.source_checks = {}
         for name, title in {**KEYLESS_SOURCES, **KEYED_SOURCES}.items():
             keyed = name in KEYED_SOURCES
-            card = QGroupBox(title + (' · API' if keyed else ' · без ключа'))
+            card = QGroupBox(title)
             card.setObjectName('sourceCard')
             card_grid = QGridLayout(card)
             card_grid.setColumnStretch(1, 1)
@@ -1152,20 +1176,24 @@ class Window(QMainWindow):
                 elif name == 'firecrawl':
                     key_input.setPlaceholderText('Оставьте пустым для доступа без ключа')
             else:
-                card_grid.addWidget(label('Регистрация не нужна'), 0, 1)
+                card_grid.addWidget(label('Без ключа'), 0, 1)
             check = button('Проверить', lambda checked=False, source=name: self.test_search(source))
             self.source_checks[name] = check
             card_grid.addWidget(check, 0, 2)
             status = label('Не проверен')
             status.setObjectName('muted')
             self.source_status[name] = status
-            card_grid.addWidget(status, 1, 0, 1, 3)
+            roles = {'overpass': 'Компании', 'wikidata': 'Компании', 'mediawiki': 'Компании',
+                     'catalog': 'Компании', 'comtrade': 'Статистика',
+                     'procurement': 'Закупки · Рынок · Компании', 'rss': 'Рынок · Компании',
+                     'gdelt': 'Рынок · Компании'}
+            card_grid.addWidget(label(roles.get(name, 'Рынок · Компании')), 1, 0)
+            card_grid.addWidget(status, 1, 1, 1, 2)
             usage = label('Учтено запросов: 0 · Остаток квоты: неизвестен')
             usage.setObjectName('muted')
             self.source_usage[name] = usage
-            card_grid.addWidget(usage, 2, 0, 1, 3)
-            self.source_stack.addWidget(card)
-            self.source_selector.addItem(title + (' · API' if keyed else ' · без ключа'), name)
+            usage.hide()
+            source_list_layout.addWidget(card)
         # Retain these attributes for existing integrations; all controls are per-source.
         self.exa_key, self.fire_key = self.source_keys['exa'], self.source_keys['firecrawl']
         self.exa_enabled, self.fire_enabled = self.source_enabled['exa'], self.source_enabled['firecrawl']
@@ -1183,14 +1211,12 @@ class Window(QMainWindow):
         limits = QFormLayout()
         limits.addRow('Запросов в пакете', self.request_limit)
         limits.addRow('Страниц на компанию', self.page_limit)
-        self.auto_recovery = QCheckBox('Восстанавливать незавершённый поиск при запуске')
-        self.auto_recovery.setChecked(self.store.get_setting('research.auto_recovery', True))
-        self.auto_recovery.setToolTip('Сохранённый поиск может использовать сеть и квоты включённых источников.')
-        limits.addRow(self.auto_recovery)
+        # Kept as a hidden compatibility attribute; recovery requires a user action.
+        self.auto_recovery = QCheckBox(self)
+        self.auto_recovery.hide()
         search_layout.addLayout(limits)
         self.extra_source_fields = {}
         for setting, title in [('rss_urls', 'RSS-ленты'), ('catalog_urls', 'Каталоги'), ('procurement_urls', 'Публикации закупок')]:
-            row = QFormLayout()
             item = field('URL через пробел; только разрешённые публичные страницы')
             urls = self.store.get_setting('search.' + setting, None if setting == 'rss_urls' else [])
             item.setText(' '.join(RSSProvider.effective_urls(urls) if setting == 'rss_urls' else urls))
@@ -1200,8 +1226,8 @@ class Window(QMainWindow):
                 item.setToolTip('На вкладке «Рынок» читаются только указанные страницы. '
                                 'Вводите прямые ссылки на публичные закупки, разрешённые для автоматического чтения.')
             self.extra_source_fields[setting] = item
-            row.addRow(title, item)
-            search_layout.addLayout(row)
+            item.setParent(self)
+            item.hide()
         self.search_status = label('')
         self.search_status.setObjectName('muted')
         search_layout.addWidget(self.search_status)
@@ -1227,34 +1253,36 @@ class Window(QMainWindow):
         self.search_usage_timer.timeout.connect(self.update_search_usage)
         for key_input in self.source_keys.values():
             key_input.textChanged.connect(lambda *_: self.search_usage_timer.start())
+        for enabled in self.source_enabled.values():
+            enabled.toggled.connect(lambda *_: self.search_usage_timer.start())
         self.update_ai_status()
         self.update_search_usage()
 
     def mail_provider_changed(self, *_):
-        from sales_manager.mail import provider_help
-        provider = self.mail_provider.currentData()
-        self.mail_advanced.setVisible(provider == 'manual')
-        self.mail_help.setText('Полный адрес Gmail и отдельный пароль приложения Google. Нужна двухэтапная проверка.' if provider == 'gmail' else provider_help(provider))
-        self.mail_help_detail.setText(provider_help(provider))
+        self.mail_advanced.hide()
+        self.mail_help.setText('Для Gmail используйте пароль приложения Google; обычный пароль может не подойти.')
         self.mail_help_toggle.setChecked(False)
         self.mail_help_detail.hide()
-        self.mail_help_toggle.setVisible(provider == 'gmail')
-        self.mail_password_link.setVisible(provider == 'gmail')
-        self.mail_email.setPlaceholderText('name@gmail.com' if provider == 'gmail' else 'name@yandex.ru' if provider == 'yandex' else 'Полный email')
+        self.mail_help_toggle.hide()
+        self.mail_password_link.hide()
+        self.mail_email.setPlaceholderText('Полный email')
 
     def _mail_values(self, email, old):
         from sales_manager.mail.service import address, provider_settings
 
         if address(email) != email:
             raise ValueError('Укажите один корректный email отправителя.')
-        provider = self.mail_provider.currentData()
-        if provider == 'manual':
-            imap_host, smtp_host = self.imap_host.text().strip(), self.smtp_host.text().strip()
-            imap_port, smtp_port = self.imap_port.value(), int(self.smtp_port.currentText())
-        else:
-            settings = old if old.get('provider') == provider else provider_settings(provider)
-            imap_host, imap_port, smtp_host, smtp_port = (settings[key] for key in
-                ('imap_host', 'imap_port', 'smtp_host', 'smtp_port'))
+        domain = email.rsplit('@', 1)[-1]
+        provider = ('gmail' if domain in ('gmail.com', 'googlemail.com') else
+                    'yandex' if domain in ('yandex.ru', 'yandex.com', 'ya.ru', 'yandex.by', 'yandex.kz') else '')
+        if not provider:
+            if old.get('provider') == 'manual' and old.get('email', '').casefold() == email:
+                provider = 'manual'
+            else:
+                raise ValueError('Этот почтовый провайдер пока не поддерживается автоматически. Используйте Gmail или Яндекс.Почту.')
+        settings = old if old.get('provider') == provider and old.get('email', '').casefold() == email else provider_settings(provider)
+        imap_host, imap_port, smtp_host, smtp_port = (settings[key] for key in
+            ('imap_host', 'imap_port', 'smtp_host', 'smtp_port'))
         if any(not re.fullmatch(r'[A-Za-z0-9.-]+', host or '') for host in (imap_host, smtp_host)):
             raise ValueError('Проверьте адреса почтовых серверов.')
         if int(imap_port) != 993 or int(smtp_port) not in (465, 587):
@@ -1277,18 +1305,14 @@ class Window(QMainWindow):
                 'ai.token_limit': self.ai_limit.value(),
                 'ai.auto_assess': self.ai_auto_assess.isChecked(),
                 'ai.market_review': self.ai_market_review.isChecked(),
-                'research.auto_recovery': self.auto_recovery.isChecked(),
                 'search.exa_enabled': self.exa_enabled.isChecked(),
                 'search.firecrawl_enabled': self.fire_enabled.isChecked(),
                 'search.free_confirmed': self.free_confirmed.isChecked(),
                 'search.request_limit': self.request_limit.value(),
                 'search.page_limit': self.page_limit.value(),
-                'mail.daily_limit': self.mail_daily_limit.value(),
             }
             settings.update({'search.' + name + '_enabled': widget.isChecked()
                              for name, widget in self.source_enabled.items()})
-            settings.update(validate_extra_urls({setting: widget.text().split()
-                                                 for setting, widget in self.extra_source_fields.items()}))
             credentials = {'gigachat_key': self.giga_key.text().strip()}
             credentials.update({name + '_key': widget.text().strip()
                                 for name, widget in self.source_keys.items()})
@@ -1332,13 +1356,11 @@ class Window(QMainWindow):
             # Phase 2: one SQLite transaction and compensating credential restore.
             apply_settings(self.store, self.secrets, settings, credentials,
                            mail_values, mail_password, sent_folder=sent_folder)
-            self._auto_recovery_enabled = settings['research.auto_recovery']
-            if not self._auto_recovery_enabled:
-                self.recovery_timer.stop()
+            self._auto_recovery_enabled = False
+            self.recovery_timer.stop()
             if mail_values is not None:
                 self.mail_status.setText('Подключено' if sent_folder is not None else 'Не подключено')
                 self.mail_disconnect.setVisible(sent_folder is not None)
-                self.mail_folder.setVisible(sent_folder is not None)
                 if not email:
                     self.mail_password.clear()
             if ai_changed:
@@ -1419,9 +1441,18 @@ class Window(QMainWindow):
         if callable(getattr(type(self.ai), 'usage_by_operation', None)):
             by_operation = self.ai.usage_by_operation()
             labels = {'market_review': 'Спрос', 'buyer_plan': 'План поиска', 'fit': 'Оценка компаний',
-                      'fit_batch': 'Пакетная оценка компаний', 'offer': 'УТП'}
-            lines = [f'{labels[op]} · {data["tokens"]} токенов / {data["requests"]} запросов'
-                     for op, data in by_operation.items() if op in labels]
+                      'fit_batch': 'Пакетная оценка компаний', 'offer': 'УТП',
+                      'product_names': 'Проверка названий товаров', 'manual_reconciliation': 'Ручная сверка'}
+            lines = []
+            for operation, data in by_operation.items():
+                line = f'{labels.get(operation, operation)} · {data["tokens"]} токенов'
+                if operation != 'manual_reconciliation':
+                    line += f' / {data["requests"]} запросов'
+                    if data.get('unknown_requests'):
+                        line += f' · без данных о расходе: {data["unknown_requests"]}'
+                lines.append(line)
+            if unconfirmed:
+                lines.append(f'Неподтверждённый расход · {unconfirmed} токенов зарезервировано')
             self.ai_budget_status.setToolTip('\n'.join(lines))
 
     def update_search_usage(self):
@@ -1437,14 +1468,17 @@ class Window(QMainWindow):
             state = states.get(name, {}) if bulk_status else (
                 self.research.provider_status(name) if hasattr(self.research, 'provider_status') else {})
             blocked = state.get('status') == 'Отключён: оплата не проверена'
-            if name in UNVERIFIABLE_KEYS:
+            if not self.source_enabled[name].isChecked():
+                text = ('Отключён · провайдер не подтверждает бесплатный режим'
+                        if name in UNVERIFIABLE_KEYS else 'Отключён')
+            elif name in UNVERIFIABLE_KEYS:
                 text = 'Поиск с ключом недоступен. Провайдер не подтверждает бесплатный режим.'
             elif name == 'firecrawl' and keys.get(name):
                 text = 'Поиск с ключом недоступен. Очистите поле ключа для доступа по IP.'
             elif blocked:
                 text = 'Недоступен: оплата не проверена'
-            elif not self.source_enabled[name].isChecked():
-                text = 'Отключён'
+            elif name in KEYED_SOURCES and name != 'firecrawl' and not keys.get(name):
+                text = 'Не настроен'
             else:
                 text = state.get('status') or 'Не проверен'
             widget.setText(text)
@@ -1501,9 +1535,6 @@ class Window(QMainWindow):
             self.guide('Введите API-ключ выбранного источника в настройках.', settings=True)
             return
         if not self.save_settings():
-            return
-        if name in ('catalog', 'procurement') and not self.extra_source_fields[name + '_urls'].text().strip():
-            self.guide('Сначала добавьте разрешённые публичные URL в поле «Каталоги» или «Публикации закупок» ниже.', settings=True)
             return
         self.search_check_busy = True
         for check in self.source_checks.values():
@@ -1570,7 +1601,6 @@ class Window(QMainWindow):
             self.refresh_mail_button.setEnabled(True)
             account = self.store.one('SELECT connected FROM mail_accounts WHERE id=1') or {}
             self.mail_disconnect.setVisible(bool(account.get('connected')))
-            self.mail_folder.setVisible(bool(account.get('connected')))
             self.refresh_companies()
 
     def sync_startup_mail(self):
@@ -1602,6 +1632,8 @@ class Window(QMainWindow):
             pending = self.mail.pending_opt_outs()
             if pending:
                 self.guide(f'Возможные просьбы об отписке: {len(pending)}. Откройте «Ещё → Проверить просьбы об отписке».')
+            elif replies := self.mail.pending_reply_reviews():
+                self.guide(f'Ответов с других адресов для проверки: {len(replies)}. Откройте «Ещё → Проверить ответы с других адресов».')
             elif manual:
                 self.statusBar().showMessage(_result, 15000)
         self.submit(sync, synced, failed=self.mail_error if manual else lambda message: self.mail_status.setText(message),
@@ -1636,6 +1668,76 @@ class Window(QMainWindow):
 
         self.submit(lambda emit: self.mail.list_folders(self.mail_cancel), choose, failed=self.mail_error,
                     finished=self.mail_finished, busy_message='Загружаем папки почты')
+
+    def choose_reply_folders(self):
+        if self.mail_busy or self._foreground_worker is not None:
+            self.guide('Дождитесь завершения работы с почтой.')
+            return
+        self.mail_cancel.clear()
+        self.mail_busy = True
+
+        def choose(folders):
+            if not folders:
+                self.mail_status.setText('Почтовый сервер не вернул дополнительных папок.')
+                return
+            account = self.store.one('SELECT * FROM mail_accounts WHERE id=1') or {}
+            selected = set(self.mail.get_reply_folders(account))
+            dialog = QDialog(self)
+            dialog.setWindowTitle('Папки с ответами покупателей')
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(label('Отметьте папки, куда фильтры перемещают входящие ответы.'))
+            listing = QListWidget()
+            for name, folder in folders:
+                item = QListWidgetItem(name, listing)
+                item.setData(Qt.ItemDataRole.UserRole, folder)
+                item.setCheckState(Qt.CheckState.Checked if folder in selected else Qt.CheckState.Unchecked)
+            layout.addWidget(listing)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+            buttons.button(QDialogButtonBox.StandardButton.Save).setText('Сохранить')
+            buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('Отмена')
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            layout.addWidget(buttons)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                items = (listing.item(i) for i in range(listing.count()))
+                self.mail.set_reply_folders([item.data(Qt.ItemDataRole.UserRole) for item in items
+                                             if item.checkState() == Qt.CheckState.Checked])
+                self.mail_status.setText('Папки ответов сохранены.')
+
+        self.submit(lambda emit: self.mail.list_folders(self.mail_cancel, replies=True), choose, failed=self.mail_error,
+                    finished=self.mail_finished, busy_message='Загружаем папки почты')
+
+    def review_external_replies(self):
+        if self.mail_busy:
+            self.guide('Дождитесь завершения работы с почтой.')
+            return
+        replies = self.mail.pending_reply_reviews()
+        if not replies:
+            self.guide('Ответов с других адресов для проверки нет.')
+            return
+        for row in replies:
+            box = QMessageBox(QMessageBox.Icon.Question, 'Ответ с другого адреса',
+                              f"Привязать письмо к компании «{row['company']}» по товару «{row['product']}»?",
+                              parent=self)
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            received = datetime.fromisoformat(row['sent_at']).astimezone().strftime('%d.%m.%Y %H:%M')
+            box.setInformativeText(f"Отправитель — {row['sender']}\nТема — {row['subject']}\n"
+                                   f'Дата письма — {received}\n'
+                                   'Сверьте письмо в почтовом ящике перед подтверждением.')
+            yes = box.addButton('Привязать ответ', QMessageBox.ButtonRole.YesRole)
+            no = box.addButton('Пропустить письмо', QMessageBox.ButtonRole.NoRole)
+            later = box.addButton('Решить позже', QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(later)
+            box.exec()
+            choice = box.clickedButton()
+            if choice not in (yes, no):
+                break
+            try:
+                self.mail.resolve_reply_review(row['message_id'], confirmed=choice is yes)
+            except Exception as exc:
+                self.mail_error(humanize_error(exc, log_exception('Подтверждение ответа', exc)))
+                break
+        self.refresh_companies()
 
     def review_opt_outs(self):
         if self.mail_busy:

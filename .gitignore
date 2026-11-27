@@ -19,10 +19,7 @@ __pycache__/
 *.log
 .env*
 build/
-/dist/*
-!/dist/SalesManagerFirst.exe
-!/dist/SHA256SUMS.txt
-!/dist/release-info.json
+/dist/
 TEST_REPORT.md
 *.build/
 *.dist/

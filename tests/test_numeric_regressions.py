@@ -91,6 +91,39 @@ def test_signature_numbers_in_subject_are_not_exempt_from_fact_check():
         AIService.validate_offer(draft('Обсудим сотрудничество.', subject='Офис 12'), proof(signature=signature))
 
 
+@pytest.mark.parametrize('body', [
+    'Спрос на кресла вырос на 20%. Телефон +7 (495) 123-45-67. Цена стола 2 000 ₽. Партия от 10 до 30 столов.',
+    'Телефон +7 (495) 123-45-67 20% прирост спроса на кресла.',
+    'Телефон +7 (495) 123-45-67 2 000 ₽ цена стола.',
+    'Телефон +7 (495) 123-45-67 10–30 столов в партии.',
+])
+def test_a_cited_phone_does_not_mask_adjacent_facts(body):
+    evidence = proof(body.replace('+7 (495) 123-45-67', '8 495 123 45 67'))
+    checked = AIService.validate_offer(draft(body), evidence, allow_numeric_warnings=True)
+    assert checked['warnings'] == []
+    without_figures = proof('Телефон 8 495 123 45 67.')
+    warnings = AIService.validate_offer(draft(body), without_figures, allow_numeric_warnings=True)['warnings']
+    assert len(warnings) == (3 if 'партия от' in body.lower() else 1)
+    assert all('Неподтверждённый телефон' not in warning for warning in warnings)
+
+
+def test_phones_are_checked_once_by_identity_and_do_not_prove_quantities():
+    evidence = proof('Телефон компании +7 (495) 123-45-67.', signature='Иван. Телефон 8 (800) 123-45-67')
+    body = ('Можно позвонить по +78001234567 или +7 999 234-56-78. '
+            'Телефон 8 (999) 234 56 78. Компания продаёт 495 кресел.')
+    warnings = AIService.validate_offer(draft(body), evidence, allow_numeric_warnings=True)['warnings']
+    assert len(warnings) == 2
+    assert warnings[0] == 'Неподтверждённый телефон «+7 999 234-56-78» (текст письма)'
+    assert '495 кресел' in warnings[1]
+
+
+def test_signed_price_is_still_a_numeric_claim():
+    body = 'Цена выросла на +79991234567 рублей.'
+    warnings = AIService.validate_offer(draft(body), proof(), allow_numeric_warnings=True)['warnings']
+    assert len(warnings) == 1 and '+79991234567 рублей' in warnings[0]
+    assert 'Неподтверждённый телефон' not in warnings[0]
+
+
 def test_generation_adds_trusted_signature_and_cache_preserves_it(tmp_path):
     store = Store(tmp_path / 'signed.sqlite3')
     try:

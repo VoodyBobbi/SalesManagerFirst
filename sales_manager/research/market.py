@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
 
-from .normalization import ALIASES, clean_text, normalize_product, product_candidates, product_phrase
+from .normalization import ALIASES, clean_text, is_unnamed_model, normalize_product, product_candidates, product_phrase
 from .extraction import domain_of
 
 SENTENCE_BOUNDARY = (r'(?<!тыс\.)(?<!млн\.)(?<!млрд\.)(?<!руб\.)(?<!шт\.)'
@@ -87,22 +87,24 @@ CORPORATE_TRANSACTION = re.compile(
     r'\bсделк\w*\s+по\s+(?:покупке|продаже|приобретению)\s+'
     r'(?:[а-яёa-z-]+\s+){0,3}(?:актив\w*|подразделени\w*|бизнес\w*|компани[юи]\b|предприяти[ея]\b)', re.I)
 COUNTRY_PATTERNS = {
-    'Россия': r'росси\w*|russia|\bрф\b', 'Беларусь': r'беларус\w*',
-    'Казахстан': r'казахстан\w*', 'Армения': r'армени\w*', 'Азербайджан': r'азербайджан\w*',
-    'Кыргызстан': r'кыргыз\w*|киргиз\w*', 'Молдова': r'молдов\w*',
-    'Таджикистан': r'таджикистан\w*', 'Туркменистан': r'туркменистан\w*', 'Узбекистан': r'узбекистан\w*',
+    'Россия': r'росси\w*|\brussia\b|\bрф\b', 'Беларусь': r'беларус\w*|\bbelarus\b',
+    'Казахстан': r'казахстан\w*|\bkazakhstan\b', 'Армения': r'армени\w*|\barmenia\b',
+    'Азербайджан': r'азербайджан\w*|\bazerbaijan\b',
+    'Кыргызстан': r'кыргыз\w*|киргиз\w*|\bkyrgyzstan\b', 'Молдова': r'молдов\w*|\bmoldova\b',
+    'Таджикистан': r'таджикистан\w*|\btajikistan\b', 'Туркменистан': r'туркменистан\w*|\bturkmenistan\b',
+    'Узбекистан': r'узбекистан\w*|\buzbekistan\b',
     'Индия': r'\bинди[яиюей]\b|индийск\w*', 'Китай': r'кита[йяею]\w*|китайск\w*',
     'США': r'\bсша\b|соедин[её]нн\w*\s+штат\w*|\busa\b',
     'Евросоюз': r'евросоюз\w*|европейск\w*\s+союз\w*|\bес\b',
 }
 COUNTRY_ORIGIN = re.compile(
-    r'\b(?:из|производства|происхождения|'
+    r'\b(?:из|производства|происхождения|from|(?:made|produced|manufactured)\s+in|'
     r'(?:произвед[её]н|выращен|изготовлен|собран)\w*\s+(?:в|во|на))\s+'
     r'(?:(?:' + '|'.join(COUNTRY_PATTERNS.values()) + r')'
     r'(?:\s*[,/]\s*|\s+(?:и|или|а\s+также)\s+))*$', re.I)
 MARKET_ADJECTIVE_SUBJECT = re.compile(
     r'\s+(?:покупател|потребител|пользовател|рын(?:ок|к)|территори|розниц|спрос|продаж)\w*', re.I)
-COUNTRY_LINK = re.compile(r'\s*(?:и|или|/|,|а\s+также)\s*(?:(?:в|во|на)\s+)?', re.I)
+COUNTRY_LINK = re.compile(r'\s*(?:и|или|and|or|/|,|а\s+также)\s*(?:(?:в|во|на|in)\s+)?', re.I)
 COUNTRY_ELLIPSIS = re.compile(
     r'^\s*(?:(?:а|и|но|отдельно)\s+)?(?:(?:в|во|на)\s+)?(?:'
     + '|'.join(COUNTRY_PATTERNS.values()) + r')\s*[—–-]\s*(?P<change>на\s+)?'
@@ -189,7 +191,7 @@ def country_from(text, fallback=''):
     located = []
     for country, matches in mentions.items():
         for mention in matches:
-            if re.search(r'\b(?:в|во|на)\s+(?:(?:рынк\w*|территори\w*)\s+)?$', text[:mention.start()], re.I):
+            if re.search(r'\b(?:в|во|на|in|across)\s+(?:(?:рынк\w*|территори\w*)\s+)?$', text[:mention.start()], re.I):
                 located.append((country, mention))
     markets = {country for country, _ in located}
     if len(markets) == 1:
@@ -294,6 +296,8 @@ def _event_context(text, title, excerpt):
 
 
 def _has_product(product, text):
+    if is_unnamed_model(product):
+        return False
     canonical = normalize_product(product)
     if canonical == 'самокат' and re.search(r'сервис\w*\s+доставк|яндекс\s+лавк|фров|[«"]Самокат[»"]', text, re.I):
         if not re.search(r'электросамокат|кикшер|катани|двухкол[её]с|продаж\w*\s+самокатов|самокаты\s+для', text, re.I):
@@ -1040,7 +1044,10 @@ def _accepted_facts(store, countries, as_of, product_id=None):
         WHERE o.country IN (''' + placeholders + ')' + selected_ids.format(alias='o') + '''
         ORDER BY o.published_at DESC,o.created_at DESC,o.id DESC''', params)
     output = []
+    from .normalization import is_plausible_product_name
     for item in observations:
+        if not is_plausible_product_name(item['name']):
+            continue
         excerpt = _validated_excerpt(item, as_of)
         if excerpt:
             output.append({**item, 'excerpt': excerpt})
@@ -1056,6 +1063,8 @@ def _accepted_facts(store, countries, as_of, product_id=None):
             WHERE o.product_id=ms.product_id AND (o.source_id=ms.source_id OR l.source_id=ms.source_id))
         ORDER BY ms.created_at DESC,ms.id DESC''', params)
     for source in legacy:
+        if not is_plausible_product_name(source['name']):
+            continue
         text = source['text'] or source['description'] or source['title'] or ''
         for extracted in _parsed_market_text(source['name'], text, source['country'], source['published_at']):
             item = {**source, **extracted, 'observation_id': None}
@@ -1198,6 +1207,9 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
         sources = {}
         for row in evidence:
             sources.setdefault(row['url'], row['source_id'])
+        originals = {}
+        for row in sorted(evidence, key=lambda row: row['source_id']):
+            originals.setdefault(row['event_key'], row)
         if measured:
             basis = measurement_basis(item)
         else:
@@ -1206,9 +1218,17 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
                 bool(re.search(r'\d+(?:[.,]\d+)?\s*(?:%|раз\w*)', _public_basis(row))),
                 row['published_at'], row['created_at'], row['event_key']))
             basis = _public_basis(detail)
+        # A relative position in a cohort is a ranking aid, not a reported
+        # percentage. Only show a value actually extracted and validated from
+        # a source; keep its metric, period and geography with the value.
+        percentages = [row for row in evidence if row['measured'] and row['unit'] == 'percent']
+        percentage = max(percentages, key=lambda row: (row['published_at'], row['created_at'], row['event_key']), default=None)
         result.append({'id': pid, 'name': item['name'], 'basis': basis, 'descriptions': basis,
-                       'measured': measured, 'measurements': list(measures.values()), 'demand_percent': demand_percent,
-                       'count': len(sources), 'source_ids': sorted(sources.values())})
+                       'measured': measured, 'measurements': list(measures.values()),
+                       'demand_percent': percentage['value'] if percentage else None,
+                       'percent_basis': measurement_basis(percentage) if percentage else '',
+                       'count': len({domain_of(row['url']) for row in originals.values()}),
+                       'source_ids': sorted(sources.values())})
         ranked = result[-1]
         contradicted = publication_order(evidence, declines=declines[pid])[0] == 1
         compared = demand_percent is not None and not contradicted
@@ -1229,7 +1249,7 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
                     source = store.one('SELECT url FROM sources WHERE id=?', (source_id,))
                     if source:
                         sources.setdefault(source['url'], source_id)
-            result[-1].update(count=len(sources), source_ids=sorted(sources.values()))
+            result[-1].update(source_ids=sorted(sources.values()))
         chosen.add(pid)
     for item in sorted(selected.values(), key=lambda row: (-row['value'], row['name'].casefold(), row['product_id'])):
         if publication_order(by_product[item['product_id']], declines=declines[item['product_id']])[0] == 1:

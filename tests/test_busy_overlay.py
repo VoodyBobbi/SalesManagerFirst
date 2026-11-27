@@ -87,7 +87,7 @@ def test_company_summary_uses_saved_count_and_source_totals(window):
                           'sources_used': 3, 'sources_total': 12,
                           'message': 'HTTP 429: raw transport detail'})
     assert window.company_research_notice.text() == ('Поиск завершён. Доступные источники исчерпаны. '
-                                                     'Найдено компаний: 7. Использовано источников: 3/12.')
+                                                     'Найдено компаний: 7. Данные получены из 3 источников.')
     assert window.action_row.isHidden()
 
 
@@ -102,7 +102,7 @@ def test_configured_sources_in_cooldown_reach_scheduler_and_exhausted_summary(wi
     assert window.busy_overlay.isHidden()
 
 
-def test_interrupted_run_recovers_once_without_continue_button(window, monkeypatch, qtbot):
+def test_interrupted_run_does_not_recover_without_user_action(window, monkeypatch, qtbot):
     run_id = window.store.execute('INSERT INTO job_runs(kind,status,countries,created_at,updated_at) VALUES(?,?,?,?,?)',
                                   ('market', 'interrupted', json.dumps(['Россия'], ensure_ascii=False), now(), now()))
     window.store.execute('INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,?)', (run_id, 'unfinished', '{}', 'pending'))
@@ -115,6 +115,7 @@ def test_interrupted_run_recovers_once_without_continue_button(window, monkeypat
     window.recover_research()
     qtbot.waitUntil(lambda: not window.workers)
     window.recover_research()
-    assert calls == [(run_id, ['Россия'])]
-    assert window.market_pause.isHidden()
+    assert calls == []
+    assert window.store.one('SELECT status FROM job_runs WHERE id=?', (run_id,))['status'] == 'interrupted'
+    assert not hasattr(window, 'market_pause')
     assert not any('Продолж' in button.text() for button in window.findChildren(type(window.market_start)))

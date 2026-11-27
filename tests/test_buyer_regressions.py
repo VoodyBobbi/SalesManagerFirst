@@ -67,6 +67,8 @@ def test_large_robots_reads_first_500_kib(monkeypatch):
             return [('Content-Length', str(len(body))), ('Content-Type', 'text/plain')]
         def read(self, size):
             return self.stream.read(size)
+        def close(self):
+            self.stream.close()
     class Connection:
         sock = None
         def __init__(self, *args): pass

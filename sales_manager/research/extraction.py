@@ -7,7 +7,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 from bs4 import BeautifulSoup, NavigableString
 from sales_manager.core.contacts import LOCAL_PART, ascii_domain, is_contact_email, normalize_email
 
-EMAIL_RE = re.compile(rf'(?<![\w.+-]){LOCAL_PART}@(?:[^\W_][\w-]*\.)+[^\W_][\w-]*(?![\w-]|\.[\w-])', re.I)
+EMAIL_RE = re.compile(rf'(?<![\w.+\u0300-\u036f-]){LOCAL_PART}@(?:[^\W_][\w-]*\.)+[^\W_][\w-]*(?![\w-]|\.[\w-])', re.I)
 PHONE_RE = re.compile(r'(?<![\w+])(?:\+\d[\d ()\-.]{8,24}\d|8[ (\-][\d ()\-.]{8,23}\d)(?!\w)')
 RU_PHONE_RE = re.compile(
     r'(?<![\w+])(?:\([3489][0-9]{2}\)[ \u00a0-]*|[3489][0-9]{2}[ \u00a0-])'
@@ -52,6 +52,37 @@ def domain_of(url):
     host = (urlsplit(url).hostname or '').casefold().rstrip('.')
     host = ascii_domain(host) or host
     return host[4:] if host.startswith('www.') else host
+
+
+def discover_feed_links(html, page_url, limit=3):
+    """Extract explicitly advertised same-host RSS/Atom links from a public page."""
+    if limit <= 0:
+        return []
+    origin = urlsplit(page_url)
+    if origin.scheme != 'https' or not origin.hostname:
+        return []
+    found = []
+    for node in BeautifulSoup(html, 'html.parser').find_all('link', limit=200):
+        rel = node.get('rel') or []
+        if isinstance(rel, str):
+            rel = rel.split()
+        kind = str(node.get('type') or '').split(';', 1)[0].strip().casefold()
+        if 'alternate' not in [str(value).casefold() for value in rel] or kind not in (
+                'application/rss+xml', 'application/atom+xml'):
+            continue
+        try:
+            url = urljoin(page_url, str(node.get('href') or ''))
+            target = urlsplit(url)
+            same_port = target.port == origin.port
+        except ValueError:
+            continue
+        if (target.scheme != 'https' or target.hostname != origin.hostname or not same_port or target.username
+                or target.password or target.fragment or url in found):
+            continue
+        found.append(url)
+        if len(found) >= limit:
+            break
+    return found
 
 def is_directory(url):
     domain = domain_of(url)
@@ -644,7 +675,8 @@ def parse_page(html, url, country=''):
                     'проект', 'project', 'филиал', 'branch', 'адрес', 'locations'))
                 if score and (domain_of(absolute) == site_domain or re.search(r'контакт|филиал|адрес|contact|branch', label, re.I)):
                     links.append((score, absolute.split('#')[0]))
-    for tag in soup(['script', 'style', 'noscript', 'iframe', 'svg']):
+    # The HTML fallback can contain official mailto/tel links without JS.
+    for tag in soup(['script', 'style', 'iframe', 'svg']):
         tag.decompose()
     text = _visible_text(soup)
     branches = _branch_blocks(soup, site_domain, country)

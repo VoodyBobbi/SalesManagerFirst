@@ -10,6 +10,16 @@ from sales_manager.research.service import ResearchService
 from sales_manager.storage import Store
 
 
+def test_noscript_fallback_provides_contacts_without_running_scripts():
+    page = parse_page('''<title>Кофейня</title><div id="contacts"></div>
+        <script>loadContacts();</script>
+        <noscript><section><a href="mailto:hello@coffee-shop.ru">Email</a>
+        <a href="tel:+79996001234">Телефон</a></section></noscript>''',
+        'https://coffee-shop.ru/contacts', 'Россия')
+    assert page['emails'] == ['hello@coffee-shop.ru']
+    assert page['phones'] == ['+79996001234']
+
+
 def hydrated(data, script='next'):
     text = json.dumps(data, ensure_ascii=False)
     if script == 'state':

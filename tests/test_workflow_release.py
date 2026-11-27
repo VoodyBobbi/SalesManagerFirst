@@ -74,6 +74,8 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, qtbot, mo
         source_ids = [source['id'] for source in card['sources']]
         is_fit = 'evidence_quote' in payload['response_format']['schema']['properties']
         completion_calls.append('fit' if is_fit else 'offer')
+        if not is_fit and selection == 'market':
+            assert card['market_facts'] and all(fact['url'] and fact['country'] for fact in card['market_facts'])
         content = ({'status': 'FIT', 'reason': 'Гипотеза: товар может использоваться при оснащении учебных аудиторий.',
                     'source_ids': source_ids, 'evidence_quote': quote}
                    if is_fit else
@@ -99,6 +101,7 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, qtbot, mo
                    else store.ensure_product('Стол для учебной аудитории'))
         pid = product['id']
 
+        quote = f'Мы закупаем {product["name"]} для нашего предприятия.'
         url = 'https://buyer.ru/'
         pages[url] = '<title>Учебные решения</title><p>' + quote + '</p><p>old@buyer.ru</p>'
         buyer_search = Mock(return_value=[SearchResult(url, 'Учебные решения', quote, 'Россия')])
@@ -109,7 +112,7 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, qtbot, mo
         company = store.one('SELECT * FROM companies')
         cid = company['id']
         assert company['url'] == url
-        assert store.one('SELECT status FROM company_fit')['status'] == 'INSUFFICIENT_EVIDENCE'
+        assert store.one('SELECT status FROM company_fit')['status'] == 'FIT'
         if fit_method == 'ai':
             assert ai.assess_fit(pid, cid)['status'] == 'FIT'
         else:

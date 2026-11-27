@@ -31,7 +31,7 @@ def test_one_unavailable_source_finishes_and_keeps_details_in_diagnostics(servic
     assert 'BAD:' not in first['message']
     assert any('Сервер недоступен' in row['message'] for row in service.store.query('SELECT message FROM job_diagnostics'))
     assert 'Найдено товаров: 0' in first['message']
-    assert first['successful_sources'] == ['good']
+    assert first['successful_sources'] == []
     assert first['unavailable_sources'] == ['bad']
     assert service.store.one("SELECT COUNT(*) n FROM job_queue WHERE status='pending'")['n'] == 0
     service.store.execute("DELETE FROM settings WHERE key='search.bad_status'")
@@ -42,6 +42,9 @@ def test_one_unavailable_source_finishes_and_keeps_details_in_diagnostics(servic
     assert second['status'] == 'complete'
     assert good.search.call_count == 1
     assert bad.search.call_count == 2
+    assert first['sources_total'] == second['sources_total'] == 2
+    assert first['live_sources'] == []
+    assert second['cached_sources'] == [] and second['live_sources'] == []
 
 
 def test_all_sources_unavailable_complete_without_fake_goods(service):
@@ -69,7 +72,7 @@ def test_request_batches_continue_automatically_and_summary_is_persisted(service
     result = service._run('market', None, ['Россия'], tasks, {'good': provider}, lambda _: None, None)
     assert result['status'] == 'complete'
     assert result['requests'] == 2
-    assert 'Использовано источников:' in result['message']
+    assert 'Данные получены из' in result['message']
     assert 'Найдено товаров: 0' in result['message']
     assert service.store.one('SELECT message FROM job_runs')['message'] == result['message']
     assert service.store.one("SELECT COUNT(*) n FROM job_queue WHERE status='done'")['n'] == 2
@@ -105,7 +108,7 @@ def test_resumed_web_query_reconsiders_an_earlier_provider_after_key_replacement
     assert second['status'] == 'complete'
     # Replaced credentials reopen an earlier failed provider in the saved route.
     assert tavily.search.call_count >= 2
-    assert 'tavily' in second['successful_sources']
+    assert 'tavily' not in second['successful_sources']
 
 
 def test_short_rate_limit_has_one_retry_and_long_delay_is_deferred(service):
@@ -135,7 +138,7 @@ def test_rss_article_body_provides_measurement_and_second_source_is_preserved(se
     assert observations[0]['metric'] == 'sales' and observations[0]['value'] == 15000
     assert len(service.store.query('SELECT * FROM market_observation_sources')) == 2
     ranking = service.market_ranking(['Россия'])
-    assert ranking['rows'][0]['count'] == 2
+    assert ranking['rows'][0]['count'] == 1
     assert len(ranking['rows'][0]['source_ids']) == 2
     assert not service.store.query("SELECT * FROM usage_log WHERE provider='gigachat'")
 

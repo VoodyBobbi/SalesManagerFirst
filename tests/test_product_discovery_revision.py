@@ -5,6 +5,7 @@ import pytest
 
 from sales_manager.ai.service import AIService
 from sales_manager.research.extraction import parse_page
+from sales_manager.research.market import extract_observations
 from sales_manager.research.normalization import product_candidates, unresolved_product_candidates
 from sales_manager.research.providers import SearchResult
 from sales_manager.research.service import ResearchService
@@ -20,9 +21,16 @@ def test_uncommon_goods_in_explicit_market_context(phrase, expected):
     assert expected in found
 
 
-@pytest.mark.parametrize('name', ['эффективность', 'мощность', 'технологии', 'услуги компании', 'Сбербанк'])
+@pytest.mark.parametrize('name', ['эффективность', 'мощность', 'технологии', 'услуги компании', 'Сбербанк',
+                                 'эту модель', 'данные модели'])
 def test_non_goods_remain_excluded(name):
     assert not product_candidates(f'В России вырос спрос на {name}.')
+
+
+def test_market_evidence_does_not_use_an_unnamed_model_as_a_product():
+    text = 'В июле 2026 года в России продажи этой модели выросли на 3,3%.'
+    assert not unresolved_product_candidates(text)
+    assert not extract_observations('эта модель', text, published_at='2026-08-01')
 
 
 def test_catalog_cards_and_product_heading_are_structured_candidates():
