@@ -1,4 +1,6 @@
 """Durable, user-facing market totals; transport details belong to diagnostics."""
+import json
+
 from .market import market_ranking
 from .registry import market_source_names
 
@@ -27,7 +29,7 @@ def coverage_message(coverage):
     return message
 
 
-def market_summary(store, run_id, countries, status=None, *, count=None):
+def market_summary(store, run_id, countries, status=None, *, count=None, reason=None, outcome=None):
     run = store.one('SELECT * FROM job_runs WHERE id=?', (run_id,)) if run_id else None
     coverage = source_coverage(store, run_id, market=True)
     if count is None:
@@ -35,26 +37,43 @@ def market_summary(store, run_id, countries, status=None, *, count=None):
     pending = rss_remaining = 0
     if run:
         queue = store.one("""SELECT COUNT(*) AS pending, COALESCE(SUM(CASE WHEN json_valid(payload)
-            THEN json_array_length(payload,'$.rss_remaining') END),0) AS rss_remaining
+            THEN COALESCE(json_array_length(payload,'$.rss_remaining'),
+                 MAX(0, COALESCE(json_extract(payload,'$.entries_selected'),0) -
+                        COALESCE(json_extract(payload,'$.cursor'),0))) END),0) AS rss_remaining
             FROM job_queue WHERE run_id=? AND status!='done'""", (run_id,))
         pending, rss_remaining = queue['pending'], queue['rss_remaining']
     state = status or (run['status'] if run else 'idle')
+    if reason is None:
+        reason = run['reason'] if run else ''
+    if outcome is None and run and state in ('complete', 'complete_partial'):
+        diagnostic = store.one("SELECT message FROM job_diagnostics WHERE run_id=? AND provider='market' "
+                               "AND json_valid(message) ORDER BY id DESC LIMIT 1", (run_id,))
+        if diagnostic:
+            outcome = json.loads(diagnostic['message']).get('outcome')
     if pending and state in ('complete', 'complete_partial'):
         state = 'interrupted'
     if state == 'running':
         message = f'Идёт исследование. Найдено товаров: {count} из 10.' + coverage_message(coverage)
     elif state in ('paused', 'interrupted', 'failed'):
         state = 'interrupted' if state == 'paused' else state
-        message = ('Работа прервана. Незавершённое исследование сохранено для восстановления. '
+        start = {'user': 'Поиск отменён.', 'time_limit': 'Достигнут лимит времени.',
+                 'request_limit': 'Достигнут лимит запросов.', 'error': 'Поиск прерван из-за технической ошибки.'}
+        message = (start.get(reason, 'Работа прервана.') + ' Незавершённое исследование сохранено для восстановления. '
                    f'Найдено товаров: {count}. Заданий в очереди: {pending}.')
         if rss_remaining:
             message += f' В выдаче RSS ожидают обработки ещё {rss_remaining} публикаций.'
         message += coverage_message(coverage)
     elif state in ('complete', 'complete_partial'):
         state = 'complete'
-        exhausted = count < 10 or (run and run['reason'] == 'sources_exhausted')
+        exhausted = reason == 'sources_exhausted' or (outcome is None and count < 10)
         message = 'Поиск завершён. ' + ('Доступные источники исчерпаны. ' if exhausted else '')
         message += f'Найдено товаров: {count}.'
+        if not count:
+            detail = {'no_qualifying_facts': ' Подходящих товаров по полученным данным нет.',
+                      'no_source_data': ' Доступные источники не вернули публикаций.',
+                      'sources_unavailable': ' Источники не предоставили данные из-за ошибок доступа.',
+                      'insufficient_data': ' Для вывода недостаточно данных. Часть материалов недоступна.'}
+            message += detail.get(outcome, '')
         message += coverage_message(coverage)
     else:
         message = ''

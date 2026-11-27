@@ -830,8 +830,17 @@ class Window(QMainWindow):
                 self.guide(message, tone='error')
             else:
                 self.guide(message, tone='error')
+        last_market_refresh = None
+        def progress(message):
+            nonlocal last_market_refresh
+            if kind == 'market' and not token.is_set() and message.startswith('Сохранены данные рынка:'):
+                current = time.monotonic()
+                if last_market_refresh is None or current - last_market_refresh >= 1:
+                    last_market_refresh = current
+                    self.refresh_market()
         self.submit(operation, self.research_done, finished=self.research_finished, failed=failed,
-                    context='Исследование', busy_message='Идёт поиск…', cancel=self.cancel_research, run_id=run_id)
+                    context='Исследование', busy_message='Идёт поиск…', cancel=self.cancel_research, run_id=run_id,
+                    progress_callback=progress if kind == 'market' else None)
 
     def cancel_research(self):
         if self.research_cancel is not None:

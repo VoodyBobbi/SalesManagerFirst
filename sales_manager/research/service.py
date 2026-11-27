@@ -5,13 +5,14 @@ import re
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .extraction import (domain_of, emails_in, is_directory, is_marketplace, legal_id_roles,
-                         marketplace_seller_hint, parse_page, phone_normalize, external_links, sitemap_links)
+from .extraction import (discover_feed_links, domain_of, emails_in, is_directory, is_marketplace, legal_id_roles,
+                         marketplace_seller_hint, parse_market_page, parse_page, phone_normalize, external_links, sitemap_links)
 from .normalization import (CATEGORIES, COUNTRIES, PRODUCTS, buyer_segments, clean_text,
                             company_identity, company_identity_key, matches_product, normalize_product,
                             organization_key, product_candidates, unresolved_product_candidates)
@@ -21,12 +22,12 @@ from .providers import (ExaProvider, FirecrawlProvider, GDELTProvider, OverpassP
                         TavilyProvider, SerperProvider, JinaProvider, MediaWikiProvider, RSSProvider,
                         KEYED_PROVIDERS, NoSourcesError, MissingKeyError, PublicPagesProvider,
                         ComtradeProvider, OVERPASS_HOSTS, RateLimitError, overpass_elements, cancel_provider_http)
-from .safe_http import FetchError, SafeFetcher, TransientFetchError, validate_url
+from .safe_http import FetchError, SafeFetcher, TransientFetchError, _bounded_call, validate_url
 from .quota import fetch_quota
 from .registry import ADAPTERS, market_source_names
 from .reporting import coverage_message, market_summary, source_coverage
 from .access import credential_hash, verify_free_access, free_access_valid
-from .market import SIGNAL, normalize_search_date
+from .market import COUNTRY_PATTERNS, SIGNAL, TRANSACTION, country_from, normalize_search_date
 from .market import (article_text, extract_observations, market_publication_possible, market_declines,
                      market_assessment_facts, market_assessment_key,
                      market_ranking, measurement_basis, current_market_fact, market_fact_clause, SENTENCE_BOUNDARY)
@@ -39,15 +40,31 @@ def _key(prefix, payload):
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return prefix + hashlib.sha256(raw.encode()).hexdigest()
 
+
+def _market_url(url):
+    parsed = urlsplit(url)
+    query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+             if not key.casefold().startswith('utm_') and key.casefold() not in ('fbclid', 'gclid', 'yclid')]
+    return urlunsplit((parsed.scheme.casefold(), parsed.netloc.casefold(), parsed.path, urlencode(query), ''))
+
+
 class Paused(RuntimeError):
     pass
 
 
 class MarketPassLimit(Paused):
-    pass
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
 
 
 RSS_PAGE_BATCH = 24
+MARKET_FEED_BATCH = 8
+MARKET_SOURCE_WORKERS = 3
+MARKET_PASS_SECONDS = 300
+MARKET_PASS_REQUESTS = 800
+MARKET_HINT = re.compile(r'\b(?:тендер\w*|торг(?:и|ах|ов)|заключ\w*\s+сделк\w*|реализован\w*)\b', re.I)
+_PROVIDER_HTTP_SLOTS = threading.BoundedSemaphore(MARKET_SOURCE_WORKERS)
 
 
 def current_demand_excerpt(product, text):
@@ -88,6 +105,29 @@ class ResearchService:
         self._operation = threading.local()
         self._market_deadline = None
         self.fetcher.cancel_check = self._check_cancelled
+        self.fetcher.on_request = self._market_http_attempt
+
+    def _market_http_attempt(self, url):
+        metrics = getattr(self, '_market_metrics', None)
+        if metrics is not None:
+            with self._request_lock:
+                metrics['http'][_key('', url)] += 1
+
+    def _market_count(self, field, value=1):
+        metrics = getattr(self, '_market_metrics', None)
+        if metrics is not None:
+            with self._request_lock:
+                metrics['counts'][field] += value
+
+    def _market_confirmed(self, count):
+        if not count:
+            return
+        metrics = getattr(self, '_market_metrics', None)
+        if metrics is not None:
+            with self._request_lock:
+                metrics['counts']['new_observations'] += count
+                if metrics['first_fact'] is None:
+                    metrics['first_fact'] = round(time.monotonic() - metrics['started'], 3)
 
     @contextmanager
     def automatic_recovery(self):
@@ -118,7 +158,7 @@ class ResearchService:
         if self._cancel.is_set():
             raise Paused('Исследование прервано. Незавершённая работа сохранена.')
         if self._market_deadline is not None and time.monotonic() >= self._market_deadline:
-            raise MarketPassLimit('Достигнут предел времени прохода. Найденные данные и очередь сохранены.')
+            raise MarketPassLimit('time_limit', 'Достигнут предел времени прохода. Найденные данные и очередь сохранены.')
 
     def _checkpoint(self):
         with self._request_lock:
@@ -133,11 +173,12 @@ class ResearchService:
     def _take_request(self):
         with self._request_lock:
             self._checkpoint()
-            if self._market_deadline is not None and self._requests >= 800:
-                raise MarketPassLimit('Достигнут предел запросов за проход. Найденные данные и очередь сохранены.')
+            if self._market_deadline is not None and self._requests >= MARKET_PASS_REQUESTS:
+                raise MarketPassLimit('request_limit', 'Достигнут предел запросов за проход. Найденные данные и очередь сохранены.')
             self._requests += 1
+            self._operation.requests = getattr(self._operation, 'requests', 0) + 1
 
-    def _market_page_batch(self, run_id, rows, emit):
+    def _market_page_batch(self, run_id, rows, emit, *, executor=None):
         """Read at most three distinct hosts; never race a host's robots delay."""
         selected, hosts = [], set()
         for row in rows:
@@ -158,7 +199,7 @@ class ResearchService:
         def read(item):
             row, task = item
             try:
-                self._market_evidence(SearchResult(**task['result']), emit)
+                self._process_market_page(task, emit)
             except FetchError as exc:
                 self.store.execute("UPDATE job_queue SET status='done',error=? WHERE id=?", (str(exc)[:500], row['id']))
             except Paused:
@@ -176,7 +217,7 @@ class ResearchService:
                                    (json.dumps(task, ensure_ascii=False), row['id']))
             finally:
                 self.store.close()
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix='market-pages') as pool:
+        with (nullcontext(executor) if executor else ThreadPoolExecutor(max_workers=3, thread_name_prefix='market-pages')) as pool:
             # Consume every future even after one failure so no live thread is
             # left writing after the run has been reported as interrupted.
             futures = [pool.submit(read, item) for item in selected]
@@ -227,8 +268,35 @@ class ResearchService:
                         (provider, 'research_request', 0, now()))
                     self._provider_clock[host] = time.monotonic()
                     break
-            if self._cancel.wait(wait):
-                raise Paused('Исследование приостановлено.')
+            self._cancel.wait(min(wait, .1))
+            self._check_cancelled()
+        result = self._provider_request(method, url, **kwargs)
+        if overpass:
+            overpass_elements(result)
+        self._put_cache(key, result)
+        credits = (result.get('costDollars') or {}).get('total', 0)
+        if not isinstance(credits, (int, float)):
+            credits = 0
+        if credits:
+            self.store.execute('UPDATE usage_log SET credits=? WHERE id=?', (credits, usage_id))
+        return result
+
+    def _provider_request(self, method, url, **kwargs):
+        if self._market_deadline is not None:
+            # Give up the wait promptly on cancellation/deadline. A timed-out
+            # transport holds its slot until exit and never writes to SQLite.
+            failure = TransientProviderError('Превышено время ответа источника.')
+            def request():
+                self._market_http_attempt([method, url, kwargs.get('params'), kwargs.get('json'), kwargs.get('data')])
+                return json_http(method, url, **kwargs)
+            try:
+                return _bounded_call(_PROVIDER_HTTP_SLOTS, 'market-provider-http',
+                                     request,
+                                     min(self._market_deadline, time.monotonic() + 30),
+                                     self._check_cancelled, failure, failure)
+            except Paused:
+                cancel_provider_http()
+                raise
         # Provider SDK calls are synchronous. Watch the same cancellation event
         # used by the UI and close the active HTTP pool so a stalled request does
         # not keep the visible search dialog open until its full network timeout.
@@ -250,14 +318,6 @@ class ResearchService:
             watcher_stop.set()
             watcher.join(.2)
         self._check_cancelled()
-        if overpass:
-            overpass_elements(result)
-        self._put_cache(key, result)
-        credits = (result.get('costDollars') or {}).get('total', 0)
-        if not isinstance(credits, (int, float)):
-            credits = 0
-        if credits:
-            self.store.execute('UPDATE usage_log SET credits=? WHERE id=?', (credits, usage_id))
         return result
 
     def _providers(self):
@@ -299,7 +359,7 @@ class ResearchService:
         # Account inspection is credential-specific and must never use the web cache.
         self._checkpoint()
         self._take_request()
-        return json_http(method, url, **kwargs)
+        return self._provider_request(method, url, **kwargs)
 
     def _verify_access(self, name, key):
         saved = self.store.get_setting(f'search.{name}_free_access', {})
@@ -474,7 +534,7 @@ class ResearchService:
             access = self._verify_access(name, provider.key)
             if not access['allowed']:
                 raise ProviderError(access['reason'])
-        start_requests = self._requests
+        start_requests = getattr(self._operation, 'requests', 0)
         self._operation.source_cache = False
         options = {'countries': scope} if name == 'gdelt' and getattr(provider, 'MARKET_NAMES', None) else {}
         for attempt in range(2):
@@ -493,7 +553,8 @@ class ResearchService:
         cached_rss = (name == 'rss' and getattr(provider, 'last_responded', 0)
                       and provider.last_responded == getattr(provider, 'last_cached', 0))
         if results:
-            self._source_responded(name, cached=cached_rss or (self._operation.source_cache and self._requests == start_requests))
+            self._source_responded(name, cached=cached_rss or (self._operation.source_cache
+                                   and getattr(self._operation, 'requests', 0) == start_requests))
         self._unavailable.discard(name)
         self._record_status(name, result_count=len(results))
         # Persist the response before scheduling its pages. Recovery can replay
@@ -575,22 +636,38 @@ class ResearchService:
                     and self.provider_status(name, keys={name: key}).get('retry_until', 0) <= time.time()):
                 try:
                     self._verify_access(name, key)
+                except Paused:
+                    break
                 except ProviderError:
                     # The recorded diagnostic remains available if no other source can run.
                     pass
 
     def research_market(self, countries, emit=lambda message: None, cancel=None, run_id=None):
         countries = self._countries(countries)
-        self._refresh_access(cancel)
         providers = self._providers()
+        # Refresh an eligible expired account in its own search lane. The
+        # request budget and cancellation apply from the first account call.
+        for name in market_source_names():
+            spec = ADAPTERS[name]
+            if name in providers or not spec.keyed or not self.store.get_setting(f'search.{name}_enabled', name == 'firecrawl'):
+                continue
+            key = self.secrets.get(name + '_key')
+            if self._can_refresh_access(name, key):
+                factory = globals().get(spec.factory.__name__, spec.factory)
+                providers[name] = factory(key, self._json)
         if not any(name in market_source_names() for name in providers) and not self._saved_run('market', None, countries):
             raise self.no_sources_error('market')
         tasks = []
         eligible = {name: provider for name, provider in providers.items() if name in market_source_names()}
         if 'rss' in eligible:
-            tasks.append({'phase': 'search', 'provider': 'rss', 'query': '*:market-v3',
-                          'country': countries[0], 'market': True, 'discover': True,
-                          'selected_countries': countries})
+            rss = eligible['rss']
+            if callable(getattr(type(rss), 'market_inputs', None)):
+                tasks.extend(self._market_feed_task(url, input_kind, country, countries, prefix)
+                             for url, input_kind, country, prefix in rss.market_inputs(countries))
+            else:
+                tasks.append({'phase': 'search', 'provider': 'rss', 'query': '*:market-v3',
+                              'country': countries[0], 'market': True, 'discover': True,
+                              'selected_countries': countries})
         if 'procurement' in eligible:
             # This adapter reads a fixed set of configured pages, not a
             # country-specific search endpoint. Parse their actual geography once.
@@ -598,27 +675,33 @@ class ResearchService:
                                                    market=True, selected_countries=countries))
         # Independent source tasks let a newly authorized API join a saved run.
         # Alternate categories/countries rather than exhausting a single country.
-        for category, goods in CATEGORIES.items():
+        for category in CATEGORIES:
             for country in countries:
                 for name in eligible:
                     if name in ('rss', 'procurement'):
                         continue
-                    if name in ('gdelt', 'tavily') and country != countries[0]:
+                    global_search = name in ('gdelt', 'tavily', 'firecrawl', 'jina')
+                    if global_search and country != countries[0]:
                         continue
                     geography = ('(' + ' OR '.join('"' + item + '"' for item in countries) + ')'
-                                 if name == 'tavily' else country)
+                                 if global_search and len(countries) > 1 else country)
                     # Broad discovery searches a category, not the conjunction
                     # of two unrelated products and several report keywords.
                     query = (f'{category} спрос новости' if name == 'gdelt' else
                              f'{category} спрос {geography}')
                     tasks.append({'phase': 'search', 'provider': name, 'query': query,
-                                  'country': '' if name in ('gdelt', 'tavily') else country, 'market': True,
+                                  'country': '' if global_search else country, 'market': True,
                                   'selected_countries': countries})
         emit('Ищем актуальные товары и факты спроса.')
         return self._run('market', None, countries, tasks, eligible, emit, cancel, run_id=run_id)
 
     def resume_market(self, run_id, countries, emit=lambda message: None, cancel=None):
         return self.research_market(countries, emit, cancel, run_id=run_id)
+
+    @staticmethod
+    def _market_feed_task(url, input_kind, country, countries, prefix=''):
+        return {'phase': 'search', 'provider': 'rss', 'query': url, 'country': country, 'market': True,
+                'rss_input': input_kind, 'article_prefix': prefix, 'selected_countries': countries}
 
     def find_companies(self, product_id, countries, emit=lambda message: None, cancel=None, manual_url=None):
         countries = self._countries(countries)
@@ -753,7 +836,7 @@ class ResearchService:
                 # smartphone does not close tablets, audio or wearable devices.
                 for offset in range(0, len(missing), 3):
                     terms = ' OR '.join('"' + good + '"' for good in missing[offset:offset + 3])
-                    scopes = countries if source == 'serper' else ['']
+                    scopes = countries if source in ('serper', 'exa') else ['']
                     for country in scopes:
                         geography = country or '(' + ' OR '.join('"' + item + '"' for item in countries) + ')'
                         self._enqueue(run_id, {'phase': 'search', 'provider': source,
@@ -809,9 +892,18 @@ class ResearchService:
         ai = self._semantic_service('ai.market_review')
         if ai is None:
             return
+        context = (ai.market_transport(self._check_cancelled, self._market_deadline)
+                   if callable(getattr(type(ai), 'market_transport', None)) else nullcontext())
+        with context:
+            self._review_saved_market(ai, countries, emit)
+
+    def _review_saved_market(self, ai, countries, emit):
         try:
             self._review_unknown_products(ai, countries, emit)
+        except Paused:
+            raise
         except (ValueError, RuntimeError) as exc:
+            self._check_cancelled()
             emit(str(exc))
             return
         facts = market_assessment_facts(self.store, countries)
@@ -854,9 +946,12 @@ class ResearchService:
             emit('GigaChat сопоставляет сохранённые факты рынка.')
             try:
                 accepted = ai.review_market([fact for pid in ids for fact in groups[pid]])
+            except Paused:
+                raise
             except (ValueError, RuntimeError) as exc:
-                emit(str(exc))
                 save(False)
+                self._check_cancelled()
+                emit(str(exc))
                 return
             reviews.update((row['product_id'], row) for row in accepted if row['product_id'] in ids)
             save(False)
@@ -873,6 +968,7 @@ class ResearchService:
             WHERE q.run_id=? AND json_extract(q.payload,'$.phase')='market_page'""", (run_id,))
         candidates, seen = [], set()
         for source in sources:
+            self._check_cancelled()
             for item in unresolved_product_candidates(source['text']):
                 identity = (item['name'], item['context'])
                 if identity in seen:
@@ -894,10 +990,116 @@ class ResearchService:
                         'product': item['kind'], 'selected_countries': countries}),
                     emit, prepared_source=source['id'])
 
+    @staticmethod
+    def _market_source_lane(task, providers):
+        if task['phase'] != 'search':
+            return None
+        if task.get('rss_input') or task.get('public_page'):
+            try:
+                return ('site', domain_of(task['query']))
+            except ValueError:
+                return None
+        name = task['provider']
+        if name not in ('rss', 'web') and callable(getattr(providers.get(name), 'request', None)):
+            return ('adapter', name)
+        return None
+
+    def _run_queue_task(self, run_id, product_id, row, providers, emit, blocked):
+        payload = row['_payload']
+        source = payload.get('provider') if payload['phase'] == 'search' else None
+        self._check_cancelled()
+        self.store.execute("UPDATE job_queue SET status='running',error='' WHERE id=?", (row['id'],))
+        try:
+            if ((source and source != 'web' and source not in providers)
+                    or (source == 'web' and not self._web_route(providers))
+                    or (payload.get('public_page') and payload['query'] not in getattr(providers.get(source), 'urls', ()))):
+                self._unavailable.add(source)
+                if not payload.get('public_page'):
+                    blocked.add(source)
+                self.store.execute("UPDATE job_queue SET status='done',error='Пропущено: источник отключён или его бесплатный доступ не подтверждён' WHERE id=?", (row['id'],))
+                return False
+            more = self._handle(run_id, product_id, payload, providers, emit, blocked)
+        except (ProviderError, FetchError) as exc:
+            if payload.get('rss_input'):
+                self._unavailable.add('rss:partial')
+                emit(f"RSS: {payload['query']} — {exc}")
+            elif isinstance(exc, ProviderError) and source and source != 'web':
+                blocked.add(source)
+                self._unavailable.add(source)
+            elif payload.get('public_page'):
+                self._unavailable.add(source)
+            if isinstance(exc, ProviderError) or payload.get('rss_input') or (
+                    payload.get('public_page') and isinstance(exc, TransientFetchError)):
+                payload['retry_on_resume'] = True
+            self.store.execute("UPDATE job_queue SET status='done',error=?,payload=? WHERE id=?",
+                (str(exc)[:500], json.dumps(payload, ensure_ascii=False), row['id']))
+            if not payload.get('rss_input'):
+                emit(f'{source or "Страница"}: {exc}')
+        except Paused:
+            self.store.execute("UPDATE job_queue SET status='pending',payload=? WHERE id=?",
+                               (json.dumps(payload, ensure_ascii=False), row['id']))
+            raise
+        except Exception as exc:
+            if isinstance(exc, sqlite3.Error) or payload['phase'] not in ('company', 'market_page', 'discovery'):
+                raise
+            self.store.execute("UPDATE job_queue SET status='done',error=? WHERE id=?",
+                               (type(exc).__name__ + ': не удалось обработать элемент поиска', row['id']))
+            emit('Не удалось обработать один результат. Продолжаем поиск.')
+        else:
+            payload.pop('retry_on_resume', None)
+            self.store.execute("UPDATE job_queue SET status=?,payload=?,error=? WHERE id=?",
+                ('pending' if more else 'done', json.dumps(payload, ensure_ascii=False),
+                 'Часть RSS-лент недоступна' if payload.get('partial') else '', row['id']))
+            return bool(more)
+        return False
+
+    def _run_source_task(self, *args):
+        try:
+            return self._run_queue_task(*args)
+        finally:
+            self.store.close()
+
+    def _market_pass_diagnostics(self, run_id, rows, started, reason):
+        work = self.store.one("""SELECT
+            COALESCE(SUM(CASE WHEN status='done' AND json_extract(payload,'$.phase')='market_page' THEN 1 ELSE 0 END),0) pages_checked,
+             COALESCE(SUM(CASE WHEN json_extract(payload,'$.phase')='market_page' AND
+                 (error<>'' OR json_extract(payload,'$.page_error') IS NOT NULL) THEN 1 ELSE 0 END),0) page_failures,
+            COALESCE(SUM(json_extract(payload,'$.entries_seen')),0) entries_seen,
+            COALESCE(SUM(json_extract(payload,'$.entries_selected')),0) entries_selected,
+             COALESCE(SUM(CASE WHEN json_extract(payload,'$.phase')='search' AND error<>'' AND
+                 error NOT LIKE 'Перенесено%' AND error<>'Источник исключён из текущего исследования' THEN 1 ELSE 0 END),0) source_failures
+            FROM job_queue WHERE run_id=?""", (run_id,))
+        status = 'plan_complete' if not reason else reason
+        source_ids = sorted({sid for row in rows for sid in row.get('source_ids', ())})
+        domains = set()
+        if source_ids:
+            urls = self.store.query('SELECT url FROM sources WHERE id IN (' + ','.join('?' for _ in source_ids) + ')', source_ids)
+            domains = {domain_of(row['url']) for row in urls}
+        metrics = self._market_metrics
+        details = {**work, **metrics['counts'], 'reason': status, 'logical_requests': self._requests,
+                   'http_attempts': sum(metrics['http'].values()),
+                   'repeated_http_attempts': sum(metrics['http'].values()) - len(metrics['http']),
+                   'first_fact_seconds': metrics['first_fact'], 'ai_tokens': self.store.token_usage() - metrics['tokens'],
+                   'seconds': round(time.monotonic() - started, 3), 'evidence_sources': len(source_ids),
+                   'evidence_publishers': sorted(domains - {''})}
+        if status in ('plan_complete', 'sources_exhausted'):
+            if rows:
+                details['outcome'] = 'confirmed_results'
+            elif work['page_failures'] or work['source_failures']:
+                details['outcome'] = 'insufficient_data' if self._responded else 'sources_unavailable'
+            else:
+                details['outcome'] = 'no_qualifying_facts' if self._responded else 'no_source_data'
+        else:
+            details['outcome'] = status
+        self.store.execute('INSERT INTO job_diagnostics(run_id,provider,message,created_at) VALUES(?,?,?,?)',
+                           (run_id, 'market', json.dumps(details, ensure_ascii=False), now()))
+        return details
+
     def _run(self, kind, product_id, countries, tasks, providers, emit, cancel, run_id=None):
         if not self._lock.acquire(blocking=False):
             raise ProviderError('Предыдущее исследование ещё выполняется.')
         try:
+            started = time.monotonic()
             self._cancel = cancel or threading.Event()
             self._requests = 0
             self._responded = set()
@@ -926,7 +1128,10 @@ class ResearchService:
                             self._enqueue(run_id, task, connection=db)
             self._active_run_id = run_id
             self._active_kind = kind
-            self._market_deadline = time.monotonic() + 300 if kind == 'market' else None
+            self._market_deadline = started + MARKET_PASS_SECONDS if kind == 'market' else None
+            if kind == 'market':
+                self._market_metrics = {'http': Counter(), 'counts': Counter(), 'first_fact': None,
+                                        'started': started, 'tokens': self.store.token_usage()}
             self._responded.update(row['provider'] for row in self.store.query(
                 'SELECT provider FROM job_source_responses WHERE run_id=?', (run_id,)))
             self.store.execute("UPDATE job_runs SET status='running',reason='',message='',updated_at=? WHERE id=?", (now(), run_id))
@@ -941,15 +1146,28 @@ class ResearchService:
                                "AND json_extract(payload,'$.provider')=? AND "
                                "(json_extract(payload,'$.retry_on_resume')=1 OR error='Источник исключён из текущего исследования')",
                                [(run_id, name) for name in providers])
+                if kind == 'market':
+                    db.execute("""UPDATE job_queue SET status='pending',error='' WHERE run_id=? AND status='done'
+                        AND json_extract(payload,'$.phase')='market_page' AND json_extract(payload,'$.retry_on_resume')=1""",
+                               (run_id,))
             original_emit = emit
             def emit(message):
                 self.store.execute('INSERT INTO job_diagnostics(run_id,provider,message,created_at) VALUES(?,?,?,?)',
                                    (run_id, '', str(message)[:2000], now()))
-                original_emit('Исследуем рынок. Ищем востребованные товары.' if kind == 'market' else
+                original_emit(message if kind == 'market' and message.startswith('Сохранены данные рынка:') else
+                               'Исследуем рынок. Ищем востребованные товары.' if kind == 'market' else
                               'Изучаем сайты и собираем контакты.' if any(word in str(message) for word in ('контакт', 'Публикация', 'Проверены ссылки')) else
                               'Ищем компании, которым может подойти товар.')
             for task in tasks:
                 self._enqueue(run_id, task)
+            feed_plan = kind == 'market' and any(task.get('rss_input') for task in tasks)
+            if feed_plan:
+                # The old aggregate plan is replaced by per-feed jobs. A saved
+                # list, if present, still gets screened and drained below.
+                self.store.execute("""UPDATE job_queue SET status='done',error='Перенесено в задания отдельных лент'
+                    WHERE run_id=? AND status='pending' AND json_extract(payload,'$.phase')='search'
+                    AND json_extract(payload,'$.provider')='rss' AND json_extract(payload,'$.rss_input') IS NULL
+                    AND json_extract(payload,'$.rss_remaining') IS NULL""", (run_id,))
             if kind == 'companies':
                 # Upgrade preliminary cards saved by 1.4.9 only when the user
                 # explicitly starts or resumes a company search.
@@ -965,6 +1183,9 @@ class ResearchService:
             pending, loaded_id = [], 0
             attempted_fit = set()
             fit_unavailable = ''
+            source_pool = ThreadPoolExecutor(max_workers=MARKET_SOURCE_WORKERS, thread_name_prefix='market-sources') if kind == 'market' else None
+            page_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='market-pages') if source_pool else None
+            active_sources = {}
             def defer_fit(message):
                 nonlocal fit_unavailable
                 fit_unavailable = message
@@ -972,9 +1193,14 @@ class ResearchService:
             try:
                 while True:
                     self._checkpoint()
+                    for future, (row, _) in list(active_sources.items()):
+                        if future.done():
+                            del active_sources[future]
+                            if future.result():
+                                pending.append(row)
                     # Keep active work in memory and fetch newly enqueued IDs.
                     incoming = self.store.query("SELECT * FROM job_queue WHERE run_id=? AND status='pending' AND id>? ORDER BY id", (run_id, loaded_id))
-                    if not pending and not incoming:
+                    if not pending and not incoming and not active_sources:
                         # An update to company evidence can reopen an older ID.
                         saved = self.store.query("""SELECT q.*, f.fit_key AS _fit_version
                             FROM job_queue q LEFT JOIN company_fit f ON f.product_id=?
@@ -986,12 +1212,15 @@ class ResearchService:
                         row['_payload'] = json.loads(row['payload'])
                         if row['_payload'].get('phase') == 'market_page':
                             result = row['_payload']['result']
-                            row['_market_kinds'] = set(product_candidates(
+                            kinds = result.get('metadata', {}).get('screened_kinds')
+                            row['_market_kinds'] = set(kinds if kinds is not None else product_candidates(
                                 result.get('title', '') + ' ' + result.get('snippet', '')))
+                        if source_pool:
+                            row['_lane'] = self._market_source_lane(row['_payload'], providers)
                         loaded_id = max(loaded_id, row['id'])
                     pending.extend(incoming)
                     priority = {'buyer_profile': 0, 'company': 1, 'market_page': 1, 'fit_review': 3}
-                    pending.sort(key=lambda row: (4 if row['_payload'].get('rss_remaining') else
+                    pending.sort(key=lambda row: (4 if row['_payload'].get('rss_remaining') or row['_payload'].get('cursor') else
                         priority.get(row['_payload']['phase'], 2),
                         not bool(row.get('_market_kinds', set()) - inspected_kinds), row['id']))
                     # Retire unavailable source work in this research. Failed tasks
@@ -1003,7 +1232,18 @@ class ResearchService:
                                            [(row['id'],) for row in retired])
                     rows = [row for row in pending if row['_payload'].get('provider') not in blocked]
                     pending = rows
+                    if source_pool:
+                        busy = {lane for _, lane in active_sources.values()}
+                        pages_ready = [row for row in rows if row['_payload']['phase'] == 'market_page']
+                        can_produce = len(active_sources) < MARKET_SOURCE_WORKERS and len(pages_ready) < RSS_PAGE_BATCH
+                        rows = [row for row in rows if (
+                            (row['_lane'] is None or (can_produce and row['_lane'] not in busy)) and
+                            (row['_payload']['phase'] != 'market_page' or
+                             ('site', domain_of(row['_payload']['result']['url'])) not in busy))]
                     if not rows:
+                        if active_sources:
+                            wait(active_sources, timeout=.1, return_when=FIRST_COMPLETED)
+                            continue
                         if retired:
                             continue
                         if kind == 'market' and self._market_followups(run_id, countries, providers, blocked):
@@ -1040,7 +1280,7 @@ class ResearchService:
                         pending = [row for row in pending if row['id'] not in attempted_ids]
                         continue
                     if payload.get('phase') == 'market_page':
-                        completed = self._market_page_batch(run_id, rows, emit)
+                        completed = self._market_page_batch(run_id, rows, emit, executor=page_pool)
                         if completed:
                             for row in rows:
                                 if row['id'] in completed:
@@ -1052,68 +1292,32 @@ class ResearchService:
                         self._attempted_sources.add(payload.get('provider'))
                         source = payload.get('provider')
                         search_turns[source] = search_turns.get(source, 0) + 1
-                    self.store.execute("UPDATE job_queue SET status='running',error='' WHERE id=?", (todo['id'],))
-                    try:
-                        source = payload.get('provider') if payload.get('phase') == 'search' else None
-                        if ((source and source != 'web' and source not in providers)
-                                or (source == 'web' and not self._web_route(providers))
-                                or (payload.get('public_page') and payload['query'] not in getattr(providers.get(source), 'urls', ()))):
-                            self._unavailable.add(source)
-                            if not payload.get('public_page'):
-                                blocked.add(source)
-                            self.store.execute("UPDATE job_queue SET status='done',error='Пропущено: источник отключён или его бесплатный доступ не подтверждён' WHERE id=?", (todo['id'],))
-                            continue
-                        more = self._handle(run_id, product_id, payload, providers, emit, blocked)
-                    except ProviderError as exc:
-                        source = payload.get('provider')
-                        if source and source != 'web':
-                            blocked.add(source)
-                            self._unavailable.add(source)
-                        payload['failures'] = int(payload.get('failures', 0)) + 1
-                        payload['retry_on_resume'] = True
-                        self.store.execute("UPDATE job_queue SET status='done',error=?,payload=? WHERE id=?",
-                            (str(exc)[:500], json.dumps(payload, ensure_ascii=False), todo['id']))
-                        emit(f'{source or "Источник"}: {exc}')
-                    except FetchError as exc:
-                        if payload.get('public_page'):
-                            self._unavailable.add(payload['provider'])
-                            if isinstance(exc, TransientFetchError):
-                                payload['retry_on_resume'] = True
-                        self.store.execute("UPDATE job_queue SET status='done',error=?,payload=? WHERE id=?",
-                                           (str(exc)[:500], json.dumps(payload, ensure_ascii=False), todo['id']))
-                        emit('Страница недоступна: ' + str(exc))
-                    except Paused:
-                        self.store.execute("UPDATE job_queue SET status='pending',payload=? WHERE id=?", (json.dumps(payload, ensure_ascii=False), todo['id']))
-                        raise
-                    except Exception as exc:
-                        if (isinstance(exc, sqlite3.Error)
-                                or payload.get('phase') not in ('company', 'market_page', 'discovery')):
-                            raise
-                        # Isolate unexpected company/page parsing failures to
-                        # this item. Scheduling failures must remain resumable;
-                        # database failures must remain fatal.
-                        self.store.execute("UPDATE job_queue SET status='done',error=? WHERE id=?",
-                                           (type(exc).__name__ + ': не удалось обработать элемент поиска', todo['id']))
-                        emit('Не удалось обработать один результат. Продолжаем поиск.')
-                    else:
-                        payload.pop('retry_on_resume', None)
-                        self.store.execute("UPDATE job_queue SET status=?,payload=?,error=? WHERE id=?",
-                            ('pending' if more else 'done', json.dumps(payload, ensure_ascii=False),
-                             'Часть RSS-лент недоступна' if payload.get('partial') else '', todo['id']))
-                        if more:
-                            pending.append(todo)
+                    args = (run_id, product_id, todo, providers, emit, blocked)
+                    if lane := todo.get('_lane'):
+                        active_sources[source_pool.submit(self._run_source_task, *args)] = (todo, lane)
+                    elif self._run_queue_task(*args):
+                        pending.append(todo)
             except Paused as exc:
-                status, reason = 'interrupted', ('pass_limit' if isinstance(exc, MarketPassLimit)
+                status, reason = 'interrupted', (exc.reason if isinstance(exc, MarketPassLimit)
                                                  else 'user' if self._cancel.is_set() else 'interrupted')
-                self.store.execute("UPDATE job_queue SET status='pending' WHERE run_id=? AND status='running'", (run_id,))
                 emit(str(exc))
             except BaseException as exc:
+                if source_pool:
+                    self._cancel.set()
+                    source_pool.shutdown(cancel_futures=True)
                 self.store.execute("UPDATE job_queue SET status='pending' WHERE run_id=? AND status='running'", (run_id,))
                 self.store.execute('INSERT INTO job_diagnostics(run_id,provider,message,created_at) VALUES(?,?,?,?)',
                                    (run_id, '', type(exc).__name__ + ': непредвиденная ошибка; работа сохранена.', now()))
                 self.store.execute("UPDATE job_runs SET status='failed',reason='error',message='Работа прервана. Прогресс сохранён.',updated_at=? WHERE id=?", (now(), run_id))
                 raise
-            count = len(market_ranking(self.store, countries)['rows']) if product_id is None else len(visible_companies(self.store, product_id, ready_only=True))
+            finally:
+                if source_pool:
+                    source_pool.shutdown(cancel_futures=True)
+                    page_pool.shutdown(cancel_futures=True)
+            if status == 'interrupted':
+                self.store.execute("UPDATE job_queue SET status='pending' WHERE run_id=? AND status='running'", (run_id,))
+            market_rows = market_ranking(self.store, countries)['rows'] if kind == 'market' else []
+            count = len(market_rows) if kind == 'market' else len(visible_companies(self.store, product_id, ready_only=True))
             fit_pending = self.store.one("""SELECT COUNT(*) AS n FROM job_queue WHERE run_id=? AND status='pending'
                 AND json_extract(payload,'$.phase')='fit_review'""", (run_id,))['n']
             if status == 'complete' and fit_pending:
@@ -1134,13 +1338,25 @@ class ResearchService:
                         'fit_pending': fit_pending,
                         'billing_blocked_sources': self.billing_blocked_sources()}
             if kind == 'market':
-                response.update(market_summary(self.store, run_id, countries, status, count=count))
+                diagnostic = self._market_pass_diagnostics(run_id, market_rows, started, reason)
+                response.update(market_summary(self.store, run_id, countries, status, count=count,
+                                               reason=reason, outcome=diagnostic['outcome']))
+                response['diagnostic'] = diagnostic
+                if feed_plan:
+                    if 'rss' in self._responded:
+                        self._record_status('rss', result_count=diagnostic['entries_seen'] or 1)
+                    elif diagnostic['source_failures']:
+                        self._record_status('rss', ProviderError('Ленты и региональные публикации не предоставили данные.'))
+                    elif status == 'complete':
+                        self._record_status('rss', result_count=0)
             self.store.execute('UPDATE job_runs SET status=?,reason=?,message=?,updated_at=? WHERE id=?',
                                (response['status'], reason, response['message'], now(), run_id))
             return response
         finally:
             self._active_run_id = None
+            self._active_kind = None
             self._market_deadline = None
+            self._market_metrics = None
             self._lock.release()
 
     def _source_responded(self, name, *, cached=False):
@@ -1209,13 +1425,8 @@ class ResearchService:
         identity = payload if phase != 'company' else (payload.get('result', {}).get('metadata', {}).get('source_url') or payload.get('result', {}).get('url'))
         if phase == 'market_page':
             result = payload['result']
-            parsed = urlsplit(result['url'])
-            query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
-                     if not key.casefold().startswith('utm_') and key.casefold() not in ('fbclid', 'gclid', 'yclid')]
-            canonical = urlunsplit((parsed.scheme.casefold(), parsed.netloc.casefold(), parsed.path,
-                                   urlencode(query), ''))
             scope = result.get('metadata', {}).get('selected_countries')
-            identity = [canonical, sorted(set(scope)) if scope else
+            identity = [_market_url(result['url']), sorted(set(scope)) if scope else
                         '' if result.get('metadata', {}).get('provider') == 'gdelt' else result.get('country', '')]
         task_key = phase + ':' + _key('', identity)
         execute = connection.execute if connection is not None else self.store.execute
@@ -1286,10 +1497,16 @@ class ResearchService:
                 provider = providers.get(task['provider'])
                 if provider is None:
                     raise ProviderError('Источник отключён в настройках; подключите его для продолжения.')
+                if task.get('rss_input'):
+                    return self._market_input(run_id, provider, task, emit)
                 emit(f'{task["country"]}: запрос к {task["provider"]}…')
                 if task.get('discover') and task['provider'] == 'rss':
                     if 'rss_remaining' not in task:
                         task['rss_remaining'] = self._discover_market_rss(provider, task, emit)
+                    elif callable(getattr(type(provider), 'market_inputs', None)) and not task.get('rescreened'):
+                        saved = [SearchResult(**item) for item in task['rss_remaining']]
+                        task['rss_remaining'] = [item.to_dict() for item in self._screen_feed(saved, task['selected_countries'], '')]
+                        task['rescreened'] = True
                     results = [SearchResult(**item) for item in task['rss_remaining'][:RSS_PAGE_BATCH]]
                 elif task.get('public_page'):
                     self._operation.source_cache = False
@@ -1311,12 +1528,19 @@ class ResearchService:
                 if not result.url.startswith(('https://', 'http://')):
                     continue
                 if task.get('market'):
+                    try:
+                        validate_url(result.url)
+                    except FetchError:
+                        continue
+                    if not self._market_candidate(result):
+                        self._market_count('search_hits_screened')
+                        continue
                     if task.get('selected_countries'):
                         result.metadata = {**result.metadata, 'selected_countries': task['selected_countries']}
                     if task['provider'] == 'comtrade':
                         self._market_evidence(result, emit)
                     else:
-                        self._enqueue(run_id, {'phase': 'market_page', 'result': result.to_dict(), 'category': task['query']})
+                        self._enqueue(run_id, {'phase': 'market_page', 'result': result.to_dict()})
                 else:
                     if result.metadata.get('provider') in ('gdelt', 'rss', 'mediawiki', 'catalog', 'procurement'):
                         self._enqueue(run_id, {'phase': 'discovery', 'url': result.url,
@@ -1330,7 +1554,7 @@ class ResearchService:
                     task['rss_remaining'] = remaining
                     return True
         elif task['phase'] == 'market_page':
-            self._market_evidence(SearchResult(**task['result']), emit)
+            self._process_market_page(task, emit)
         elif task['phase'] == 'company':
             result = SearchResult(**task['result'])
             # One site needs one crawl even when found by several country
@@ -1402,11 +1626,89 @@ class ResearchService:
             result.metadata.setdefault('provider', 'rss')
         return [row.to_dict() for row in results]
 
+    def _screen_feed(self, entries, countries, local_country):
+        """Reduce broad feeds before I/O; market geography is still validated from evidence."""
+        as_of = datetime.now(timezone.utc)
+        regional = re.compile('|'.join(COUNTRY_PATTERNS[country] for country in countries), re.I)
+        shortlisted = {}
+        for result in entries:
+            self._check_cancelled()
+            try:
+                url = _market_url(validate_url(result.url))
+            except FetchError:
+                continue
+            if url in shortlisted:
+                continue
+            stamp = normalize_search_date(result.published_at, as_of)
+            if not market_publication_possible(stamp, as_of):
+                continue
+            summary = ' '.join((result.title + ' ' + result.snippet).split())
+            scope = bool(regional.search(summary))
+            market_hint = bool(SIGNAL.search(summary) or TRANSACTION.search(summary) or MARKET_HINT.search(summary))
+            syndicated = result.metadata.get('syndicated_text', '')
+            if syndicated and not (scope and market_hint):
+                scope |= bool(regional.search(syndicated))
+                market_hint |= bool(SIGNAL.search(syndicated) or TRANSACTION.search(syndicated) or MARKET_HINT.search(syndicated))
+            if not market_hint and not (scope or local_country):
+                continue
+            if not scope and country_from(summary) not in ('', *countries):
+                continue
+            kinds = product_candidates(summary)
+            if not (market_hint and (kinds or scope or local_country) or (kinds and (scope or local_country))):
+                continue
+            result.url, result.published_at = url, stamp
+            result.metadata.update(provider='rss', screened_kinds=kinds, selected_countries=countries)
+            weight = (scope, bool(local_country), market_hint, bool(kinds), stamp)
+            shortlisted[url] = (weight, result)
+        return [result for _, result in sorted(shortlisted.values(), key=lambda row: row[0], reverse=True)]
+
+    def _market_input(self, run_id, provider, task, emit):
+        url, kind, country = task['query'], task['rss_input'], task['country']
+        countries = task['selected_countries']
+        if kind == 'seed':
+            document = provider.fetch(url)
+            feeds = discover_feed_links(document['text'], document['url'], limit=None)
+            for feed in feeds:
+                self._enqueue(run_id, self._market_feed_task(feed, 'feed', country, countries))
+            return False
+
+        # The cursor refers to an immutable shortlist. If it expires while a
+        # run is paused, starting at zero is safe because page IDs are durable.
+        key = _key('market-feed:v1:', [run_id, url, kind, country])
+        snapshot = self._cache(key)
+        if snapshot is None:
+            task.pop('cursor', None)
+            document = provider.fetch(url)
+            entries = provider.market_entries(document, kind, task['article_prefix'], country)
+            if entries:
+                self._source_responded('rss', cached=bool(document.get('cached')))
+            results = [item.to_dict() for item in self._screen_feed(entries, countries, country)]
+            snapshot = {'entries_seen': len(entries), 'results': results}
+            self._put_cache(key, snapshot, ttl=7 * 86400)
+            emit(f'{url}: просмотрено публикаций — {len(entries)}, отобрано для анализа — {len(results)}.')
+        else:
+            self._market_count('feed_snapshot_hits')
+        results = snapshot['results']
+        task.update(entries_seen=snapshot['entries_seen'], entries_selected=len(results))
+        offset = task.get('cursor', 0)
+        batch = results[offset:offset + MARKET_FEED_BATCH]
+        with self.store.db as db:
+            for item in batch:
+                self._check_cancelled()
+                self._enqueue(run_id, {'phase': 'market_page', 'result': item}, connection=db)
+        offset += len(batch)
+        if offset < len(results):
+            task['cursor'] = offset
+            return True
+        task.pop('cursor', None)
+        return False
+
     def _document(self, url, source='rss'):
         url = validate_url(url)
         key = _key('document:v2:', url)
         cached = None if self._force_refresh else self._cache(key)
         if cached is not None:
+            self._market_count('document_cache_hits')
             if cached.get('error'):
                 raise FetchError(cached['error'])
             self._operation.source_cache = True
@@ -1427,9 +1729,17 @@ class ResearchService:
 
     def _page(self, url, country):
         url = validate_url(url)
-        key = _key('page:v14:', [url, country])
+        market = getattr(self, '_active_kind', None) == 'market'
+        page_key = _key('page:v14:', [url, country])
+        key = _key('market-page:v1:', _market_url(url)) if market else page_key
         cached = None if self._force_refresh else self._cache(key)
+        if cached is None and market and not self._force_refresh:
+            previous = self._cache(page_key)
+            if previous and 'market_text' in previous:
+                cached = previous
         if cached is not None:
+            if market:
+                self._market_count('page_cache_hits')
             if cached.get('error'):
                 raise FetchError(cached['error'])
             self._operation.source_cache = True
@@ -1437,84 +1747,108 @@ class ResearchService:
         self._checkpoint()
         self._take_request()
         try:
-            raw = self.fetcher.fetch(url)
-            page = parse_page(raw.text, raw.url, country)
-            page['market_text'] = article_text(raw.text)
-            page['external_links'] = external_links(raw.text, raw.url)
-            page['source_id'] = self.store.put_source(raw.url, page['title'], page['text'])
+            raw = self.fetcher.fetch(_market_url(url) if market else url)
+            if market:
+                page = parse_market_page(raw.text, raw.url)
+            else:
+                page = parse_page(raw.text, raw.url, country)
+                page['market_text'] = article_text(raw.text)
+                page['external_links'] = external_links(raw.text, raw.url)
+                page['source_id'] = self.store.put_source(raw.url, page['title'], page['text'])
         except FetchError as exc:
             if not isinstance(exc, TransientFetchError):
                 self._put_cache(key, {'error': str(exc)}, ttl=3600)
             raise
         self._put_cache(key, page, ttl=86400)
+        if market and url != page['url']:
+            self._put_cache(_key('market-page:v1:', _market_url(page['url'])), page, ttl=86400)
         return page
+
+    def _process_market_page(self, task, emit):
+        result = SearchResult(**task['result'])
+        task.pop('page_error', None)
+        task.pop('retry_on_resume', None)
+        self._market_evidence(result, emit)
+        if error := result.metadata.pop('market_page_error', ''):
+            task['page_error'] = error
+            if result.metadata.pop('market_page_transient', False):
+                task['retry_on_resume'] = True
+        task['result'] = result.to_dict()
 
     def _market_evidence(self, result, emit, *, prepared_source=None):
         text = result.title + '. ' + result.snippet
         source_id = prepared_source
+        url = result.url
         structured_names = []
         if not self._market_candidate(result):
             return
         as_of = datetime.now(timezone.utc)
         published_at = normalize_search_date(result.published_at, as_of)
-        if not result.metadata.get('official_statistics') and not source_id:
+        syndicated = result.metadata.get('syndicated_text') if published_at else None
+        if syndicated and not source_id:
+            self._market_count('syndicated_pages')
+            text = result.title + '.\n' + syndicated
+        elif not result.metadata.get('official_statistics') and not source_id:
             try:
                 page = self._page(result.url, result.country)
                 published_at = normalize_search_date(page.get('published_at'), as_of) or published_at
                 if not market_publication_possible(published_at, as_of):
                     return
-                text = result.title + '. ' + (page.get('market_text') or result.snippet)
+                text = result.title + '.\n' + (page.get('market_text') or result.snippet)
                 structured_names = [record['name'] for record in page.get('products', ())]
-                # Market validation must use the same article-only evidence as
-                # extraction. Site menus mention unrelated countries/products.
-                source_id = self.store.put_source(page.get('url', result.url), result.title, text, published_at)
-                result.metadata['market_source_id'] = source_id
-            except FetchError:
-                pass
+                url = page.get('url', result.url)
+            except FetchError as exc:
+                result.metadata['market_page_error'] = str(exc)[:500]
+                result.metadata['market_page_transient'] = isinstance(exc, TransientFetchError)
+        self._check_cancelled()
+        selected = result.metadata.get('selected_countries')
         candidates = product_candidates(text, structured_names=structured_names)
-        if not source_id and any(extract_observations(item['name'], text, result.country, published_at, title=result.title)
-                                 for item in unresolved_product_candidates(text)):
-            source_id = self.store.put_source(result.url, result.title, text[:100000], published_at)
-            result.metadata['market_source_id'] = source_id
         structured_product = result.metadata.get('product')
         if structured_product and matches_product(normalize_product(structured_product), text):
             candidates = [normalize_product(structured_product)]
-        if not candidates:
-            return
+        saved = []
         for product in candidates:
+            self._check_cancelled()
             observations = extract_observations(product, text, result.country, published_at, result.metadata,
                                                 title=result.title)
             observations.extend(market_declines(product, text, published_at, title=result.title))
-            selected = result.metadata.get('selected_countries')
             if selected:
                 observations = [item for item in observations if item['country'] in selected]
             if not observations:
                 continue
             if not source_id:
-                source_id = self.store.put_source(result.url, result.title, text[:100000], published_at)
-            elif published_at:
+                source_id = self.store.put_source(url, result.title, text[:100000], published_at)
+            result.metadata['market_source_id'] = source_id
+            if prepared_source and published_at:
                 self.store.execute("UPDATE sources SET published_at=? WHERE id=? AND published_at=''", (published_at, source_id))
             normalized = normalize_product(product)
             row = self.store.ensure_generic_product(product, normalized)
-            for item in observations:
-                self.store.execute('''INSERT OR IGNORE INTO market_observations
-                    (product_id,source_id,metric,value,unit,period,country,published_at,excerpt,measured,event_key,created_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''', (row['id'], source_id, item['metric'], item['value'], item['unit'],
-                    item['period'], item['country'], item['published_at'], item['excerpt'], int(item['measured']), item['event_key'], now()))
-                observation = self.store.one('SELECT id FROM market_observations WHERE product_id=? AND event_key=?',
-                                             (row['id'], item['event_key']))
-                self.store.execute('''INSERT OR IGNORE INTO market_observation_sources
-                    (observation_id,source_id,excerpt,published_at) VALUES(?,?,?,?)''',
-                    (observation['id'], source_id, item['excerpt'], item['published_at']))
-                if item['metric'] == 'demand_decline':
-                    continue
-                description = measurement_basis(item) if item['measured'] else 'Публичный сигнал: ' + item['excerpt']
-                # Keep source links for the existing source dialog; score no longer ranks demand.
-                self.store.execute('''INSERT OR IGNORE INTO market_signals
-                    (product_id,source_id,country,kind,description,score,created_at) VALUES(?,?,?,?,?,?,?)''',
-                    (row['id'], source_id, item['country'], 'measured_' + item['metric'] if item['measured'] else 'indirect_publication',
-                     description[:1000], 0, now()))
-        emit('Сохранены данные рынка: ' + ', '.join(candidates[:6]) + '.')
+            saved.append(product)
+            inserted = 0
+            with self.store.db as db:
+                for item in observations:
+                    inserted += db.execute('''INSERT OR IGNORE INTO market_observations
+                        (product_id,source_id,metric,value,unit,period,country,published_at,excerpt,measured,event_key,created_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''', (row['id'], source_id, item['metric'], item['value'], item['unit'],
+                        item['period'], item['country'], item['published_at'], item['excerpt'], int(item['measured']), item['event_key'], now())).rowcount
+                    db.execute('''INSERT OR IGNORE INTO market_observation_sources
+                        (observation_id,source_id,excerpt,published_at)
+                        SELECT id,?,?,? FROM market_observations WHERE product_id=? AND event_key=?''',
+                        (source_id, item['excerpt'], item['published_at'], row['id'], item['event_key']))
+                    if item['metric'] == 'demand_decline':
+                        continue
+                    description = measurement_basis(item) if item['measured'] else 'Публичный сигнал: ' + item['excerpt']
+                    db.execute('''INSERT OR IGNORE INTO market_signals
+                        (product_id,source_id,country,kind,description,score,created_at) VALUES(?,?,?,?,?,?,?)''',
+                        (row['id'], source_id, item['country'], 'measured_' + item['metric'] if item['measured'] else 'indirect_publication',
+                         description[:1000], 0, now()))
+            self._market_confirmed(inserted)
+        if not source_id and any(not selected or fact['country'] in selected
+                for item in unresolved_product_candidates(text)
+                for fact in extract_observations(item['name'], text, result.country, published_at, title=result.title)):
+            result.metadata['market_source_id'] = self.store.put_source(url, result.title, text[:100000], published_at)
+        if saved:
+            emit('Сохранены данные рынка: ' + ', '.join(saved[:6]) + '.')
 
     @staticmethod
     def _market_candidate(result):
@@ -1523,7 +1857,8 @@ class ResearchService:
             return False
         summary = result.title + ' ' + result.snippet
         return bool(result.metadata.get('official_statistics') or result.metadata.get('provider') in ('rss', 'gdelt')
-                    or product_candidates(summary) or SIGNAL.search(summary))
+                    or SIGNAL.search(summary) or TRANSACTION.search(summary) or MARKET_HINT.search(summary)
+                    or product_candidates(summary))
 
     def market_ranking(self, countries, limit=10):
         return market_ranking(self.store, countries, limit, assessment=True)

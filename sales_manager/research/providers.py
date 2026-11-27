@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from dataclasses import asdict, dataclass, field
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import httpx
 
@@ -521,6 +521,22 @@ class RSSProvider:
     # homepage or an old announcement alone is not evidence that RSS works.
     REGIONAL_DISCOVERY = {'Казахстан': ('https://www.inform.kz/',),
                           'Беларусь': ('https://interfax.by/',)}
+    MARKET_FEEDS = {
+        'Молдова': ('https://www.moldpres.md/config/rss.php?lang=rus', 'https://agroexpert.md/rus/feed/'),
+    }
+    # Public editorial indexes with article URLs on the same site. These sites
+    # publish fresh material but do not advertise a usable Russian RSS feed.
+    MARKET_INDEXES = {
+        'Молдова': (
+            ('https://agroexpert.md/rus/v-moldove/', r'/rus/v-moldove/[^/]+/?'),
+            ('https://agroexpert.md/rus/tseny-i-trendy/', r'/rus/tseny-i-trendy/[^/]+/?'),
+        ),
+        'Туркменистан': (
+            ('https://business.com.tm/ru/post/a/index?Post_sort=date_added.desc&path=novosti%2Fbirja', r'/ru/post/\d+/[^/]+/?'),
+            ('https://turkmenistan.gov.tm/ru/razdel/ekonomika', r'/ru/post/\d+/[^/]+/?'),
+            ('https://oilgas.gov.tm/ru/posts/search?' + urlencode({'q': 'ГТСБТ'}), r'/ru/posts/habarlar/\d+/[^/]+/?'),
+        ),
+    }
     PREVIOUS_DEFAULT_URLS = ['https://www.retail.ru/rss/news/',
                              'https://www.retail.ru/rss/tovar_na_polku/']
 
@@ -542,6 +558,45 @@ class RSSProvider:
         self.last_response_cached = False
         self.last_attempted = 0
         self._items = None
+
+    def market_inputs(self, countries):
+        if self._use_regional_discovery:
+            for country in countries:
+                for url in self.MARKET_FEEDS.get(country, ()):
+                    yield url, 'feed', country, ''
+                for url, prefix in self.MARKET_INDEXES.get(country, ()):
+                    yield url, 'index', country, prefix
+                for url in self.REGIONAL_DISCOVERY.get(country, ()):
+                    yield url, 'seed', country, ''
+        for url in dict.fromkeys(self.urls):
+            yield url, 'feed', '', ''
+
+    @staticmethod
+    def market_entries(document, kind, prefix, country):
+        from .extraction import parse_feed
+        if kind == 'feed':
+            return parse_feed(document['text'], document['url'], country, include_full_text=True)
+
+        from bs4 import BeautifulSoup
+        origin = urlsplit(document['url'])
+        results = {}
+        for link in BeautifulSoup(document['text'], 'html.parser').find_all('a', href=True):
+            title = ' '.join(link.get_text(' ', strip=True).split())
+            if len(title) < 20:
+                continue
+            try:
+                url = urljoin(document['url'], link['href'])
+                target = urlsplit(url)
+            except ValueError:
+                continue
+            if (target.netloc != origin.netloc or target.scheme != origin.scheme or
+                    not re.fullmatch(prefix, target.path)):
+                continue
+            previous = results.get(url)
+            if previous is None or len(previous.title) < min(len(title), 300):
+                results[url] = SearchResult(url, title[:300], country=country, metadata={
+                    'provider': 'rss', 'feed_url': document['url'], 'source_type': 'industry_publication'})
+        return list(results.values())
 
     def _load_items(self):
         """Read each configured feed once during a research pass, including failures."""

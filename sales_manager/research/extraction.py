@@ -56,7 +56,7 @@ def domain_of(url):
 
 def discover_feed_links(html, page_url, limit=3):
     """Extract explicitly advertised same-host RSS/Atom links from a public page."""
-    if limit <= 0:
+    if limit is not None and limit <= 0:
         return []
     origin = urlsplit(page_url)
     if origin.scheme != 'https' or not origin.hostname:
@@ -80,7 +80,7 @@ def discover_feed_links(html, page_url, limit=3):
                 or target.password or target.fragment or url in found):
             continue
         found.append(url)
-        if len(found) >= limit:
+        if limit is not None and len(found) >= limit:
             break
     return found
 
@@ -133,7 +133,7 @@ def phones_in(text, country):
     return phones
 
 
-def parse_feed(xml, url, country=''):
+def parse_feed(xml, url, country='', *, include_full_text=False):
     """Parse bounded RSS/Atom without network entities or DTD expansion."""
     from xml.etree import ElementTree as ET
     from email.utils import parsedate_to_datetime
@@ -167,15 +167,23 @@ def parse_feed(xml, url, country=''):
                          if el.get('href', '').strip().startswith(('https://', 'http://'))), '')
         if not link.startswith(('https://', 'http://')):
             continue
-        snippet = BeautifulSoup(value('description') or value('summary') or value('content'), 'html.parser').get_text(' ', strip=True)
+        summary = value('description') or value('summary')
+        snippet = BeautifulSoup(summary or value('content'), 'html.parser').get_text(' ', strip=True)
+        metadata = {'provider': 'rss', 'feed_url': url}
+        if include_full_text:
+            encoded = value('encoded') or value('content')
+            if encoded and encoded != summary:
+                from .market import article_text
+                text = article_text(encoded)
+                if text and (not summary or len(text) > len(snippet)) and len(text) < 100000 and not text.endswith(('…', '...', '[…]', '[...]')):
+                    metadata['syndicated_text'] = text
         published = value('pubDate') or value('published') or value('updated') or value('date')
         if published:
             try:
                 published = parsedate_to_datetime(published).isoformat()
             except (ValueError, TypeError, OverflowError):
                 pass
-        output.append(SearchResult(link, value('title')[:300], snippet[:5000], country,
-            published, {'provider': 'rss', 'feed_url': url}))
+        output.append(SearchResult(link, value('title')[:300], snippet[:5000], country, published, metadata))
     return output
 
 
@@ -640,6 +648,28 @@ def _branch_blocks(soup, site_domain, country):
                          'urls': [], 'types': []})
         block.decompose()
     return branches
+
+
+def parse_market_page(html, url):
+    from .market import article_body
+    soup = BeautifulSoup(html, 'html.parser')
+    records = _structured_records(soup)
+    products = _page_products(soup, records)
+    heading = soup.find('h1') or soup.title
+    title = heading.get_text(' ', strip=True)[:300] if heading else ''
+    date = (soup.find('meta', attrs={'property': 'article:published_time'}) or
+            soup.find(attrs={'itemprop': 'datePublished'}) or
+            soup.find('time', attrs={'itemprop': 'dateCreated', 'datetime': True}))
+    if date is None and domain_of(url) == 'oilgas.gov.tm':
+        date = soup.select_one('.og-single-article-meta-row .og-side-meta')
+    published = (date.get('content') or date.get('datetime') or date.get_text(' ', strip=True)) if date else ''
+    if not published:
+        published = next((entry['datePublished'] for entry, _ in records
+                          if isinstance(entry.get('datePublished'), str) and
+                          {'Article', 'NewsArticle', 'BlogPosting'}.intersection(_schema_types(entry))), '')
+    text = article_body(soup)
+    return {'url': url, 'title': title, 'text': text, 'market_text': text, 'products': products,
+            'published_at': published}
 
 
 def parse_page(html, url, country=''):

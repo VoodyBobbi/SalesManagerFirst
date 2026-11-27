@@ -6,6 +6,7 @@ import ssl
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from functools import lru_cache
@@ -86,6 +87,7 @@ class ReviewAwaitingReconciliation(RuntimeError):
 
 POSSIBLY_CHARGED = (PossiblyChargedError, httpx.ReadTimeout, httpx.ReadError,
                     httpx.WriteTimeout, httpx.WriteError, httpx.RemoteProtocolError)
+_MARKET_HTTP_SLOTS = threading.BoundedSemaphore(2)
 
 
 # Numerical claims must be grounded in source text, never in URL identifiers,
@@ -459,6 +461,15 @@ class AIService:
         self._lock = threading.RLock()
         self._reserved_tokens = 0
         self._review_request = (), False
+        self._market_transport = threading.local()
+
+    @contextmanager
+    def market_transport(self, checkpoint, deadline):
+        self._market_transport.guard = checkpoint, deadline
+        try:
+            yield
+        finally:
+            del self._market_transport.guard
 
     def _http(self):
         if self._client is None:
@@ -481,9 +492,50 @@ class AIService:
             context.load_verify_locations(cafile=str(Path(__file__).parent / 'certs' / 'russian_trusted_root_ca.pem'))
         return context
 
+    def _send_once(self, method, url, **kwargs):
+        client = self._http()
+        guard = getattr(self._market_transport, 'guard', None)
+        if guard is None:
+            return client.request(method, url, **kwargs)
+
+        from sales_manager.research.safe_http import _bounded_call
+        checkpoint, deadline = guard
+        deadline = min(deadline or float('inf'), time.monotonic() + 45)
+        gate = threading.Lock()
+        abandoned = started = False
+
+        def send():
+            nonlocal started
+            with gate:
+                if abandoned:
+                    raise httpx.ConnectTimeout('Research stopped before transmission.')
+                started = True
+            return client.request(method, url, **kwargs)
+
+        def check():
+            nonlocal abandoned
+            try:
+                checkpoint()
+            except RuntimeError as exc:
+                with gate:
+                    abandoned = True
+                    if started:
+                        # Preserve the uncertain billing hold if the completion
+                        # was already sent. The transport owns no database state.
+                        raise httpx.ReadTimeout('GigaChat response unavailable.') from exc
+                raise
+
+        try:
+            return _bounded_call(_MARKET_HTTP_SLOTS, 'market-gigachat-http', send, deadline, check,
+                                 httpx.ConnectTimeout('GigaChat transport is busy.'),
+                                 httpx.ReadTimeout('GigaChat response timed out.'))
+        finally:
+            with gate:
+                abandoned = True
+
     def _send(self, method, url, **kwargs):
         try:
-            return self._http().request(method, url, **kwargs)
+            return self._send_once(method, url, **kwargs)
         except httpx.ConnectError as exc:
             # TLS verification fails before HTTP request bytes are sent, so
             # this single retry cannot duplicate a billable completion. Never
@@ -502,7 +554,7 @@ class AIService:
             self._client.close()
             self._client = None
             self._bundled_ca = True
-            return self._http().request(method, url, **kwargs)
+            return self._send_once(method, url, **kwargs)
 
     def _request(self, method, path, **kwargs):
         self._authorize()

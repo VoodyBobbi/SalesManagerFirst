@@ -49,7 +49,8 @@ GROWTH = re.compile(r'\b(?:вырос\w*|возрос\w*|раст[её]т|рас
 TRANSACTION = re.compile(r'продан\w*|продал[аи]?\b|закупил[аи]?\b|закуплен(?:[аоы]|н\w*)?\b|'
                          r'приобрет[её]н(?:[аоы]|н\w*)?\b|купил[аи]?\b|приобр[её]л[аи]?\b|'
                          r'покупал[аи]?\b|покупали\b|заказывал[аи]?\b|заказывали\b|'
-                         r'заказал[аи]?\b|получен\w*\s+заказ\w*|продаж\w*[^.!?]{0,90}\bсоставил\w*', re.I)
+                         r'заказал[аи]?\b|получен\w*\s+заказ\w*|продаж\w*[^.!?]{0,90}\bсоставил\w*|'
+                         r'\bзаключил[аи]?\s+сделк\w*\s+на\s+(?:закупк|приобретени|покупк)\w*', re.I)
 GENERAL_ARTICLE = re.compile(r'\?|календар\w*\s+спрос|как(?:ую|ой|ие|их)?\s+.*(?:покуп|выбир|прода|продви)|'
                              r'совет\w*\s+(?:по|для)\s+(?:продаж|покуп)', re.I)
 COMPARISON_BASELINE = re.compile(r'\b(?:годом\s+ранее|годом\s+раньше|'
@@ -90,25 +91,59 @@ COUNTRY_PATTERNS = {
     'Россия': r'росси\w*|\brussia\b|\bрф\b', 'Беларусь': r'беларус\w*|\bbelarus\b',
     'Казахстан': r'казахстан\w*|\bkazakhstan\b', 'Армения': r'армени\w*|\barmenia\b',
     'Азербайджан': r'азербайджан\w*|\bazerbaijan\b',
-    'Кыргызстан': r'кыргыз\w*|киргиз\w*|\bkyrgyzstan\b', 'Молдова': r'молдов\w*|\bmoldova\b',
+    'Кыргызстан': r'кыргыз\w*|киргиз\w*|\bkyrgyzstan\b',
+    'Молдова': r'\b(?:молдов\w*|молдави\w*|молдавск\w*|moldova|moldovan)\b',
     'Таджикистан': r'таджикистан\w*|\btajikistan\b', 'Туркменистан': r'туркменистан\w*|\bturkmenistan\b',
     'Узбекистан': r'узбекистан\w*|\buzbekistan\b',
     'Индия': r'\bинди[яиюей]\b|индийск\w*', 'Китай': r'кита[йяею]\w*|китайск\w*',
     'США': r'\bсша\b|соедин[её]нн\w*\s+штат\w*|\busa\b',
     'Евросоюз': r'евросоюз\w*|европейск\w*\s+союз\w*|\bес\b',
 }
+COUNTRY_NAME = r'(?:' + '|'.join(COUNTRY_PATTERNS.values()) + r')'
+COUNTRY_MENTION = re.compile(COUNTRY_NAME, re.I)
 COUNTRY_ORIGIN = re.compile(
     r'\b(?:из|производства|происхождения|from|(?:made|produced|manufactured)\s+in|'
     r'(?:произвед[её]н|выращен|изготовлен|собран)\w*\s+(?:в|во|на))\s+'
-    r'(?:(?:' + '|'.join(COUNTRY_PATTERNS.values()) + r')'
+    r'(?:' + COUNTRY_NAME +
     r'(?:\s*[,/]\s*|\s+(?:и|или|а\s+также)\s+))*$', re.I)
 MARKET_ADJECTIVE_SUBJECT = re.compile(
     r'\s+(?:покупател|потребител|пользовател|рын(?:ок|к)|территори|розниц|спрос|продаж)\w*', re.I)
 COUNTRY_LINK = re.compile(r'\s*(?:и|или|and|or|/|,|а\s+также)\s*(?:(?:в|во|на|in)\s+)?', re.I)
 COUNTRY_ELLIPSIS = re.compile(
-    r'^\s*(?:(?:а|и|но|отдельно)\s+)?(?:(?:в|во|на)\s+)?(?:'
-    + '|'.join(COUNTRY_PATTERNS.values()) + r')\s*[—–-]\s*(?P<change>на\s+)?'
+    r'^\s*(?:(?:а|и|но|отдельно)\s+)?(?:(?:в|во|на)\s+)?'
+    + COUNTRY_NAME + r'\s*[—–-]\s*(?P<change>на\s+)?'
     + r'(?P<number>' + NUMBER.pattern + r')\s*(?P<unit>%|штук\w*|шт\.?)\s*[.!]?$', re.I)
+MARKET_LOCATION = re.compile(
+    r'\b(?:в|во|на|in|across)\s+(?:(?:внутренн\w*\s+)?(?:рынк\w*|территори\w*)\s+)?$', re.I)
+TRADE_VENUE = re.compile(r'\b(?:бирж\w*|(?:commodity|mercantile|trade)\s+exchange)\b', re.I)
+TRADE_VENUE_LOCATION = re.compile(TRADE_VENUE.pattern + r'\s+(?:of\s+|в\s+|in\s+)?$', re.I)
+TRADE_VENUE_NAME = re.compile(r'\s+(?:(?:товарн\w*|международн\w*|государственн\w*)\s+){0,2}'
+                              + TRADE_VENUE.pattern, re.I)
+# Conventional names of venues, used only to anchor explicitly domestic deals.
+TRADE_VENUE_ALIASES = {'гтсбт': 'Туркменистан'}
+TRADE_VENUE_ALIAS = re.compile(r'\b(?:' + '|'.join(TRADE_VENUE_ALIASES) + r')\b', re.I)
+DOMESTIC_TRADE = re.compile(r'\bна\s+внутренн\w*\s+рын(?:ок|к\w*)\b|'
+                            r'\b(?:местн|отечественн)\w*\s+(?:предпринимател|покупател|бизнесмен)\w*|'
+                            r'\b(?:domestic|local)\s+(?:market|buyers?|customers?)\b', re.I)
+EXPORT_TRADE = re.compile(r'\b(?:на\s+внешн\w*\s+рын(?:ок|к\w*)|на\s+экспортн\w*\s+услови\w*|за\s+рубеж|'
+                          r'экспорт\w*|(?:зарубежн|иностранн)\w*\s+(?:покупател|предпринимател|бизнесмен)\w*|'
+                          r'(?:покупател\w*|предпринимател\w*|бизнесмен\w*)\s+из|'
+                          r'exports?|exported|(?:overseas|foreign)\s+(?:buyers?|markets?)|(?:buyers?|entrepreneurs?)\s+from)\b', re.I)
+TRADE_DESTINATION = re.compile(r'\b(?:экспорт\w*|постав\w*|продан\w*|продал\w*)[^;,!?]{0,65}'
+                               r'\b(?:в|во|на\s+рынок)\s+$|'
+                               r'\b(?:export\w*|sold|deliver\w*)[^;,!?]{0,65}\bto\s+$', re.I)
+BUYER_SUBJECT = re.compile(r'\b(?:покупател\w*|потребител\w*|жител\w*|buyers?|consumers?|residents?)'
+                            r'\s+(?:(?:из|from|of)\s+)?$', re.I)
+PARTICIPANT_SUBJECT = re.compile(
+    r'\b(?:предпринимател\w*|бизнесмен\w*|представител\w*\s+делов\w*\s+круг\w*|'
+    r'entrepreneurs?|businesses)\s+(?:из|from)\s+$', re.I)
+BUYER_ACTION = re.compile(
+    r'^[^,;.!?]{0,45}\b(?:закупил\w*|купил\w*|приобр[её]л\w*|покупал\w*|заказал\w*|'
+    r'заключил\w*\s+сделк\w*\s+на\s+(?:закупк|приобретени|покупк)\w*|bought|purchased|ordered)\b', re.I)
+MARKET_SCOPE = re.compile(r'\b(?:на\s+рынк\w*|рын(?:ок|к\w*)|потреблени\w*|спрос|продаж\w*|'
+                          r'закуп\w*|заказ\w*|трат\w*|sales|demand|purchases|market)\b', re.I)
+MARKET_HEADING = re.compile(r'\s*(?:(?:рынок|market)\s+)?' + COUNTRY_NAME + r'\s*[:.!]?\s*', re.I)
+MARKET_FOLLOW_UP = re.compile(r'^\s*(?:речь\s+ид[её]т|по\s+тем\s+же\s+данным)\b', re.I)
 
 
 _ENGLISH_MONTHS = ('January', 'February', 'March', 'April', 'May', 'June',
@@ -191,7 +226,7 @@ def country_from(text, fallback=''):
     located = []
     for country, matches in mentions.items():
         for mention in matches:
-            if re.search(r'\b(?:в|во|на|in|across)\s+(?:(?:рынк\w*|территори\w*)\s+)?$', text[:mention.start()], re.I):
+            if MARKET_LOCATION.search(text[:mention.start()]):
                 located.append((country, mention))
     markets = {country for country, _ in located}
     if len(markets) == 1:
@@ -267,11 +302,64 @@ def _market_fact_spans(text):
         yield sentence[start:], sentence
 
 
-def _market_country(*scopes):
-    for scope in scopes:
-        if _country_mentions(scope):
-            return country_from(scope)
+@lru_cache(maxsize=128)
+def _trade_venue_country(text):
+    countries = {TRADE_VENUE_ALIASES[match[0].casefold()] for match in TRADE_VENUE_ALIAS.finditer(text)}
+    if TRADE_VENUE.search(text):
+        for country, pattern in COUNTRY_PATTERNS.items():
+            for mention in re.finditer(pattern, text, re.I):
+                before = text[max(0, mention.start() - 60):mention.start()]
+                after = text[mention.end():mention.end() + 60]
+                if TRADE_VENUE_LOCATION.search(before) or TRADE_VENUE_NAME.match(after):
+                    countries.add(country)
+    return next(iter(countries)) if len(countries) == 1 else ''
+
+
+@lru_cache(maxsize=1024)
+def _fact_market_country(sentence):
+    if not COUNTRY_MENTION.search(sentence):
+        return ''
+    roles = set()
+    for country, pattern in COUNTRY_PATTERNS.items():
+        for match in re.finditer(pattern, sentence, re.I):
+            before, after = sentence[:match.start()], sentence[match.end():]
+            if (TRADE_DESTINATION.search(before)
+                    or ((BUYER_SUBJECT.search(before) or PARTICIPANT_SUBJECT.search(before))
+                        and BUYER_ACTION.match(after))):
+                roles.add(country)
+    if roles:
+        return next(iter(roles)) if len(roles) == 1 else ''
+    if EXPORT_TRADE.search(sentence):
+        return ''
+    country = country_from(sentence)
+    for mention in _country_mentions(sentence).get(country, ()):
+        before, after = sentence[:mention.start()], sentence[mention.end():]
+        if ((MARKET_LOCATION.search(before) and not TRADE_VENUE_LOCATION.search(before))
+                or MARKET_HEADING.fullmatch(sentence)
+                or BUYER_SUBJECT.search(before)
+                or MARKET_ADJECTIVE_SUBJECT.match(after)):
+            return country
     return ''
+
+
+def _market_facts(text, product):
+    venue = _trade_venue_country(text)
+    previous = ''
+    for sentence, original in _market_fact_spans(text):
+        country = _fact_market_country(sentence)
+        if not country and not (EXPORT_TRADE.search(sentence) or _country_mentions(sentence)):
+            if DOMESTIC_TRADE.search(sentence):
+                country = venue or _fact_market_country(previous)
+            elif not venue and (prior_country := _fact_market_country(previous)):
+                # Resolve immediate follow-up facts without borrowing a country
+                # from an unrelated paragraph or from the publisher's location.
+                if (MARKET_HEADING.fullmatch(previous)
+                        or (MARKET_SCOPE.search(previous) and (
+                            _has_product(product, previous) or MARKET_FOLLOW_UP.match(sentence)
+                            or (GROWTH.search(previous) and GROWTH.search(sentence) and not _sentence_products(previous))))):
+                    country = prior_country
+        yield sentence, original, country
+        previous = sentence
 
 
 def event_key(product, metric, value, unit, period, country, excerpt='', context=''):
@@ -284,8 +372,8 @@ def event_key(product, metric, value, unit, period, country, excerpt='', context
 
 
 def _event_context(text, title, excerpt):
-    prefix = title + '. '
-    if title and text.startswith(prefix):
+    prefix = title + '.'
+    if title and text.startswith(prefix) and text[len(prefix):len(prefix) + 1].isspace():
         body = text[len(prefix):].strip()
         headline, separator, remainder = body.partition('\n')
         if separator and clean_text(headline) == clean_text(title):
@@ -424,7 +512,10 @@ def _counted_quantity(product, tail):
 def article_text(html):
     """Read article content only; the company parser retains its separate full-site view."""
     from bs4 import BeautifulSoup
-    soup = BeautifulSoup(html, 'html.parser')
+    return article_body(BeautifulSoup(html, 'html.parser'))
+
+
+def article_body(soup):
     main = None
     for selector in ('[itemprop="articleBody"]', '.article-body', '.article__body', '.article__text',
                      '.news-detail-text', '.news-text', '.item_fulltext', 'article', 'main', '[role="main"]'):
@@ -540,7 +631,7 @@ def market_publication_possible(published, as_of):
 
 def normalize_search_date(value, as_of):
     """Resolve provider dates at ingestion so relative dates stay stable."""
-    value = (value or '').strip()
+    value = ' '.join((value or '').split())
     stamp = _stamp(value)
     if not stamp:
         match = re.fullmatch(r'(\d{1,3})\s+(day|week|hour|minute)s?\s+ago', value, re.I)
@@ -548,9 +639,13 @@ def normalize_search_date(value, as_of):
             stamp = as_of - timedelta(**{match[2].casefold() + 's': int(match[1])})
         else:
             match = re.fullmatch(r'([a-z]+)\.?\s+(\d{1,2}),?\s+(20\d{2})', value, re.I)
+            local_date = re.fullmatch(r'(\d{1,2})\s+(' + MONTH_WORD + r')\s+(20\d{2})', value, re.I)
             try:
                 if match and (month := _ENGLISH_MONTH.get(match[1].casefold())):
                     stamp = datetime(int(match[3]), month, int(match[2]), tzinfo=timezone.utc)
+                elif local_date:
+                    month = next(i for i, pattern in enumerate(MONTHS, 1) if re.match(pattern, local_date[2], re.I))
+                    stamp = datetime(int(local_date[3]), month, int(local_date[1]), tzinfo=timezone.utc)
                 elif ',' in value:
                     stamp = parsedate_to_datetime(value)
             except (ValueError, TypeError, OverflowError):
@@ -719,8 +814,7 @@ def _structured(product, entry, text, published_at):
         return None
     if period != period_from(excerpt) and period not in excerpt:
         return None
-    stated_country = country_from(excerpt)
-    if stated_country and country != stated_country:
+    if country != _fact_market_country(excerpt):
         return None
     return dict(metric=metric, value=value, unit=unit, period=period[:100], country=country[:100],
                 published_at=str(entry.get('published_at') or published_at), excerpt=excerpt,
@@ -736,7 +830,7 @@ def extract_observations(product, text, country='', published_at='', metadata=No
             output.append(item)
     previous, previous_sentence = [], ''
     report_period = ''
-    for sentence, original_sentence in _market_fact_spans(text):
+    for sentence, original_sentence, actual_country in _market_facts(text, product):
         ellipsis = COUNTRY_ELLIPSIS.fullmatch(sentence)
         if ellipsis and original_sentence == previous_sentence and len(previous) == 1:
             prior = previous[0]
@@ -765,7 +859,6 @@ def extract_observations(product, text, country='', published_at='', metadata=No
                     if re.search(r'\bв\s+' + pattern + r'\w*\b', sentence, re.I):
                         period = f'{stamp.year - (month > stamp.month)}-{month:02d}'
                         break
-        actual_country = _market_country(sentence, text)
         years = list(_EXPLICIT_YEAR.finditer(sentence))
         sentence_measures = []
         date_spans = [match.span() for match in re.finditer(r'(?<!\d)20\d{2}-(?:0[1-9]|1[0-2])(?:-\d{2})?(?!\d)', sentence)]
@@ -913,9 +1006,10 @@ def _validated_excerpt(item, as_of):
     # A source can supply preceding context, but it cannot substitute a separate claim.
     source = item.get('text') or ''
     saved = clean_text(excerpt).strip(' .!?')
-    scopes = [excerpt]
-    if source and source != excerpt:
-        scopes.append(source)
+    # Preserve context (including evidence of venue, buyer or export) whenever
+    # this source contains the saved excerpt. Some legacy rows have excerpts
+    # from an independent provider and their stored source contains a summary.
+    scopes = [source] if source and saved in clean_text(source) else [excerpt, source]
     for content in scopes:
         for row in _parsed_market_text(item['name'], content, item['country'], item.get('published_at') or ''):
             if (row['metric'] == item['metric'] and row['unit'] == unit
@@ -929,14 +1023,13 @@ def _validated_excerpt(item, as_of):
 
 def market_declines(product, text, published_at, *, title=''):
     """Keep dated decreases separate from the positive demand ranking."""
-    for sentence, _ in _market_fact_spans(text):
+    for sentence, _, country in _market_facts(text, product):
         sentence = sentence.strip()
         if (not sentence or len(sentence) > 1000 or not usable_market_excerpt(sentence)
                 or not NEGATIVE.search(sentence) or not SIGNAL.search(sentence) or FORECAST.search(sentence)
                 or PRICE.search(sentence) or MARKET_SHARE.search(sentence) or GENERAL_ARTICLE.search(sentence)
                 or not _has_product(product, sentence)):
             continue
-        country = _market_country(sentence, text)
         period = period_from(sentence)
         if not country or not (period or published_at):
             continue

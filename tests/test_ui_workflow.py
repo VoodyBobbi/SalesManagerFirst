@@ -50,12 +50,14 @@ def window(qtbot, tmp_path, monkeypatch):
     view = app.Window(store=store, secrets=MemorySecrets())
     view.timer.stop()
     view.startup_mail_timer.stop()
-    qtbot.addWidget(view)
+
+    def wait_for_workers(widget):
+        qtbot.waitUntil(lambda: not widget.workers, timeout=5000)
+
+    qtbot.addWidget(view, before_close_func=wait_for_workers)
     view.show()
-    qtbot.waitUntil(lambda: not view.workers, timeout=5000)
-    yield view
-    qtbot.waitUntil(lambda: not view.workers, timeout=5000)
-    view.close()
+    wait_for_workers(view)
+    return view
 
 
 def company(store, product_id, name='Компания', email='info@buyer.ru', phone='+79991234567', manual=0):

@@ -330,6 +330,7 @@ class _CharsetParser(HTMLParser):
 class SafeFetcher:
     def __init__(self, timeout=15, max_bytes=2_000_000, max_redirects=4, cancel_check=None):
         self.timeout = timeout
+        self.on_request = None
         self.max_bytes = max_bytes
         self.max_redirects = max_redirects
         self.cancel_check = cancel_check
@@ -389,6 +390,8 @@ class SafeFetcher:
                         conn = http.client.HTTPConnection(address, port, timeout=remaining)
                     cleanup.callback(conn.close)
                     conn._create_connection = request.connect
+                    if self.on_request:
+                        self.on_request(parsed.geturl())
                     conn.request('GET', urlunsplit(('', '', parsed.path or '/', parsed.query, '')),
                                  headers={'Host': parsed.netloc, 'User-Agent': USER_AGENT,
                                           'Accept': ('text/html,text/plain,application/xhtml+xml,'
@@ -534,7 +537,8 @@ class SafeFetcher:
     def fetch(self, url):
         result = self._raw(url, self.max_bytes, respect_robots=True)
         if result.status != 200:
-            raise FetchError(f'Сайт ответил HTTP {result.status}; данные не получены.')
+            error = TransientFetchError if result.status == 429 or result.status >= 500 else FetchError
+            raise error(f'Сайт ответил HTTP {result.status}; данные не получены.')
         if result.media_type and result.media_type not in ('text/html', 'text/plain', 'application/xhtml+xml'):
             raise FetchError('Этот тип документа не поддерживается; ожидается HTML или текст.')
         return result
@@ -543,7 +547,8 @@ class SafeFetcher:
         """RSS/sitemap XML follows the same public-IP, robots and size policy."""
         result = self._raw(url, self.max_bytes, respect_robots=True)
         if result.status != 200:
-            raise FetchError(f'Источник ответил HTTP {result.status}; документ не получен.')
+            error = TransientFetchError if result.status == 429 or result.status >= 500 else FetchError
+            raise error(f'Источник ответил HTTP {result.status}; документ не получен.')
         if result.media_type and not (result.media_type in (
                 'application/xml', 'text/xml', 'text/plain', 'text/html', 'application/rss', 'application/atom')
                 or result.media_type.endswith('+xml')):
