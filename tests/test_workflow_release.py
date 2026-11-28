@@ -96,7 +96,7 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, qtbot, mo
         assert len(ranking) == 10
         assert {row['name'] for row in ranking} == set(goods)
         assert all(row['source_ids'] for row in ranking)
-        assert any(row.get('trend', {}).get('direction') == 'unclear' for row in ranking)
+        assert all(0 <= row['demand_percent'] <= 100 for row in ranking)
         product = (next(row for row in ranking if row['name'] == 'офисное кресло') if selection == 'market'
                    else store.ensure_product('Стол для учебной аудитории'))
         pid = product['id']
@@ -212,7 +212,7 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, qtbot, mo
             pid, cid, 'new@buyer.ru', offer['body'])
         assert store.one('SELECT status FROM outbound_attempts')['status'] == 'sent'
         assert store.one("SELECT email FROM permissions WHERE email='old@buyer.ru'")
-        assert completion_calls.count('market') >= 1
+        assert completion_calls.count('market') == 0
         assert completion_calls.count('fit') == (1 if fit_method == 'ai' else 0)
         assert completion_calls.count('offer') == 1
 

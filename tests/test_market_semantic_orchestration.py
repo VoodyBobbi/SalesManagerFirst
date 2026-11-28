@@ -2,10 +2,13 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from sales_manager.research.market import extract_observations, market_assessment_facts, market_ranking
-from sales_manager.research.providers import GDELTProvider, SearchResult
+import pytest
+
+from sales_manager.research.market import extract_observations, market_assessment_facts, market_declines, market_ranking
+from sales_manager.research.normalization import market_product_kind
+from sales_manager.research.providers import GDELTProvider, RateLimitError, SearchResult, TransientProviderError
 from sales_manager.research.service import ResearchService
-from sales_manager.storage import Store
+from sales_manager.storage import Store, now
 
 
 def test_followup_is_bounded_even_with_full_ranking(tmp_path, monkeypatch):
@@ -13,15 +16,16 @@ def test_followup_is_bounded_even_with_full_ranking(tmp_path, monkeypatch):
     service = ResearchService(store, SimpleNamespace(get=lambda name: ''))
     goods = ['кофе', 'чай', 'монитор', 'цемент', 'плитка', 'телевизор', 'пылесос', 'розетка',
              'гипсокартон', 'ламинат', 'промышленный осушитель воздуха']
-    monkeypatch.setattr('sales_manager.research.service.market_ranking',
-                        lambda *args, **kwargs: {'rows': [{'name': name} for name in goods]})
+    for offset, good in enumerate(goods):
+        service._market_evidence(SearchResult(f'https://publisher.test/market/{offset}', '',
+            f'В России вырос спрос на {good}.', published_at=now(),
+            metadata={'official_statistics': True, 'product': good}), lambda _: None)
     provider = Mock(search=Mock(return_value=[]))
     monkeypatch.setattr(service, '_providers', lambda: {'firecrawl': provider})
     try:
         run = service.research_market(['Россия'])
         queries = [call.args[0] for call in provider.search.call_args_list]
         assert run['pending'] == 0
-        assert any(' OR ' in query and 'спрос' in query for query in queries)
         assert sum('"промышленный осушитель воздуха"' in query for query in queries) == 1
         assert len(queries) == len(set(queries))
     finally:
@@ -93,3 +97,96 @@ def test_public_report_does_not_mix_active_and_baseline_periods():
 def test_avoided_acquisition_is_not_demand():
     text = 'В России аренда стала заменой покупке, вместо того чтобы тратить средства на приобретение холодильников.'
     assert not extract_observations('холодильник', text, published_at='2026-09-14')
+
+
+def test_rental_demand_is_not_a_signal_for_either_the_service_or_the_goods():
+    text = ('В России спрос на аренду холодильников вырос на 70% за август 2026 года. '
+            'В России за август 2026 года было продано 500 холодильников.')
+    facts = extract_observations('холодильник', text, published_at='2026-09-14')
+    assert [(fact['metric'], fact['value']) for fact in facts] == [('sales', 500)]
+    assert not extract_observations('аренда холодильников', text, published_at='2026-09-14')
+
+
+def test_published_forecast_is_not_an_observed_decline():
+    text = 'В России в 2026 году спрос на сталь снизится на 10%.'
+    assert list(market_declines('сталь', text, '2026-09-14')) == []
+
+
+@pytest.mark.parametrize('market,country', [
+    ('Казахстане', 'Казахстан'), ('Туркменистане', 'Туркменистан'), ('Узбекистане', 'Узбекистан'),
+])
+def test_market_name_does_not_supply_a_negation(market, country):
+    statement = f'В {market} вырос спрос на холодильники.'
+    fact, = extract_observations('холодильник', statement, published_at='2026-11-15')
+    assert fact['metric'] == 'public_signal' and fact['country'] == country
+    assert list(market_declines('холодильник', statement, '2026-11-15')) == []
+
+
+def test_consecutive_unrelated_paragraphs_do_not_inherit_market():
+    text = 'В Молдове продажи ноутбуков выросли.\nЗа ноябрь 2026 года продали 130 ноутбуков.'
+    facts = extract_observations('ноутбук', text, published_at='2026-11-20')
+    assert [fact['metric'] for fact in facts] == ['public_signal']
+
+
+def test_reported_volume_survives_a_decline_in_the_same_sentence():
+    statement = 'В Казахстане в ноябре 2026 года продажи ноутбуков снизились на 10% до 500 штук.'
+    sales, = extract_observations('ноутбук', statement, published_at='2026-11-23')
+    change, = market_declines('ноутбук', statement, '2026-11-23')
+    assert (sales['metric'], sales['value'], sales['country']) == ('sales', 500, 'Казахстан')
+    assert change['value'] == -10
+
+
+@pytest.mark.parametrize('raw,kind', [
+    ('млн единиц', ''), ('весь тип электрических ламп', 'электрическая лампа'), ('продажа серверов', ''),
+    ('оборудование', ''), ('техника', ''), ('устройство', ''), ('г.', ''),
+    ('складные смартфоны', 'смартфон'), ('игровой ноутбук', 'ноутбук'),
+    ('легковой электромобиль', 'электромобиль'), ('оптический гироскоп', 'оптический гироскоп'),
+])
+def test_market_name_type_and_group_are_grounded(raw, kind):
+    assert market_product_kind(raw) == kind
+
+
+@pytest.mark.parametrize('error,attempts', [
+    (TransientProviderError('Transient handshake failure', retry_after=.01), 2),
+    (RateLimitError('Rate limited', retry_after=120), 1),
+])
+def test_provider_retry_is_bounded_and_does_not_block_other_sources(tmp_path, error, attempts):
+    store = Store(tmp_path / 'retries.sqlite3')
+    research = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    failing = Mock(search=Mock(side_effect=[error, []]))
+    healthy = Mock(search=Mock(return_value=[SearchResult('https://publisher.test/market', '',
+        'В Казахстане спрос на кондиционеры вырос.', published_at=now(),
+        metadata={'official_statistics': True})]))
+    tasks = [{'phase': 'search', 'provider': name, 'query': 'кондиционеры', 'country': 'Казахстан',
+              'market': True, 'selected_countries': ['Казахстан']} for name in ('broken', 'healthy')]
+    try:
+        result = research._run('market', None, ['Казахстан'], tasks, {'broken': failing, 'healthy': healthy},
+                               lambda _: None, None)
+        assert failing.search.call_count == attempts
+        assert result['count'] == 1 and result['pending'] == 0
+        assert result['diagnostic']['useful_providers'] == {'healthy': 1}
+        assert result['diagnostic']['rankings'] == 1
+    finally:
+        store.close()
+
+
+def test_same_publication_is_extracted_once_across_market_scopes(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'scopes.sqlite3')
+    research = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    text = ('В Казахстане спрос на кондиционеры вырос. '
+            'В Молдове за ноябрь 2026 года продали 120 холодильников.')
+    provider = Mock(search=Mock(side_effect=lambda *args, **kwargs: [
+        SearchResult('https://publisher.test/report', 'Анализ торговли', text, published_at=now(),
+                     metadata={'official_statistics': True})]))
+    monkeypatch.setattr(research, '_providers', lambda: {'gdelt': provider})
+    monkeypatch.setattr('sales_manager.research.service.CATEGORIES', {'бытовая техника': ['холодильник']})
+    try:
+        first = research.research_market(['Казахстан'])
+        second = research.research_market(['Молдова'])
+        assert [row['name'] for row in first['ranking']['rows']] == ['кондиционер']
+        assert [row['name'] for row in second['ranking']['rows']] == ['холодильник']
+        assert second['diagnostic']['extraction_cache_hits'] == 1
+        assert [row['country'] for row in store.query('SELECT country FROM market_observations ORDER BY id')] == [
+            'Казахстан', 'Молдова']
+    finally:
+        store.close()

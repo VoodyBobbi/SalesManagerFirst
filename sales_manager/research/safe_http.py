@@ -17,6 +17,7 @@ from collections import OrderedDict
 from contextlib import ExitStack
 from dataclasses import dataclass
 from email.message import Message
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
@@ -37,6 +38,20 @@ class FetchError(RuntimeError):
 class TransientFetchError(FetchError):
     """A fetch failure that should not be cached."""
 
+    def __init__(self, message, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _retry_after(value, default):
+    try:
+        delay = float(value)
+    except (TypeError, ValueError):
+        try:
+            delay = parsedate_to_datetime(value).timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError):
+            return default
+    return max(1, delay) if math.isfinite(delay) else default
 
 def _robots_normalize(value):
     """Normalize URI octets, decoding only percent-encoded unreserved ASCII."""
@@ -280,6 +295,7 @@ class FetchResult:
     content: bytes
     content_type: str = ''
     charset: str = ''
+    retry_after: float = 0
 
     @property
     def media_type(self):
@@ -331,6 +347,7 @@ class SafeFetcher:
     def __init__(self, timeout=15, max_bytes=2_000_000, max_redirects=4, cancel_check=None):
         self.timeout = timeout
         self.on_request = None
+        self.market_policy = False
         self.max_bytes = max_bytes
         self.max_redirects = max_redirects
         self.cancel_check = cancel_check
@@ -372,7 +389,7 @@ class SafeFetcher:
                 lambda: self._read_response(parsed, port, addresses, request, limit, truncate),
                 deadline, self._check_cancel,
                 TransientFetchError('Загрузка сайтов временно занята; повторите позже.'),
-                FetchError('Превышено время загрузки.'),
+                (TransientFetchError if self.market_policy else FetchError)('Превышено время загрузки.'),
             )
         finally:
             request.stop()
@@ -422,7 +439,9 @@ class SafeFetcher:
                     return response.status, headers, b''.join(chunks)
             except (OSError, http.client.HTTPException) as exc:
                 error = exc
-        raise FetchError('Сайт недоступен или не прошёл проверку TLS.') from error
+        failure = (TransientFetchError if self.market_policy and not isinstance(error, ssl.SSLCertVerificationError)
+                   else FetchError)
+        raise failure('Сайт недоступен или не прошёл проверку TLS.') from error
 
     def _raw(self, url, limit, respect_robots=False, truncate=False):
         current = validate_url(url)
@@ -454,7 +473,8 @@ class SafeFetcher:
             header = Message()
             header['Content-Type'] = ctype
             charset = header.get_content_charset() or ''
-            return FetchResult(current, status, content, ctype, charset)
+            retry = _retry_after(headers.get('retry-after'), 60) if status == 429 else 0
+            return FetchResult(current, status, content, ctype, charset, retry)
         raise FetchError('Не удалось загрузить страницу.')
 
     def _check_robots(self, url):
@@ -509,12 +529,17 @@ class SafeFetcher:
     def _check_robots_locked(self, url, origin):
         timestamp = time.monotonic()
         if timestamp < self._robots_retry_at.get(origin, 0):
+            if self.market_policy:
+                raise TransientFetchError('Сайт временно отложен.', self._robots_retry_at[origin] - timestamp)
             raise FetchError('robots.txt временно недоступен. Повторите позже.')
         self._robots_retry_at.pop(origin, None)
         if origin not in self._robots or timestamp - self._robots_checked_at.get(origin, 0) >= _ROBOTS_TTL:
             result = self._raw(origin + '/robots.txt', 500 * 1024, truncate=True)
             if result.status == 429 or 500 <= result.status < 600:
-                self._robots_retry_at[origin] = time.monotonic() + _ROBOTS_BACKOFF
+                delay = max(_ROBOTS_BACKOFF, result.retry_after)
+                self._robots_retry_at[origin] = time.monotonic() + delay
+                if self.market_policy:
+                    raise TransientFetchError('robots.txt временно недоступен.', delay)
                 raise FetchError('robots.txt временно недоступен. Повторите позже.')
             if result.status in (401, 403):
                 raise FetchError('Сайт ограничил доступ к robots.txt.')
@@ -537,8 +562,7 @@ class SafeFetcher:
     def fetch(self, url):
         result = self._raw(url, self.max_bytes, respect_robots=True)
         if result.status != 200:
-            error = TransientFetchError if result.status == 429 or result.status >= 500 else FetchError
-            raise error(f'Сайт ответил HTTP {result.status}; данные не получены.')
+            self._status_error(result, 'Сайт', 'данные не получены')
         if result.media_type and result.media_type not in ('text/html', 'text/plain', 'application/xhtml+xml'):
             raise FetchError('Этот тип документа не поддерживается; ожидается HTML или текст.')
         return result
@@ -547,10 +571,21 @@ class SafeFetcher:
         """RSS/sitemap XML follows the same public-IP, robots and size policy."""
         result = self._raw(url, self.max_bytes, respect_robots=True)
         if result.status != 200:
-            error = TransientFetchError if result.status == 429 or result.status >= 500 else FetchError
-            raise error(f'Источник ответил HTTP {result.status}; документ не получен.')
+            self._status_error(result, 'Источник', 'документ не получен')
         if result.media_type and not (result.media_type in (
                 'application/xml', 'text/xml', 'text/plain', 'text/html', 'application/rss', 'application/atom')
                 or result.media_type.endswith('+xml')):
             raise FetchError('Ожидается XML/RSS или публичная текстовая страница.')
         return result
+
+    def _status_error(self, result, label, ending):
+        message = f'{label} ответил HTTP {result.status}; {ending}.'
+        if result.status == 429:
+            parsed = urlsplit(result.url)
+            origin = f'{parsed.scheme}://{parsed.netloc.removesuffix(":443" if parsed.scheme == "https" else ":80")}'
+            if self.market_policy:
+                self._robots_retry_at[origin] = time.monotonic() + (result.retry_after or 60)
+            raise TransientFetchError(message, result.retry_after or 60)
+        if result.status >= 500:
+            raise TransientFetchError(message)
+        raise FetchError(message)

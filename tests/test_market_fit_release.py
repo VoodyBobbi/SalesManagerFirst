@@ -125,14 +125,14 @@ def ranked(service):
     return market_ranking(service.store, ['Россия'], as_of=datetime(2026, 11, 17, tzinfo=timezone.utc))
 
 
-def test_independent_publications_rank_before_alphabet_without_demand_percent(market_service):
+def test_independent_publication_count_does_not_raise_index(market_service):
     add_report(market_service, 'В России в 2026 году спрос на кофе растёт.', 'https://coffee.example/a')
     add_report(market_service, 'В России в 2026 году спрос на смартфоны растёт.', 'https://mobile.example/a')
     add_report(market_service, 'В России в 2026 году зафиксирован рост спроса на смартфоны.', 'https://analyst.example/b')
     result = ranked(market_service)
-    assert [row['name'] for row in result['rows']] == ['смартфон', 'кофе']
-    assert all(row['demand_percent'] is None for row in result['rows'])
-    assert 'независимые публикации' in result['caption']
+    assert [row['name'] for row in result['rows']] == ['кофе', 'смартфон']
+    assert result['rows'][0]['demand_percent'] == result['rows'][1]['demand_percent']
+    assert result['rows'][1]['count'] == 2
 
 
 def test_reprints_and_same_publisher_cannot_inflate_independent_publications(market_service):

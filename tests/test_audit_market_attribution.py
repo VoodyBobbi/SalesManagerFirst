@@ -34,7 +34,10 @@ def test_two_metric_types_never_create_a_shared_scale(market, connector):
     assert {r['name']: [(m['metric'], m['value']) for m in r['measurements']] for r in rows} == {
         'кофе': [('sales_growth', 8)], 'чай': [('orders_growth', 60)],
     }
-    assert {r['name']: r['demand_percent'] for r in rows} == {'кофе': 8, 'чай': 60}
+    by_name = {row['name']: row for row in rows}
+    assert {name: row['measurements'][0]['value'] for name, row in by_name.items()} == {'кофе': 8, 'чай': 60}
+    assert all(not row['index_inputs'][0]['level'] and 50 < row['demand_percent'] < 65
+               for row in rows)
     assert all(r['percent_basis'] for r in rows)
 
 

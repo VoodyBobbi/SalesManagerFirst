@@ -120,6 +120,6 @@ def test_paused_comtrade_query_retries_when_market_is_resumed(service_for_market
     with patch.object(service, '_providers', return_value={'comtrade': provider}):
         second = service.research_market(['Россия'])
     assert second['run_id'] == first['run_id'] and second['status'] == 'complete'
-    provider.search.assert_not_called()  # Import tasks are retired, not retried by standard market research.
+    provider.search.assert_called_once_with('кофе', 'Россия', limit=10)
     row = service.store.one("SELECT status,error FROM job_queue WHERE run_id=? AND json_extract(payload,'$.query')='кофе'", (first['run_id'],))
-    assert row['status'] == 'done' and row['error']
+    assert row['status'] == 'done' and not row['error']

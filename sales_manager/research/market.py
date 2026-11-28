@@ -12,7 +12,10 @@ from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
 
-from .normalization import ALIASES, clean_text, is_unnamed_model, normalize_product, product_candidates, product_phrase
+from .demand_index import INDEX_VERSION, market_index
+from .geography import COUNTRY_PATTERNS
+from .normalization import (ALIASES, MARKET_ALIASES, clean_text, is_unnamed_model, market_product_candidates,
+                            market_product_kind, normalize_product, product_candidates, product_phrase)
 from .extraction import domain_of
 
 SENTENCE_BOUNDARY = (r'(?<!тыс\.)(?<!млн\.)(?<!млрд\.)(?<!руб\.)(?<!шт\.)'
@@ -38,12 +41,19 @@ MONTH_WORD = '(?:' + '|'.join(MONTHS) + r')\w*'
 MONTH_SPAN = r'\b(' + MONTH_WORD + r')\s*(?:[-–—]|по)\s*(' + MONTH_WORD + r')'
 NEGATIVE = re.compile(r'\b(?:сниж\w*|сниз\w*|сократ\w*|сокращ\w*|упал\w*|упад\w*|падени\w*|пада\w*|уменьш\w*|обвал\w*|спад\w*|просел\w*|просед\w*|обруш\w*)\b|'
     r'на\s+\d+(?:[.,]\d+)?\s*%\s+(?:меньше|хуже)|'
-    r'(?<!\w)(?:-\d|−\s*\d)|\b(?:fell|declined|decreased|dropped)\b|не\s+(?:вырос|раст|увелич|подтвержд)|нет\s+спрос|отсутств\w*\s+спрос', re.I)
+    r'(?<!\w)(?:-\d|−\s*\d)|\b(?:fell|declined|decreased|dropped)\b|'
+    r'\bне\s+(?:вырос|раст|увелич|подтвержд)|\bнет\s+спрос|\bотсутств\w*\s+спрос', re.I)
 FORECAST = re.compile(r'\b(?:прогноз\w*|ожида\w*|может|могут|предполож\w*|гипотез\w*|планиру\w*|вырастет|вырастут|'
-    r'увеличится|увеличатся|будет|будут|будущ\w*|предстоящ\w*|предсказыва\w*|потенциальн\w*|forecast\w*|expected|may(?!\s+20\d{2}\b)|might|could|will)\b', re.I)
+    r'увеличится|увеличатся|снизится|снизятся|сократится|сократятся|упад[её]т|упадут|'
+    r'будет|будут|будущ\w*|предстоящ\w*|предсказыва\w*|потенциальн\w*|forecast\w*|expected|may(?!\s+20\d{2}\b)|might|could|will)\b', re.I)
 SIGNAL = re.compile(r'спрос|продаж(?:и|ам|ами|ах)?\b|покуп\w*|потреблен|закуп|популяр|заказ|'
                     r'просмотр\w*|интерес\w*|частотност\w*|поисков\w*\s+запрос\w*|продан\w*|'
                     r'\b(?:sales|sold|demand|purchases|orders|search interest|search queries)\b', re.I)
+SERVICE_DEMAND = re.compile(
+    r'\b(?:(?:спрос|интерес|заказ|запрос)\w*\s+(?:на\s+)?|(?:продаж|закупк|стоимост|объ[её]м)\w*\s+)'
+    r'(?:аренд\w*|прокат\w*|лизинг\w*|услуг\w*)\b|'
+    r'\b(?:demand\s+for|orders?\s+for|sales\s+of)\s+(?:rental|rents?|leasing|services?)\b', re.I)
+SERVICE_NAME = re.compile(r'^(?:аренд\w*|прокат\w*|лизинг\w*|услуг\w*|rental|leasing|services?)\b', re.I)
 GROWTH = re.compile(r'\b(?:вырос\w*|возрос\w*|раст[её]т|растут|увеличил\w*|увеличени\w*|рост\w*|прирост\w*|'
                     r'стал[аи]?(?:\s+\w+){0,2}\s+чаще|rose\b|grew\b|increased\b|growth\b|up\b)', re.I)
 TRANSACTION = re.compile(r'продан\w*|продал[аи]?\b|закупил[аи]?\b|закуплен(?:[аоы]|н\w*)?\b|'
@@ -61,6 +71,8 @@ SEPARATE_BASELINE = re.compile(r'[.!?]\s+для\s+сравнения\s*:|'
 HYPOTHETICAL_PURCHASE = re.compile(r'\b(?:вместо\s+того\s+чтобы|в\s+случае\s+(?:покупки|приобретения))\b', re.I)
 MARKET_START = date(2025, 1, 1)
 MARKET_PERIOD_LABEL = f'с {MARKET_START.year} года по настоящее время'
+MARKET_RULES_VERSION = 'market-facts-v9'
+MARKET_ACTIVITY_DAYS = 400
 NUMBER = re.compile(r'(?<![\w])\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?')
 YEAR_RANGE = re.compile(r'\b(20\d{2})\s*(?:[-–—]|\s+(?:до|по)\s+)\s*(20\d{2})\b', re.I)
 SCALE_UNIT = re.compile(r'^\s*(?P<scale>тыс\.?|млн\.?|миллион\w*|млрд\.?|миллиард\w*)?\s*'
@@ -87,18 +99,6 @@ CORPORATE_TRANSACTION = re.compile(
     r'завод(?:а|ы)?\b|фабрик[ауи]\b|компанию\b|предприяти[ея]\b)|'
     r'\bсделк\w*\s+по\s+(?:покупке|продаже|приобретению)\s+'
     r'(?:[а-яёa-z-]+\s+){0,3}(?:актив\w*|подразделени\w*|бизнес\w*|компани[юи]\b|предприяти[ея]\b)', re.I)
-COUNTRY_PATTERNS = {
-    'Россия': r'росси\w*|\brussia\b|\bрф\b', 'Беларусь': r'беларус\w*|\bbelarus\b',
-    'Казахстан': r'казахстан\w*|\bkazakhstan\b', 'Армения': r'армени\w*|\barmenia\b',
-    'Азербайджан': r'азербайджан\w*|\bazerbaijan\b',
-    'Кыргызстан': r'кыргыз\w*|киргиз\w*|\bkyrgyzstan\b',
-    'Молдова': r'\b(?:молдов\w*|молдави\w*|молдавск\w*|moldova|moldovan)\b',
-    'Таджикистан': r'таджикистан\w*|\btajikistan\b', 'Туркменистан': r'туркменистан\w*|\bturkmenistan\b',
-    'Узбекистан': r'узбекистан\w*|\buzbekistan\b',
-    'Индия': r'\bинди[яиюей]\b|индийск\w*', 'Китай': r'кита[йяею]\w*|китайск\w*',
-    'США': r'\bсша\b|соедин[её]нн\w*\s+штат\w*|\busa\b',
-    'Евросоюз': r'евросоюз\w*|европейск\w*\s+союз\w*|\bес\b',
-}
 COUNTRY_NAME = r'(?:' + '|'.join(COUNTRY_PATTERNS.values()) + r')'
 COUNTRY_MENTION = re.compile(COUNTRY_NAME, re.I)
 COUNTRY_ORIGIN = re.compile(
@@ -107,14 +107,16 @@ COUNTRY_ORIGIN = re.compile(
     r'(?:' + COUNTRY_NAME +
     r'(?:\s*[,/]\s*|\s+(?:и|или|а\s+также)\s+))*$', re.I)
 MARKET_ADJECTIVE_SUBJECT = re.compile(
-    r'\s+(?:покупател|потребител|пользовател|рын(?:ок|к)|территори|розниц|спрос|продаж)\w*', re.I)
+    r'\s+(?:покупател|потребител|пользовател|рын(?:ок|к)|территори|розниц|спрос|продаж|'
+    r'market|buyers?|consumers?|retail|sales)\w*', re.I)
 COUNTRY_LINK = re.compile(r'\s*(?:и|или|and|or|/|,|а\s+также)\s*(?:(?:в|во|на|in)\s+)?', re.I)
 COUNTRY_ELLIPSIS = re.compile(
     r'^\s*(?:(?:а|и|но|отдельно)\s+)?(?:(?:в|во|на)\s+)?'
     + COUNTRY_NAME + r'\s*[—–-]\s*(?P<change>на\s+)?'
     + r'(?P<number>' + NUMBER.pattern + r')\s*(?P<unit>%|штук\w*|шт\.?)\s*[.!]?$', re.I)
 MARKET_LOCATION = re.compile(
-    r'\b(?:в|во|на|in|across)\s+(?:(?:внутренн\w*\s+)?(?:рынк\w*|территори\w*)\s+)?$', re.I)
+    r'\b(?:в|во|на|in|across)\s+(?:(?:внутренн\w*\s+)?(?:рынк\w*|территори\w*)\s+)?$|'
+    r'\b(?:sales|demand|retail|market|рын(?:ок|ка)|розниц\w*)\s+(?:of\s+)?$', re.I)
 TRADE_VENUE = re.compile(r'\b(?:бирж\w*|(?:commodity|mercantile|trade)\s+exchange)\b', re.I)
 TRADE_VENUE_LOCATION = re.compile(TRADE_VENUE.pattern + r'\s+(?:of\s+|в\s+|in\s+)?$', re.I)
 TRADE_VENUE_NAME = re.compile(r'\s+(?:(?:товарн\w*|международн\w*|государственн\w*)\s+){0,2}'
@@ -125,7 +127,7 @@ TRADE_VENUE_ALIAS = re.compile(r'\b(?:' + '|'.join(TRADE_VENUE_ALIASES) + r')\b'
 DOMESTIC_TRADE = re.compile(r'\bна\s+внутренн\w*\s+рын(?:ок|к\w*)\b|'
                             r'\b(?:местн|отечественн)\w*\s+(?:предпринимател|покупател|бизнесмен)\w*|'
                             r'\b(?:domestic|local)\s+(?:market|buyers?|customers?)\b', re.I)
-EXPORT_TRADE = re.compile(r'\b(?:на\s+внешн\w*\s+рын(?:ок|к\w*)|на\s+экспортн\w*\s+услови\w*|за\s+рубеж|'
+EXPORT_TRADE = re.compile(r'\b(?:на\s+внешн\w*\s+рын(?:ок|к\w*)|на\s+экспортн\w*\s+услови\w*|за\s+рубеж(?:ом)?|'
                           r'экспорт\w*|(?:зарубежн|иностранн)\w*\s+(?:покупател|предпринимател|бизнесмен)\w*|'
                           r'(?:покупател\w*|предпринимател\w*|бизнесмен\w*)\s+из|'
                           r'exports?|exported|(?:overseas|foreign)\s+(?:buyers?|markets?)|(?:buyers?|entrepreneurs?)\s+from)\b', re.I)
@@ -138,7 +140,8 @@ PARTICIPANT_SUBJECT = re.compile(
     r'\b(?:предпринимател\w*|бизнесмен\w*|представител\w*\s+делов\w*\s+круг\w*|'
     r'entrepreneurs?|businesses)\s+(?:из|from)\s+$', re.I)
 BUYER_ACTION = re.compile(
-    r'^[^,;.!?]{0,45}\b(?:закупил\w*|купил\w*|приобр[её]л\w*|покупал\w*|заказал\w*|'
+    r'^[^,;.!?]{0,45}\b(?:закупил\w*|купил\w*|приобр[её]л\w*|покупал\w*|потратил\w*|'
+    r'стал[аи]?\s+(?:чаще|больше)\s+покупать|заказал\w*|'
     r'заключил\w*\s+сделк\w*\s+на\s+(?:закупк|приобретени|покупк)\w*|bought|purchased|ordered)\b', re.I)
 MARKET_SCOPE = re.compile(r'\b(?:на\s+рынк\w*|рын(?:ок|к\w*)|потреблени\w*|спрос|продаж\w*|'
                           r'закуп\w*|заказ\w*|трат\w*|sales|demand|purchases|market)\b', re.I)
@@ -283,7 +286,12 @@ def _geographical_claim(text):
             (NUMBER.search(text) or GROWTH.search(text) or NEGATIVE.search(text) or FORECAST.search(text)))))
 
 
+@lru_cache(maxsize=512)
 def _market_fact_spans(text):
+    return tuple(_split_market_claims(text))
+
+
+def _split_market_claims(text):
     for part in re.split(SENTENCE_BOUNDARY, text, flags=re.I):
         sentence = market_fact_clause(' '.join(part.split()))
         start = 0
@@ -325,7 +333,9 @@ def _fact_market_country(sentence):
             before, after = sentence[:match.start()], sentence[match.end():]
             if (TRADE_DESTINATION.search(before)
                     or ((BUYER_SUBJECT.search(before) or PARTICIPANT_SUBJECT.search(before))
-                        and BUYER_ACTION.match(after))):
+                        and BUYER_ACTION.match(after))
+                    or (re.fullmatch(r'россиян(?:е|ин|ка)', match[0], re.I) and BUYER_ACTION.match(after)
+                        and not EXPORT_TRADE.search(sentence))):
                 roles.add(country)
     if roles:
         return next(iter(roles)) if len(roles) == 1 else ''
@@ -342,24 +352,37 @@ def _fact_market_country(sentence):
     return ''
 
 
-def _market_facts(text, product):
+def _market_facts(text, product, title=''):
     venue = _trade_venue_country(text)
-    previous = ''
-    for sentence, original in _market_fact_spans(text):
-        country = _fact_market_country(sentence)
-        if not country and not (EXPORT_TRADE.search(sentence) or _country_mentions(sentence)):
-            if DOMESTIC_TRADE.search(sentence):
-                country = venue or _fact_market_country(previous)
-            elif not venue and (prior_country := _fact_market_country(previous)):
-                # Resolve immediate follow-up facts without borrowing a country
-                # from an unrelated paragraph or from the publisher's location.
-                if (MARKET_HEADING.fullmatch(previous)
-                        or (MARKET_SCOPE.search(previous) and (
-                            _has_product(product, previous) or MARKET_FOLLOW_UP.match(sentence)
-                            or (GROWTH.search(previous) and GROWTH.search(sentence) and not _sentence_products(previous))))):
-                    country = prior_country
-        yield sentence, original, country
-        previous = sentence
+    heading = ''
+    headline = (_fact_market_country(title) if title and MARKET_SCOPE.search(title)
+                and _has_product(product, title) else '')
+    for paragraph in filter(str.strip, text.splitlines()):
+        # An explicit country heading applies to its following block. Ordinary
+        # sentences only lend context inside their own paragraph.
+        if MARKET_HEADING.fullmatch(paragraph):
+            heading = _fact_market_country(paragraph)
+            continue
+        prior = ''
+        mentions = _country_mentions(paragraph)
+        for sentence, original in _market_fact_spans(paragraph):
+            country = _fact_market_country(sentence)
+            if not country and not (EXPORT_TRADE.search(sentence) or _country_mentions(sentence)):
+                if DOMESTIC_TRADE.search(sentence):
+                    country = venue or _fact_market_country(prior)
+                elif not venue and (prior_country := _fact_market_country(prior)):
+                    if MARKET_SCOPE.search(prior) and (
+                            _has_product(product, prior) or MARKET_FOLLOW_UP.match(sentence)
+                            or (GROWTH.search(prior) and GROWTH.search(sentence) and not _sentence_products(prior))):
+                        country = prior_country
+                if not country and not mentions and SIGNAL.search(sentence) and _has_product(product, sentence):
+                    country = heading or headline
+            yield sentence, original, country
+            prior = sentence
+        if clean_text(paragraph).strip(' .!?') != clean_text(title).strip(' .!?'):
+            headline = ''
+        if mentions or EXPORT_TRADE.search(paragraph):
+            heading = ''
 
 
 def event_key(product, metric, value, unit, period, country, excerpt='', context=''):
@@ -384,7 +407,7 @@ def _event_context(text, title, excerpt):
 
 
 def _has_product(product, text):
-    if is_unnamed_model(product):
+    if is_unnamed_model(product) or SERVICE_NAME.match(clean_text(product)):
         return False
     canonical = normalize_product(product)
     if canonical == 'самокат' and re.search(r'сервис\w*\s+доставк|яндекс\s+лавк|фров|[«"]Самокат[»"]', text, re.I):
@@ -417,8 +440,10 @@ RIGHT_LIST_WORDS = re.compile(r'^\s*' + LIST_SEPARATOR + r'(?P<words>(?:[а-яё
 
 @lru_cache(maxsize=4096)
 def _product_patterns(product):
-    return (product_phrase(product), *(re.compile(r'(?<!\w)' + alias + r'(?!\w)', re.I)
-                                       for alias in ALIASES.get(product, ())))
+    aliases = ALIASES.get(product, ())
+    if product in MARKET_ALIASES:
+        aliases = (*aliases, '(?:' + MARKET_ALIASES[product] + ')')
+    return (product_phrase(product), *(re.compile(r'(?<!\w)' + alias + r'(?!\w)', re.I) for alias in aliases))
 
 
 @lru_cache(maxsize=4096)
@@ -453,13 +478,17 @@ def _direct_product_spans(product, text):
                 continue
             if _is_qualified_product(text, match):
                 continue
+            if product == 'автомобиль' and (
+                    re.search(r'\bгрузов\w*\s*$', text[:match.start()], re.I) or
+                    re.match(r'\s+с\s+пробег\w*', text[match.end():], re.I)):
+                continue
             yield match.span()
 
 
 @lru_cache(maxsize=256)
 def _sentence_products(sentence):
     folded = sentence.replace('ё', 'е').replace('Ё', 'Е')
-    spans = {(start, end, product) for product in product_candidates(sentence)
+    spans = {(start, end, product) for product in market_product_candidates(sentence)
              for start, end in _direct_product_spans(product, folded)}
     ordered = sorted(spans, key=lambda span: (span[0], -span[1], -len(span[2]), span[2]))
     kept = []
@@ -474,6 +503,11 @@ def _direct_count_subject(product, remainder):
     canonical = normalize_product(product)
     if not _has_product(canonical, remainder[:100]):
         return False
+    folded = remainder[:100].replace('ё', 'е').replace('Ё', 'Е')
+    for start, _ in _direct_product_spans(canonical, folded):
+        leading_words = re.findall(r'[а-яёa-z]+', folded[:start], re.I)
+        if all(_quantity_word(word.casefold())[1] in ('ADJF', 'PRTF') for word in leading_words):
+            return True
     expected_nouns = {_quantity_word(word)[0] for word in re.findall(r'[а-яёa-z]+', canonical)
                       if _quantity_word(word)[1] == 'NOUN'}
     for word in list(re.finditer(r'[а-яёa-z]+', remainder, re.I))[:8]:
@@ -539,7 +573,7 @@ def article_body(soup):
 
 def usable_market_excerpt(text):
     return (bool(text) and not re.search(r'\b(?:теги|темы)\s*:|#[a-zа-яё][\w-]*', text, re.I)
-            and not CORPORATE_TRANSACTION.search(text))
+            and not CORPORATE_TRANSACTION.search(text) and not SERVICE_DEMAND.search(text))
 
 
 def reported_interest(text, context=''):
@@ -631,7 +665,7 @@ def market_publication_possible(published, as_of):
 
 def normalize_search_date(value, as_of):
     """Resolve provider dates at ingestion so relative dates stay stable."""
-    value = ' '.join((value or '').split())
+    value = ' '.join(value.split()) if isinstance(value, str) else ''
     stamp = _stamp(value)
     if not stamp:
         match = re.fullmatch(r'(\d{1,3})\s+(day|week|hour|minute)s?\s+ago', value, re.I)
@@ -681,7 +715,7 @@ def _number_belongs(product, sentence, number, offset, length):
     if not candidates:
         return False
     index = min(candidates)[2]
-    if mentions[index][2] != normalize_product(product):
+    if mentions[index][2] != (market_product_kind(product) or normalize_product(product)):
         return False
     for left, right in ((index - 1, index), (index, index + 1)):
         if left < 0 or right >= len(mentions) or mentions[left][2] == mentions[right][2]:
@@ -791,7 +825,7 @@ def _structured(product, entry, text, published_at):
     if not metric.endswith('_growth') and unit not in METRIC_UNITS.get(metric, set()):
         return None
     excerpt = str(entry.get('excerpt') or text).strip()[:1000]
-    if not excerpt or not _has_product(product, excerpt):
+    if not usable_market_excerpt(excerpt) or not _has_product(product, excerpt):
         return None
     # The adapter's typed fields must agree with the preserved source excerpt.
     numbers, counted_numbers = [], []
@@ -821,7 +855,7 @@ def _structured(product, entry, text, published_at):
                 measured=metric != 'mentions')
 
 
-def extract_observations(product, text, country='', published_at='', metadata=None, *, title=''):
+def extract_observations(product, text, country='', published_at='', metadata=None, *, title='', reject=None):
     """Extract explicit typed numbers, otherwise keep one public demand signal."""
     output = []
     for entry in (metadata or {}).get('measurements', []):
@@ -830,7 +864,7 @@ def extract_observations(product, text, country='', published_at='', metadata=No
             output.append(item)
     previous, previous_sentence = [], ''
     report_period = ''
-    for sentence, original_sentence, actual_country in _market_facts(text, product):
+    for sentence, original_sentence, actual_country in _market_facts(text, product, title):
         ellipsis = COUNTRY_ELLIPSIS.fullmatch(sentence)
         if ellipsis and original_sentence == previous_sentence and len(previous) == 1:
             prior = previous[0]
@@ -848,8 +882,23 @@ def extract_observations(product, text, country='', published_at='', metadata=No
         inherited_report_period, report_period = report_period, ''
         if SIGNAL.search(sentence) and GROWTH.search(sentence) and not _sentence_products(sentence):
             report_period = period_from(sentence)
-        if not usable_market_excerpt(sentence) or not _has_product(product, sentence) or not current_market_fact(sentence) or _comparison_baseline(sentence):
+        if not (SIGNAL.search(sentence) or TRANSACTION.search(sentence) or GROWTH.search(sentence)):
             continue
+        if not _has_product(product, sentence):
+            continue
+        current = current_market_fact(sentence)
+        declining = (not current and NEGATIVE.search(sentence) and not FORECAST.search(sentence)
+                     and not HYPOTHETICAL_PURCHASE.search(sentence))
+        if (not usable_market_excerpt(sentence) or _comparison_baseline(sentence)
+                or not (current or declining)):
+            if reject is not None:
+                reason = ('forecast' if FORECAST.search(sentence) else 'decline' if NEGATIVE.search(sentence)
+                          else 'excluded_claim')
+                reject(reason)
+            continue
+        if not actual_country:
+            if reject is not None:
+                reject('geography_unproven')
         period = period_from(sentence) or (period_from(original_sentence) if not FORECAST.search(original_sentence) else '')
         if not period and (stamp := _stamp(published_at)):
             if match := re.search(MONTH_SPAN, sentence, re.I):
@@ -894,7 +943,15 @@ def extract_observations(product, text, country='', published_at='', metadata=No
                 value *= 1_000_000_000
             elif scale:
                 value *= 1_000_000
-            if raw_unit.startswith(('%', 'процент')):
+            if not math.isfinite(value) or value <= 0:
+                continue
+            factor = (not raw_unit and value > 1 and not scale
+                      and re.match(r'\s+раз(?:а)?\b', sentence[match.end():], re.I)
+                      and re.search(r'\bв\s*$', sentence[:match.start()], re.I)
+                      and GROWTH.search(local))
+            if factor:
+                unit, value = 'percent', (value - 1) * 100
+            elif raw_unit.startswith(('%', 'процент')):
                 unit = 'percent'
             elif raw_unit.startswith(('руб', '₽')):
                 unit = 'RUB'
@@ -921,7 +978,11 @@ def extract_observations(product, text, country='', published_at='', metadata=No
                 unit = 'units'
             metric_context, metric_position = _metric_context(sentence, local, offset, match.start())
             metric = _metric_for(metric_context, metric_position, unit)
+            if declining and (unit == 'percent' or not re.search(r'\b(?:до|to)\s*$', local[:match.start() - offset], re.I)):
+                continue
             if not metric or not actual_period:
+                if reject is not None:
+                    reject('period_unproven' if metric else 'metric_unproven')
                 continue
             if unit in ('RUB', 'USD', 'EUR'):
                 # Unit prices are not the total value of a market's sales.
@@ -938,7 +999,7 @@ def extract_observations(product, text, country='', published_at='', metadata=No
                 continue
             if unit in ('units', 'orders', 'queries', 'mentions', 'contracts') and not value.is_integer():
                 continue
-            if metric.endswith('_growth') and not _percentage_change(
+            if metric.endswith('_growth') and not factor and not _percentage_change(
                     local, match.start() - offset, sentence[match.end() + suffix.end():], metric_context):
                 continue
             sentence_measures.append(dict(metric=metric, value=value, unit=unit, period=actual_period,
@@ -948,9 +1009,12 @@ def extract_observations(product, text, country='', published_at='', metadata=No
             previous = sentence_measures
         if actual_country:
             output.extend(sentence_measures)
-            if not sentence_measures and (excerpt := _reported_product_excerpt(product, sentence, text)):
+        if actual_country and current and not sentence_measures:
+            if excerpt := _reported_product_excerpt(product, sentence, text):
                 output.append(dict(metric='public_signal', value=None, unit='', period=period or inherited_report_period,
                     country=actual_country, published_at=published_at, excerpt=excerpt[:1000], measured=False))
+            elif reject is not None:
+                reject('demand_unproven')
     unique = {}
     for item in output:
         context = _event_context(text, title, item['excerpt'])
@@ -983,20 +1047,35 @@ DEMAND_METRICS = {'sales', 'purchases', 'orders', 'searches',
 
 
 @lru_cache(maxsize=2048)
-def _parsed_market_text(product, content, country, published_at):
+def _parsed_market_text(product, content, country, published_at, title=''):
     # Source text is part of the key, so edited sources are revalidated.
     # Extraction rules are fixed for the lifetime of this in-memory cache.
-    return extract_observations(product, content, country, published_at)
+    return extract_observations(product, content, country, published_at, title=title)
+
+
+@lru_cache(maxsize=1024)
+def _parsed_declines(product, content, published_at, title):
+    return tuple(market_declines(product, content, published_at, title=title))
 
 
 def _validated_excerpt(item, as_of):
     excerpt = item.get('excerpt') or ''
     if not usable_market_excerpt(excerpt) or not _has_product(item['name'], excerpt) or not _current_fact(item, as_of):
         return ''
-    public = item['metric'] == 'public_signal'
-    value, unit = item['value'], item['unit']
-    if not public:
-        if item['metric'] not in DEMAND_METRICS or not item['measured']:
+    if item['metric'] == 'imports':
+        return (excerpt if domain_of(item['url']) == 'comtradeapi.un.org'
+                and _structured(item['name'], item, excerpt, item['published_at']) else '')
+    return _validate_saved_claim(item['name'], item.get('text') or '', item.get('title') or '', excerpt,
+                                 item['country'], item['published_at'] or '', item['period'], item['metric'],
+                                 item['unit'], item['value'], item['measured'])
+
+
+@lru_cache(maxsize=4096)
+def _validate_saved_claim(name, source, title, excerpt, country, published, period, metric, unit, value, measured):
+    public = metric == 'public_signal'
+    decline = metric == 'demand_decline'
+    if not (public or decline):
+        if metric not in DEMAND_METRICS or not measured:
             return ''
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             return ''
@@ -1004,17 +1083,19 @@ def _validated_excerpt(item, as_of):
             return ''
     # Old typed rows must pass the corrected number/product association too.
     # A source can supply preceding context, but it cannot substitute a separate claim.
-    source = item.get('text') or ''
     saved = clean_text(excerpt).strip(' .!?')
     # Preserve context (including evidence of venue, buyer or export) whenever
     # this source contains the saved excerpt. Some legacy rows have excerpts
     # from an independent provider and their stored source contains a summary.
     scopes = [source] if source and saved in clean_text(source) else [excerpt, source]
     for content in scopes:
-        for row in _parsed_market_text(item['name'], content, item['country'], item.get('published_at') or ''):
-            if (row['metric'] == item['metric'] and row['unit'] == unit
-                    and row['country'] == item['country'] and row['period'] == item['period']
-                    and (public or (row['value'] is not None and math.isclose(row['value'], value, rel_tol=1e-12)))):
+        parsed = (_parsed_declines(name, content, published, title) if decline else
+                  _parsed_market_text(name, content, country, published, title))
+        for row in parsed:
+            if (row['metric'] == metric and (row['unit'] == unit or (decline and not measured))
+                    and row['country'] == country and row['period'] == period
+                    and (public or (decline and not measured) or
+                         (row['value'] is not None and math.isclose(row['value'], value, rel_tol=1e-12)))):
                 checked = clean_text(row['excerpt']).strip(' .!?')
                 if not GENERAL_ARTICLE.search(row['excerpt']) and (checked in saved or saved in checked):
                     return row['excerpt']
@@ -1022,8 +1103,8 @@ def _validated_excerpt(item, as_of):
 
 
 def market_declines(product, text, published_at, *, title=''):
-    """Keep dated decreases separate from the positive demand ranking."""
-    for sentence, _, country in _market_facts(text, product):
+    """Keep dated decreases and their explicitly associated magnitudes."""
+    for sentence, _, country in _market_facts(text, product, title):
         sentence = sentence.strip()
         if (not sentence or len(sentence) > 1000 or not usable_market_excerpt(sentence)
                 or not NEGATIVE.search(sentence) or not SIGNAL.search(sentence) or FORECAST.search(sentence)
@@ -1033,9 +1114,23 @@ def market_declines(product, text, published_at, *, title=''):
         period = period_from(sentence)
         if not country or not (period or published_at):
             continue
-        yield dict(metric='demand_decline', value=None, unit='', period=period, country=country,
-                   published_at=published_at, excerpt=sentence, measured=False,
-                   event_key=event_key(product, 'demand_decline', None, '', period, country,
+        value = None
+        for number in NUMBER.finditer(sentence):
+            suffix = SCALE_UNIT.match(sentence[number.end():])
+            local, offset = _number_context(sentence, number)
+            if (suffix['unit'] == '%' and NEGATIVE.search(local)
+                    and _number_belongs(product, sentence, number, offset, len(local))
+                    and (METRIC_WORDS['sales'].search(local) or METRIC_WORDS['purchases'].search(local)
+                         or METRIC_WORDS['orders'].search(local) or re.search(r'\bспрос\b', local, re.I))
+                    and re.search(r'(?:\b(?:на|by)\s+|[-−]\s*)$', sentence[:number.start()], re.I)):
+                amount = float(re.sub(r'[ \u00a0\u202f]', '', number[0]).replace(',', '.'))
+                if 0 < amount <= 100:
+                    value = -amount
+                break
+        unit = 'percent' if value is not None else ''
+        yield dict(metric='demand_decline', value=value, unit=unit, period=period, country=country,
+                   published_at=published_at, excerpt=sentence, measured=value is not None,
+                   event_key=event_key(product, 'demand_decline', value, unit, period, country,
                                        sentence, _event_context(text, title, sentence)))
 
 
@@ -1045,26 +1140,17 @@ def market_assessment_key(countries):
 
 def market_assessment_facts(store, countries, *, facts=None, as_of=None):
     as_of = as_of or datetime.now(timezone.utc)
-    positives = _accepted_facts(store, countries, as_of) if facts is None else facts
+    facts = _accepted_facts(store, countries, as_of) if facts is None else facts
+    positives = [item for item in facts if item['metric'] not in ('demand_decline', 'imports')]
     products = {}
     for item in sorted(positives, key=lambda row: (row['measured'], row['metric'].endswith('_growth'),
                                                   row['published_at'], -row['source_id']), reverse=True):
         group = products.setdefault(item['product_id'], [])
         if len(group) < 4 and not any(row['event_key'] == item['event_key'] for row in group):
             group.append(item)
-    if products:
-        placeholders = ','.join('?' for _ in products)
-        rows = store.query(f"""SELECT o.*,p.name,s.text,s.title,s.url FROM market_observations o
-            JOIN products p ON p.id=o.product_id JOIN sources s ON s.id=o.source_id
-            WHERE o.metric='demand_decline' AND o.product_id IN ({placeholders})
-            ORDER BY o.published_at DESC,o.id DESC""", tuple(products))
-        for row in rows:
-            group = products[row['product_id']]
-            if (len(group) >= 5 or row['country'] not in countries or not _current_fact(row, as_of)
-                    or any(item['metric'] == 'demand_decline' and item['excerpt'] == row['excerpt'] for item in group)):
-                continue
-            if any(item['excerpt'] == row['excerpt'] and item['country'] == row['country']
-                   for item in market_declines(row['name'], row['text'], row['published_at'], title=row['title'])):
+    for row in facts:
+        if row['metric'] == 'demand_decline' and (group := products.get(row['product_id'])):
+            if len(group) < 5 and not any(item['metric'] == 'demand_decline' and item['excerpt'] == row['excerpt'] for item in group):
                 group.insert(1, row)
     groups = list(products.values())
     fields = ('product_id', 'source_id', 'excerpt', 'metric', 'value', 'unit', 'period', 'country', 'published_at',
@@ -1072,41 +1158,6 @@ def market_assessment_facts(store, countries, *, facts=None, as_of=None):
     return [dict({key: row[key] for key in fields}, product=row['name'])
             for position in range(5) for group in groups if position < len(group)
             for row in [group[position]]]
-
-
-def publication_order(rows, review=None, declines=(), *, optimistic=False):
-    """Lexicographic evidence tiers, followed by grounded interpretation.
-
-    Independent publishers corroborate an event, with saturation at two.
-    More publications never outrank a stronger demand signal.
-    """
-    originals = {}
-    for row in sorted(rows, key=lambda row: row['source_id']):
-        originals.setdefault(row['event_key'], row)
-    growth = [row for row in originals.values() if row['metric'].endswith('_growth')
-              or (GROWTH.search(row['excerpt']) and SIGNAL.search(row['excerpt']))]
-    quality = 2 if any(row['measured'] and row['metric'].endswith('_growth') for row in growth) else bool(growth)
-    def period_end(row):
-        bounds = _period_bounds(row.get('period') or '')
-        stamp = _stamp(row.get('published_at') or '')
-        if bounds and stamp:
-            return min(bounds[1], stamp.date()).toordinal()
-        return bounds[1].toordinal() if bounds else stamp.date().toordinal() if stamp else 0
-    contradicted = any(period_end(row) >= max(map(period_end, growth or rows)) for row in declines)
-    direction = (review or {}).get('direction')
-    interpretation = {'emerging': 2, 'rising': 2, 'stable': 1, 'falling': -1, 'unclear': -1}.get(direction, 0)
-    if optimistic:
-        interpretation = 2 if growth else 1
-    # A model cannot promote growth contradicted by a newer verified decline.
-    if contradicted:
-        quality, interpretation = -1, -1
-    elif not growth and interpretation == 2:
-        interpretation = 0
-    publishers = {domain_of(row['url']) for row in originals.values()}
-    newest = max((_stamp(row.get('published_at') or '').date().toordinal()
-                  for row in originals.values() if _stamp(row.get('published_at') or '')), default=0)
-    return (-int(quality), -interpretation, -min(len(publishers), 2), -newest,
-            rows[0]['name'].casefold(), rows[0]['product_id'])
 
 
 def _accepted_facts(store, countries, as_of, product_id=None):
@@ -1121,8 +1172,10 @@ def _accepted_facts(store, countries, as_of, product_id=None):
         product = next((row for row in products if row['id'] == product_id), None)
         if not product:
             return []
-        kind = normalize_product(product['name'])
-        ids = [row['id'] for row in products if normalize_product(row['name']) == kind]
+        kind = market_product_kind(product['name'])
+        if not kind:
+            return []
+        ids = [row['id'] for row in products if market_product_kind(row['name']) == kind]
         selected_ids = ' AND {alias}.product_id IN (' + ','.join('?' for _ in ids) + ')'
         params += tuple(ids)
     observations = store.query('''SELECT o.id AS observation_id,o.product_id,o.metric,o.value,o.unit,
@@ -1135,11 +1188,13 @@ def _accepted_facts(store, countries, as_of, product_id=None):
         LEFT JOIN market_observation_sources l ON l.observation_id=o.id
         JOIN sources s ON s.id=COALESCE(l.source_id,o.source_id)
         WHERE o.country IN (''' + placeholders + ')' + selected_ids.format(alias='o') + '''
+        AND (COALESCE(NULLIF(l.published_at,''),NULLIF(s.published_at,''),o.published_at) >= '2025' OR
+             COALESCE(NULLIF(l.published_at,''),NULLIF(s.published_at,''),o.published_at) = '' OR
+             LENGTH(COALESCE(NULLIF(l.published_at,''),NULLIF(s.published_at,''),o.published_at)) < 10)
         ORDER BY o.published_at DESC,o.created_at DESC,o.id DESC''', params)
     output = []
-    from .normalization import is_plausible_product_name
     for item in observations:
-        if not is_plausible_product_name(item['name']):
+        if not market_product_kind(item['name']):
             continue
         excerpt = _validated_excerpt(item, as_of)
         if excerpt:
@@ -1156,10 +1211,10 @@ def _accepted_facts(store, countries, as_of, product_id=None):
             WHERE o.product_id=ms.product_id AND (o.source_id=ms.source_id OR l.source_id=ms.source_id))
         ORDER BY ms.created_at DESC,ms.id DESC''', params)
     for source in legacy:
-        if not is_plausible_product_name(source['name']):
+        if not market_product_kind(source['name']):
             continue
         text = source['text'] or source['description'] or source['title'] or ''
-        for extracted in _parsed_market_text(source['name'], text, source['country'], source['published_at']):
+        for extracted in _parsed_market_text(source['name'], text, source['country'], source['published_at'], source['title']):
             item = {**source, **extracted, 'observation_id': None}
             if item['country'] in countries:
                 excerpt = _validated_excerpt(item, as_of)
@@ -1168,21 +1223,20 @@ def _accepted_facts(store, countries, as_of, product_id=None):
     # Re-evaluate legacy identities without deleting any source link.
     for item in output:
         context = _event_context(item.get('text') or '', item.get('title') or '', item['excerpt'])
-        item['event_key'] = event_key(item['name'], item['metric'], item['value'], item['unit'],
+        item['event_key'] = event_key(market_product_kind(item['name']), item['metric'], item['value'], item['unit'],
                                       item['period'], item['country'], item['excerpt'], context)
     # Aggregate old model-specific observations into the product kind without
     # changing or splitting any existing workspace.
     product_ids = {}
     for row in products:
-        try:
-            kind = normalize_product(row['name'])
-        except ValueError:
+        kind = market_product_kind(row['name'])
+        if not kind:
             continue
         existing = product_ids.get(kind)
         if existing is None or (clean_text(row['name']) == kind and not existing[1]):
             product_ids[kind] = (row['id'], clean_text(row['name']) == kind, row['name'])
     for item in output:
-        kind = normalize_product(item['name'])
+        kind = market_product_kind(item['name'])
         selected = product_ids[kind]
         item['name'] = selected[2] if selected[1] else kind
         item['product_id'] = selected[0]
@@ -1254,31 +1308,35 @@ def import_statistics(store, countries):
 
 
 def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
-    """Compare measured cohorts; otherwise show independent publication signals."""
+    """Calculate a common 0–100 index from validated observations."""
     as_of = as_of or datetime.now(timezone.utc)
     facts = _accepted_facts(store, countries, as_of)
-    by_product, cohorts = defaultdict(list), defaultdict(dict)
+    by_product = defaultdict(list)
+    indexed_facts = []
     for item in facts:
-        by_product[item['product_id']].append(item)
-        if item['measured']:
-            cohort = (item['metric'], item['unit'], item['period'], item['country'])
-            current = cohorts[cohort].get(item['product_id'])
-            if current is None or (item['published_at'], item['event_key']) > (current['published_at'], current['event_key']):
-                cohorts[cohort][item['product_id']] = item
-    order = list(METRICS)
-    # Only one comparable cohort can define a common percentage scale.  A
-    # single observation cannot establish a comparison between products.
-    comparable = [(key, products) for key, products in cohorts.items()
-                  if len(products) >= 2 and max(row['value'] for row in products.values()) > 0]
-    comparable.sort(key=lambda pair: (-len(pair[1]), order.index(pair[0][0]),
-                                     -_period_bounds(pair[0][2])[0].toordinal(), pair[0][1:]))
-    selected = comparable[0][1] if comparable else {}
-    maximum = max((row['value'] for row in selected.values()), default=0)
-    prepared = market_assessment_facts(store, countries, facts=facts, as_of=as_of)
-    declines = defaultdict(list)
-    for fact in prepared:
-        if fact['metric'] == 'demand_decline':
-            declines[fact['product_id']].append(fact)
+        published = _stamp(item['published_at'])
+        latest = published.date() if published else as_of.date()
+        interval = _period_bounds(item['period'] or '')
+        fact_date = min(latest, interval[1]) if interval else latest
+        if (as_of.date() - fact_date).days > MARKET_ACTIVITY_DAYS:
+            continue
+        metric = item['metric']
+        change = (item['value'] if item['measured'] else -1 if metric == 'demand_decline' else
+                  1 if GROWTH.search(item['excerpt']) else None) if (
+                      metric.endswith('_growth') or metric in ('public_signal', 'demand_decline')) else None
+        # A tender or a seller's narrow assortment has a different scope from
+        # a market-level sales series. Keep it as activity and exclude its value
+        # from cross-product volume comparisons.
+        limited_scope = bool(re.search(
+            r'\b(?:тендер\w*|контракт\w*|аукцион\w*|на\s+маркетплейс\w*|'
+            r'по\s+данным\s+(?:ozon|wildberries)|на\s+сумм\w*|'
+            r'(?:восстановлен|складн|премиальн)\w*|(?:серия|модель)\s+[a-z])\b', item['excerpt'], re.I))
+        comparable = bool(item['measured'] and item['period'] and not limited_scope)
+        normalized = {**item, 'fact_date': fact_date, 'change': change, 'comparable': comparable,
+                      'limited_scope': limited_scope, 'publisher': domain_of(item['url'])}
+        indexed_facts.append(normalized)
+        by_product[item['product_id']].append(normalized)
+    indices = market_index(indexed_facts, countries, as_of.date())
     reviews = {}
     if assessment:
         cached = store.one('SELECT value FROM cache WHERE key=? AND expires_at>?',
@@ -1286,84 +1344,41 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
         if cached:
             try:
                 data = json.loads(cached['value'])
-                if data['facts'] == prepared:
+                if data['facts'] == market_assessment_facts(store, countries, facts=facts, as_of=as_of):
                     reviews = {row['product_id']: row for row in data['reviews']}
             except (ValueError, KeyError, TypeError):
                 pass
-    result, chosen = [], set()
-    def append(item, measured, demand_percent=None):
-        pid = item['product_id']
-        if pid in chosen:
-            return
+    ranked = sorted(indices, key=lambda pid: (-indices[pid]['demand_percent'], by_product[pid][0]['name'], pid))
+    result = []
+    for pid in ranked[:limit]:
         evidence = by_product[pid]
-        measures = {row['event_key']: row for row in evidence if row['measured']}
-        sources = {}
-        for row in evidence:
-            sources.setdefault(row['url'], row['source_id'])
+        direct = [row for row in evidence if row['metric'] not in ('imports', 'demand_decline')]
+        detail = max(direct, key=lambda row: (row['measured'], row['fact_date'], -row['source_id']))
+        basis = measurement_basis(detail) if detail['measured'] else _public_basis(detail)
+        measures = {row['event_key']: {key: row[key] for key in (
+            'observation_id', 'source_id', 'metric', 'value', 'unit', 'period', 'country', 'excerpt', 'url', 'published_at')}
+                    for row in direct if row['measured']}
         originals = {}
-        for row in sorted(evidence, key=lambda row: row['source_id']):
-            originals.setdefault(row['event_key'], row)
-        if measured:
-            basis = measurement_basis(item)
-        else:
-            # Select the most specific saved fact for the label, without changing rank.
-            detail = max((row for row in evidence if not row['measured']), key=lambda row: (
-                bool(re.search(r'\d+(?:[.,]\d+)?\s*(?:%|раз\w*)', _public_basis(row))),
-                row['published_at'], row['created_at'], row['event_key']))
-            basis = _public_basis(detail)
-        # A relative position in a cohort is a ranking aid, not a reported
-        # percentage. Only show a value actually extracted and validated from
-        # a source; keep its metric, period and geography with the value.
-        percentages = [row for row in evidence if row['measured'] and row['unit'] == 'percent']
-        percentage = max(percentages, key=lambda row: (row['published_at'], row['created_at'], row['event_key']), default=None)
-        result.append({'id': pid, 'name': item['name'], 'basis': basis, 'descriptions': basis,
-                       'measured': measured, 'measurements': list(measures.values()),
-                       'demand_percent': percentage['value'] if percentage else None,
-                       'percent_basis': measurement_basis(percentage) if percentage else '',
-                       'count': len({domain_of(row['url']) for row in originals.values()}),
-                       'source_ids': sorted(sources.values())})
-        ranked = result[-1]
-        contradicted = publication_order(evidence, declines=declines[pid])[0] == 1
-        compared = demand_percent is not None and not contradicted
-        ranked['rank_key'] = (None if compared else
-                              publication_order(evidence, reviews.get(pid), declines[pid]))
-        ranked['rank_potential'] = (None if compared else
-                                    publication_order(evidence, declines=declines[pid], optimistic=True))
-        ranked['rank_reason'] = ('Сопоставимый показатель за одинаковый период и в одинаковых единицах.'
-            if demand_percent is not None else
-            'Проверенные признаки динамики, оценка фактов, независимое подтверждение и свежесть.')
-        if declines[pid] and ranked['rank_key'] and ranked['rank_key'][0] == 1:
-            ranked['rank_reason'] = 'Более позднее подтверждение спада ограничивает перспективность.'
+        for row in direct:
+            originals.setdefault(row['event_key'], row['publisher'])
+        scored = indices[pid]
+        market_labels = ', '.join(market['country'] for market in scored['index_inputs'])
+        rank_reason = (f'Рынки с данными — {market_labels}. Уверенность — {scored["confidence"]}. '
+                       'Уровень спроса, динамика и импорт учитываются по сопоставимым данным.')
+        row = {'id': pid, 'name': detail['name'], 'basis': basis, 'descriptions': basis, **scored,
+               'measured': detail['measured'], 'measurements': list(measures.values()), 'rank_reason': rank_reason,
+               'percent_basis': f'Индекс востребованности {scored["demand_percent"]:g}%\n{basis}',
+               'count': len(set(originals.values())), 'source_ids': sorted({item['source_id'] for item in evidence})}
         if pid in reviews:
-            review = reviews[pid]
-            result[-1]['trend'] = review
-            for source_id in review['source_ids']:
-                if source_id not in sources.values():
-                    source = store.one('SELECT url FROM sources WHERE id=?', (source_id,))
-                    if source:
-                        sources.setdefault(source['url'], source_id)
-            result[-1].update(source_ids=sorted(sources.values()))
-        chosen.add(pid)
-    for item in sorted(selected.values(), key=lambda row: (-row['value'], row['name'].casefold(), row['product_id'])):
-        if publication_order(by_product[item['product_id']], declines=declines[item['product_id']])[0] == 1:
-            continue
-        if len(result) >= limit:
-            break
-        append(item, True, 100 * item['value'] / maximum)
-    # Publication activity is an explicit proxy, never a measured demand %.
-    remaining = sorted(by_product.values(), key=lambda rows:
-        publication_order(rows, reviews.get(rows[0]['product_id']), declines[rows[0]['product_id']]))
-    for rows in remaining:
-        if len(result) >= limit:
-            break
-        item = min(rows, key=lambda row: (not row['measured'], row['event_key']))
-        comparable_item = selected.get(item['product_id'])
-        append(item, bool(item['measured']), 100 * comparable_item['value'] / maximum if comparable_item else None)
-    preliminary = any(row['demand_percent'] is None for row in result) or not result
-    caption = ('Предварительный рейтинг по публичным признакам спроса: динамика, оценка фактов, независимые публикации и свежесть' if preliminary else
-               'Измеренные показатели: сравнение внутри одинаковых периодов и единиц')
+            row['trend'] = reviews[pid]
+        result.append(row)
+    preliminary = not result or any(row['confidence'] == 'ограниченная' for row in result)
+    caption = ('Индекс востребованности — сравнительная оценка по наблюдаемым рыночным данным. '
+               '50% соответствует середине шкалы при нейтральных или неполных данных. '
+               'Уверенность указана отдельно для каждой группы.')
     ranked_ids = {row['id'] for row in result}
     publication_days = (_stamp(item['published_at'] or '') for item in facts if item['product_id'] in ranked_ids)
     newest = max((stamp.date() for stamp in publication_days if stamp), default=None)
-    return {'rows': result, 'caption': caption, 'preliminary': preliminary,
+    return {'rows': result, 'caption': caption, 'preliminary': preliminary, 'groups': len(indices),
+            'index_version': INDEX_VERSION, 'as_of': as_of.date().isoformat(),
             'latest_publication': newest.isoformat() if newest else None}

@@ -338,6 +338,7 @@ class Window(QMainWindow):
         self.market_table = QTableWidget(0, 3)
         self.market_table.setObjectName('marketTable')
         self.market_table.setHorizontalHeaderLabels(['Товар', 'Спрос', 'Источники'])
+        self.market_table.horizontalHeaderItem(1).setToolTip('Расчётный индекс востребованности от 0 до 100%')
         self.market_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.market_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.market_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
@@ -437,7 +438,7 @@ class Window(QMainWindow):
             percent = row.get('demand_percent')
             evidence = QTableWidgetItem('—' if percent is None else f'{percent:g}%'.replace('.', ','))
             evidence.setToolTip((row.get('percent_basis') or basis) + '\n' + row.get('rank_reason', '') +
-                                ('\nПодтверждённого процентного показателя нет.' if percent is None else ''))
+                                ('\n' + basis if trend and row.get('percent_basis') else ''))
             self.market_table.setItem(index, 0, name)
             self.market_table.setItem(index, 1, evidence)
             sources = button('Подтверждения · ' + str(row.get('count', len(row.get('source_ids', [])))),
@@ -788,6 +789,7 @@ class Window(QMainWindow):
         self.clear_guide()
         (self.market_research_notice if kind == 'market' else self.company_research_notice).hide()
         if kind == 'market':
+            self._market_run_snapshot = False
             self.clear_guide()
             self.market_research_notice.setText('Идёт исследование рынка…')
             self.market_research_notice.show()
@@ -830,17 +832,8 @@ class Window(QMainWindow):
                 self.guide(message, tone='error')
             else:
                 self.guide(message, tone='error')
-        last_market_refresh = None
-        def progress(message):
-            nonlocal last_market_refresh
-            if kind == 'market' and not token.is_set() and message.startswith('Сохранены данные рынка:'):
-                current = time.monotonic()
-                if last_market_refresh is None or current - last_market_refresh >= 1:
-                    last_market_refresh = current
-                    self.refresh_market()
         self.submit(operation, self.research_done, finished=self.research_finished, failed=failed,
-                    context='Исследование', busy_message='Идёт поиск…', cancel=self.cancel_research, run_id=run_id,
-                    progress_callback=progress if kind == 'market' else None)
+                    context='Исследование', busy_message='Идёт поиск…', cancel=self.cancel_research, run_id=run_id)
 
     def cancel_research(self):
         if self.research_cancel is not None:
@@ -858,7 +851,11 @@ class Window(QMainWindow):
                 self._market_notice_countries = json.dumps(self.countries, ensure_ascii=False)
                 self.clear_guide()
                 message = result.get('message')
-                if result.get('run_id'):
+                if (ranking := result.get('ranking')) is not None:
+                    self._market_run_snapshot = True
+                    self._market_loaded_countries = tuple(self.countries)
+                    self._show_market(ranking)
+                elif result.get('run_id'):
                     message = market_summary(self.store, result['run_id'], self.countries,
                                              count=result.get('count', len(self.market_rows)))['message']
                 self.market_research_notice.setText(message or 'Исследование закончено. Результаты сохранены.')
@@ -891,7 +888,7 @@ class Window(QMainWindow):
             check.setEnabled(True)
         self.market_start.show()
         self.company_start.show()
-        if kind == 'market':
+        if kind == 'market' and not getattr(self, '_market_run_snapshot', False):
             self.refresh_market()
         self.refresh_companies()
         self.update_resume_labels()
@@ -968,6 +965,7 @@ class Window(QMainWindow):
             return
         runs = self.store.query("""SELECT * FROM job_runs WHERE status IN
             ('paused','failed','running','interrupted','complete_partial')
+            AND kind!='market'
             AND reason NOT IN ('pass_limit','ai_pending')
             AND (status!='complete_partial' OR EXISTS(SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id AND q.status!='done'))
             AND (kind NOT LIKE 'manual:%' OR EXISTS(SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id))
@@ -985,10 +983,7 @@ class Window(QMainWindow):
             self.countries = countries
             self.country_button.setText(self.country_text())
             self.refresh_market()
-            if run['kind'] == 'market':
-                self.tabs.setCurrentIndex(0)
-                self.start_research('market', run_id=run['id'], recovery=True)
-            elif run['product_id']:
+            if run['product_id']:
                 self.open_product(run['product_id'])
                 self.start_research('companies', run_id=run['id'], manual_resume=run['kind'].startswith('manual:'), recovery=True)
             self.guide('Восстанавливаем сохранённый поиск. Используются доступные бесплатные источники.')

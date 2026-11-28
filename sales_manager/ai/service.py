@@ -464,12 +464,14 @@ class AIService:
         self._market_transport = threading.local()
 
     @contextmanager
-    def market_transport(self, checkpoint, deadline):
+    def market_transport(self, checkpoint, deadline, *, cached_only=False):
         self._market_transport.guard = checkpoint, deadline
+        self._market_transport.cached_only = cached_only
         try:
             yield
         finally:
             del self._market_transport.guard
+            del self._market_transport.cached_only
 
     def _http(self):
         if self._client is None:
@@ -1022,6 +1024,9 @@ class AIService:
                 except (TypeError, ValueError, KeyError):
                     pass
                 self.store.execute('DELETE FROM cache WHERE key=? AND value=?', (key, cached['value']))
+            if (operation in ('market_review', 'product_names')
+                    and getattr(self._market_transport, 'cached_only', False)):
+                return []
             try:
                 response = self._review_completion([key], model, system, prompt, _list_schema(properties), operation)
                 rows = _completion_data(response)['results']

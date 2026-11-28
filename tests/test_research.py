@@ -170,7 +170,7 @@ def test_market_needs_explicit_evidence_and_groups_brands(service):
     assert service.store.one('SELECT COUNT(*) n FROM market_signals')['n'] == 1
 
 
-def test_pause_persists_queue_and_resume_reuses_same_run(service):
+def test_explicit_cancellation_keeps_queue_and_new_search_uses_a_new_run(service):
     stopped = threading.Event()
     stopped.set()
     provider = Mock(search=Mock(return_value=[]))
@@ -179,9 +179,11 @@ def test_pause_persists_queue_and_resume_reuses_same_run(service):
         assert first['status'] == 'interrupted'
         assert not provider.search.called
         second = service.research_market(['Россия'])
-    assert first['run_id'] == second['run_id']
+    assert first['run_id'] != second['run_id']
     assert second['status'] == 'complete'
-    assert service.store.one("SELECT COUNT(*) n FROM job_queue WHERE status!='done'")['n'] == 0
+    assert service.store.one("SELECT COUNT(*) n FROM job_queue WHERE run_id=? AND status!='done'",
+                             (first['run_id'],))['n'] > 0
+    assert not second['pending']
 
 
 def test_legacy_route_uses_other_sources_after_primary_success(service):
@@ -241,11 +243,13 @@ def test_market_routes_web_once_and_sweeps_categories_before_next_country(servic
     with patch.object(service, '_providers', return_value={'exa': Mock(), 'firecrawl': Mock(), 'gdelt': Mock()}), patch.object(service, '_run', return_value={}) as run:
         service.research_market(['Россия', 'Казахстан'])
     tasks = run.call_args.args[3]
-    web_tasks = [task for task in tasks if task['provider'] != 'gdelt']
+    web_tasks = [task for task in tasks if task['provider'] == 'exa']
     assert {task['country'] for task in web_tasks[:6]} == {'Россия', 'Казахстан'}
     assert all(task['country'] == '' for task in tasks if task['provider'] == 'gdelt')
+    assert all(task['country'] == '' and 'Казахстан' in task['query']
+               for task in tasks if task['provider'] == 'firecrawl')
     assert {task['provider'] for task in tasks} == {'exa', 'firecrawl', 'gdelt'}
-    assert len(tasks) == len(CATEGORIES) * (2 * 2 + 1)
+    assert len(tasks) == len(CATEGORIES) * 4
     assert len({(t['provider'],t['query'],t['country']) for t in tasks}) == len(tasks)
     assert not any(t['provider'] == 'web' for t in tasks)
 

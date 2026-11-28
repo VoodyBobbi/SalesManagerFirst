@@ -6,10 +6,7 @@ import re
 import unicodedata
 from functools import lru_cache
 
-COUNTRIES = ['Россия', 'Беларусь', 'Казахстан', 'Армения', 'Азербайджан',
-             'Кыргызстан', 'Молдова', 'Таджикистан', 'Туркменистан', 'Узбекистан']
-COUNTRY_CODES = dict(zip(COUNTRIES, ['RU', 'BY', 'KZ', 'AM', 'AZ', 'KG', 'MD', 'TJ', 'TM', 'UZ']))
-COUNTRY_QIDS = dict(zip(COUNTRIES, ['Q159', 'Q184', 'Q232', 'Q399', 'Q227', 'Q813', 'Q217', 'Q863', 'Q874', 'Q265']))
+from .geography import COUNTRIES, COUNTRY_CODES, COUNTRY_QIDS, COUNTRY_PATTERNS
 
 CONSUMER_ELECTRONICS = 'потребительская электроника и гаджеты'
 IT_EQUIPMENT = 'серверное, сетевое и IT-оборудование'
@@ -101,7 +98,7 @@ _GOODS_HEAD = re.compile(
     r'чехол|насадка|крышка|фильтр|комплект|модуль|аксессуар|робот|станция|установка|машина|устройство|'
     r'система|оборудование|аппарат|прибор|камера|фен|маска|сумка|щетка|зажим|крепление|'
     r'микросхема|материал|концентрат|реагент|пластина|смазка|пленка)$')
-_NON_GOODS = {'товар', 'изделие', 'продукция', 'решение', 'интерес', 'рынок', 'услуга',
+_NON_GOODS = {'товар', 'изделие', 'продукция', 'решение', 'интерес', 'рынок', 'услуга', 'аренда', 'прокат', 'лизинг',
               'акция', 'облигация', 'кредит', 'цена', 'день', 'год', 'месяц', 'перевод',
               'работа', 'проект', 'квартира', 'реклама', 'внимание', 'период', 'поставка',
               'компания', 'продавец', 'покупатель', 'магазин', 'организация',
@@ -121,6 +118,33 @@ _PRODUCT_END = re.compile(
     r'[,.;:!?…«»]|\s+(?:в|во|на|по|из|за)\s+|'
     r'\s+(?:вырос|увелич|раст|состав|сниз|сократ|упал|подня|достиг|подорож|'
     r'пользу|стал|сдел|оказ|превыс|появ|начал|отмет|продаж|закупк|состав)[а-я]*\b')
+
+# These rules apply to market categories. Explicit branches and names entered
+# when searching for buyers keep their existing identity.
+MARKET_ALIASES = {
+    'электромобиль': r'(?:(?:легков\w*\s+)?электромобил\w*|электрокар\w*|electric cars?)',
+    'грузовик': r'(?:(?:тяжел\w*\s+)?грузов\w*\s+автомобил\w*|грузовик\w*|heavy trucks?)',
+    'автомобиль': (r'(?:легков\w*\s+)?автомобил\w*|'
+                   r'(?:легков\w*|немецк\w*|(?:южно)?корейск\w*|японск\w*|китайск\w*|премиальн\w*)\s+машин\w*'),
+    'мотоцикл': r'мотоцикл\w*|motorcycles?',
+    'игровая приставка': r'игров\w*\s+(?:приставк|консол)\w*|game consoles?|playstation|xbox|nintendo switch',
+    'электрическая лампа': r'(?:электрическ\w*|светодиодн\w*)\s+ламп\w*',
+    'аэрогриль': r'аэрогрил\w*|air fryers?',
+    'кофемашина': r'кофемашин\w*|кофеварк\w*|coffee makers?',
+    'видеокарта': r'видеокарт\w*|graphics cards?',
+}
+_MARKET_GROUP_PATTERNS = {
+    name: re.compile(r'(?<!\w)(?:' + expressions + r')(?!\w)', re.I)
+    for name, expressions in MARKET_ALIASES.items()
+}
+_GENERAL_GOODS_HEADS = {'оборудование', 'техника', 'устройство', 'система', 'машина',
+                       'прибор', 'аппарат', 'материал', 'комплект', 'аксессуар', 'тип', 'вид', 'консоль'}
+_MEASUREMENT_HEAD = re.compile(
+    r'(?:сотня|тыс|тысяча|млн|миллион|млрд|миллиард|штука|единица|тонна|процент|рубль|доллар|евро|'
+    r'количество|объем|изменение|рост|снижение|спад|спрос|продажа|закупка|покупка|заказ|импорт|экспорт|'
+    r'цвет|размер|стоимость|оборот|доля|сегмент|вариант|сертификат|абонемент|купон|скидка|код|аккаунт)')
+_PAYMENT_INSTRUMENT = re.compile(r'\b(?:подарочн|дисконтн|бонусн|банковск|кредитн|платежн)\w*\s+карт\w*')
+_MODEL_VARIANT_HEADS = {'смартфон', 'планшет', 'ноутбук', 'телевизор', 'монитор', 'принтер', 'наушник'}
 
 # Explicit inflections for short stems and words with irregular stem changes.
 SHORT_PRODUCT_FORMS = {
@@ -401,6 +425,52 @@ def _specific_mentions(value):
     for phrase in _discovered_products(value):
         if canonical := _product_noun_phrase(phrase, require_goods=True, contextual=phrase in contextual):
             yield phrase, canonical
+
+
+@lru_cache(maxsize=4096)
+def market_product_kind(name):
+    """Require an identifiable type of good, while allowing new nominal groups."""
+    value = clean_text(name).strip(' .,;:!?')
+    if not is_plausible_product_name(value) or is_unnamed_model(value) or UNSAFE.search(value) or _PAYMENT_INSTRUMENT.search(value):
+        return ''
+    if exact := _exact_kind(value):
+        return exact
+    # Match the head of a real type, including modifiers for brand or origin.
+    # A qualifier for another good must never become that good's category.
+    phrase = _product_noun_phrase(value, require_goods=True, contextual=True)
+    if value in MARKET_ALIASES:
+        return value
+    if not phrase:
+        return ''
+    words = phrase.split()
+    head = next((noun.normal_form for word in words if (noun := _form(word, 'NOUN', 'nomn'))), '')
+    if len(head) < 3 or _MEASUREMENT_HEAD.fullmatch(head):
+        return ''
+    if head in _GENERAL_GOODS_HEADS and (len(words) == 1 or head in {'тип', 'вид', 'оборудование', 'техника'}):
+        return ''
+    if head in _MODEL_VARIANT_HEADS and ' для ' not in phrase:
+        return 'наушники' if head == 'наушник' else head
+    if ' для ' not in phrase and ' к ' not in phrase:
+        for name, pattern in _MARKET_GROUP_PATTERNS.items():
+            if pattern.search(phrase):
+                return name
+    return phrase
+
+
+@lru_cache(maxsize=256)
+def _market_kind_mentions(text):
+    return frozenset(name for name, pattern in _MARKET_GROUP_PATTERNS.items() if pattern.search(text))
+
+
+def market_product_candidates(text, *, structured_names=(), on_invalid=None):
+    value = clean_text(text)
+    found = set(_market_kind_mentions(value))
+    for name in product_candidates(value, structured_names=structured_names):
+        if kind := market_product_kind(name):
+            found.add(kind)
+        elif on_invalid:
+            on_invalid()
+    return sorted(found)
 
 
 def unresolved_product_candidates(text):

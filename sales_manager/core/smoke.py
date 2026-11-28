@@ -115,3 +115,105 @@ def smoke(directory):
     app.exec()
     if not result.get('ok'):
         raise SystemExit(1)
+
+
+def market_smoke(arguments):
+    """Exercise the real market button in the Windows bundle with public sources."""
+    import argparse
+    import time
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+    from sales_manager.core.diagnostics import configure_diagnostics
+    from sales_manager.research.normalization import COUNTRIES
+    from sales_manager.storage import Store
+    from sales_manager.ui.app import Window
+
+    parser = argparse.ArgumentParser(description=market_smoke.__doc__)
+    parser.add_argument('directory')
+    parser.add_argument('--countries', nargs='+', default=COUNTRIES, choices=COUNTRIES)
+    parser.add_argument('--cancel-after', type=float)
+    options = parser.parse_args(arguments)
+    destination = Path(options.directory).resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    configure_diagnostics(destination)
+
+    class PublicSources:
+        warnings = []
+
+        def get(self, name, default=''):
+            return default
+
+    store = Store(destination / 'market.sqlite3')
+    store.set_setting('research.countries', options.countries)
+    before = store.one("SELECT COALESCE(MAX(id),0) id FROM job_runs WHERE kind='market'")['id']
+    app = QApplication.instance() or QApplication([])
+    window = Window(store=store, secrets=PublicSources())
+    window.timer.stop()
+    window.startup_mail_timer.stop()
+    window.show()
+    result = {'countries': options.countries, 'frozen': bool(getattr(sys, 'frozen', False))}
+    started = None
+    cancelled = None
+    timer = QTimer()
+    timer.setInterval(50)
+
+    def finish(ok):
+        timer.stop()
+        result['ok'] = ok
+        (destination / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        window.close()
+        app.quit()
+
+    def check():
+        nonlocal cancelled
+        elapsed = time.monotonic() - started
+        if (options.cancel_after is not None and cancelled is None and elapsed >= options.cancel_after
+                and window.research_cancel is not None):
+            token = window.research_cancel
+            tick = time.monotonic()
+            window.busy_overlay.cancel_button.click()
+            cancelled = time.monotonic()
+            result.update(cancel_click_ms=round(1000 * (cancelled - tick), 2),
+                          cancel_acknowledged=token.is_set() and not window.busy_overlay.cancel_button.isEnabled())
+        if elapsed > 340:
+            finish(False)
+            return
+        if window.research_cancel is not None or window._foreground_worker is not None:
+            return
+        run = store.one("SELECT id,status,reason FROM job_runs WHERE kind='market' ORDER BY id DESC LIMIT 1")
+        if not run:
+            finish(False)
+            return
+        diagnostic = store.one("SELECT message FROM job_diagnostics WHERE run_id=? AND provider='market' "
+                               "ORDER BY id DESC LIMIT 1", (run['id'],))
+        rows = window.market_rows
+        values = [row['demand_percent'] for row in rows]
+        result.update(seconds=round(elapsed, 3), run=run, overlay_closed=not window.busy_overlay.isVisible(),
+                      diagnostic=json.loads(diagnostic['message']) if diagnostic else None,
+                      rows=[{field: row[field] for field in ('id', 'name', 'demand_percent', 'confidence', 'source_ids')}
+                            for row in rows])
+        if cancelled is not None:
+            result['cancel_to_finish_ms'] = round(1000 * (time.monotonic() - cancelled), 2)
+        status_ok = (run['status'] == 'complete' if options.cancel_after is None else
+                     run['reason'] == 'user' and result.get('cancel_acknowledged'))
+        window.grab().save(str(destination / 'market.png'))
+        log_path = destination / 'logs' / 'app.log'
+        result['log_bytes'] = log_path.stat().st_size if log_path.exists() else 0
+        finish(bool(result['started_by_button'] and status_ok and result['overlay_closed'] and diagnostic
+                    and result['log_bytes'] and all(0 <= value <= 100 for value in values)
+                    and values == sorted(values, reverse=True) and len(rows) <= 10))
+
+    def start():
+        nonlocal started
+        result['started_by_button'] = (store.one("SELECT COALESCE(MAX(id),0) id FROM job_runs WHERE kind='market'")['id']
+                                       == before)
+        started = time.monotonic()
+        window.market_start.click()
+        timer.start()
+
+    timer.timeout.connect(check)
+    QTimer.singleShot(500, start)
+    app.exec()
+    if not result.get('ok'):
+        raise SystemExit(1)

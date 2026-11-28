@@ -103,10 +103,9 @@ def test_tavily_market_groups_countries_instead_of_multiplying_search_credits(se
     assert result['status'] == 'complete'
     base = [task for task in tasks if not task.get('followup')]
     followups = [task for task in tasks if task.get('followup')]
-    products = {product for goods in CATEGORIES.values() for product in goods}
     assert len(base) == len(CATEGORIES)
-    assert len(CATEGORIES) <= len(followups) <= len(products)
-    assert all(any('"' + product + '"' in task['query'] for task in followups) for product in products)
+    assert 1 <= len(followups) <= 8
+    assert all(' OR ' in task['query'] for task in followups)
     assert provider.search.call_count == len(tasks)
     assert all(task['country'] == '' and task['selected_countries'] == countries for task in tasks)
     assert all(all(country in task['query'] for country in countries) for task in tasks)
@@ -177,12 +176,13 @@ def batch_rows(service):
 
 
 def test_bad_page_is_isolated_and_other_page_completes(service):
-    run_id, rows = batch_rows(service)
+    run_id, _ = batch_rows(service)
     def read(result, emit):
         if 'first.ru' in result.url:
             raise ValueError('Broken parser input')
     with patch.object(service, '_market_evidence', side_effect=read):
-        assert service._market_page_batch(run_id, rows, lambda _: None)
+        result = service._run('market', None, ['Россия'], [], {}, lambda _: None, None, run_id=run_id)
+    assert result['status'] == 'complete'
     rows = service.store.query('SELECT status,error FROM job_queue ORDER BY id')
     assert all(row['status'] == 'done' for row in rows)
     assert 'ValueError' in rows[0]['error'] and not rows[1]['error']
@@ -209,13 +209,16 @@ def test_demand_excerpt_keeps_quarter_abbreviation_inside_reporting_sentence():
 
 def test_pause_takes_precedence_over_another_workers_storage_failure(service):
     run_id, rows = batch_rows(service)
+    cancel = threading.Event()
+    started = threading.Barrier(2, action=cancel.set)
     def read(result, emit):
+        started.wait(2)
         if 'first.ru' in result.url:
             raise sqlite3.OperationalError('Storage failed')
         raise Paused('Закрытие')
     with patch.object(service, '_market_evidence', side_effect=read):
-        with pytest.raises(Paused):
-            service._market_page_batch(run_id, rows, lambda _: None)
+        result = service._run('market', None, ['Россия'], [], {}, lambda _: None, cancel, run_id=run_id)
+    assert result['reason'] == 'user'
     assert service.store.one("SELECT status FROM job_queue WHERE id=?", (rows[1]['id'],))['status'] == 'pending'
 
 

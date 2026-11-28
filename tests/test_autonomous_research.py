@@ -78,10 +78,8 @@ def test_underrepresented_categories_receive_one_unique_followup_sweep(research,
     base = [task for task in tasks if not task.get('followup')]
     extra = [task for task in tasks if task.get('followup')]
     assert base and extra and result['pending'] == 0
-    from sales_manager.research.normalization import PRODUCTS
-    assert len(base) <= len(extra) <= len(PRODUCTS)
-    combined = ' '.join(task['query'] for task in extra)
-    assert all('"' + product + '"' in combined for product in PRODUCTS)
+    assert 1 <= len(extra) <= 8
+    assert any(' OR ' in task['query'] for task in extra)
     assert len({task['query'] for task in tasks}) == len(tasks)
     assert provider.search.call_count == len(tasks)
 
@@ -219,8 +217,10 @@ def test_gdelt_adds_translated_emerging_goods_to_saved_run_once(research, monkey
     run_id = store.execute('INSERT INTO job_runs(kind,status,created_at,updated_at) VALUES(?,?,?,?)',
                            ('market', 'running', now(), now()))
     store.set_setting(f'research.followups.v2.{run_id}', ['gdelt'])
-    monkeypatch.setattr('sales_manager.research.service.market_ranking', lambda *args, **kwargs: {'rows': [
-        {'name': name, 'count': 1} for name in ('криостаты', 'оптические гироскопы', 'флюксорезонатор')]})
+    for name in ('криостат', 'оптический гироскоп', 'флюксорезонатор'):
+        research._market_evidence(SearchResult(f'https://publisher.test/{name}', '',
+            f'В Казахстане вырос спрос на {name}.', published_at=now(),
+            metadata={'official_statistics': True, 'product': name}), lambda _: None)
     request = Mock(return_value={'articles': []})
     provider = GDELTProvider(request)
 

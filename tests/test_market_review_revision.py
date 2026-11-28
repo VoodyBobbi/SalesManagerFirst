@@ -50,8 +50,8 @@ def test_facts_keep_late_candidates_and_declines(tmp_path):
     store = Store(tmp_path / 'wide.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda *args: ''))
     try:
-        for i in range(35):
-            name = f'промышленный датчик серии {i}'
+        goods = list(dict.fromkeys(good for names in CATEGORIES.values() for good in names))[:35]
+        for i, name in enumerate(goods):
             text = f'В России в октябре 2026 года продажи {name} выросли на 20%.'
             service._market_evidence(SearchResult(f'https://stats.example/{i}', name, text, 'Россия',
                 '2026-11-01', {'official_statistics': True, 'product': name}), lambda _: None)
@@ -61,7 +61,7 @@ def test_facts_keep_late_candidates_and_declines(tmp_path):
         store.close()
 
 
-def test_grounded_trend_outweighs_publication_volume_but_not_comparable_sales(tmp_path):
+def test_semantic_annotation_and_publisher_count_do_not_set_the_index(tmp_path):
     store = Store(tmp_path / 'rank.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda *args: ''))
     stamp = datetime(2026, 11, 22, tzinfo=timezone.utc)
@@ -73,6 +73,7 @@ def test_grounded_trend_outweighs_publication_volume_but_not_comparable_sales(tm
         service._market_evidence(SearchResult('https://specialist.example/report', '',
             'В России спрос на промышленные осушители воздуха растёт.',
             'Россия', '2026-11-01', {'official_statistics': True}), lambda _: None)
+        before = market_ranking(store, ['Россия'], as_of=stamp)
         facts = market_assessment_facts(store, ['Россия'], as_of=stamp)
         fact = next(row for row in facts if row['product'] != 'кофе')
         review = dict(product_id=fact['product_id'], direction='emerging',
@@ -80,8 +81,9 @@ def test_grounded_trend_outweighs_publication_volume_but_not_comparable_sales(tm
                       source_ids=[fact['source_id']], evidence_quote=fact['excerpt'])
         service._put_cache(market_assessment_key(['Россия']), dict(facts=facts, reviews=[review]))
         rows = market_ranking(store, ['Россия'], as_of=stamp)['rows']
-        assert rows[0]['id'] == fact['product_id']
-        assert rows[0]['rank_reason']
+        assert [(row['id'], row['demand_percent']) for row in rows] == [
+            (row['id'], row['demand_percent']) for row in before['rows']]
+        assert next(row for row in rows if row['id'] == fact['product_id'])['trend'] == review
         service._market_evidence(SearchResult('https://specialist.example/decline', '',
             'В России в ноябре 2026 года спрос на промышленные осушители воздуха снизился.',
             'Россия', '2026-11-21', {'official_statistics': True}), lambda _: None)
@@ -92,42 +94,38 @@ def test_grounded_trend_outweighs_publication_volume_but_not_comparable_sales(tm
         store.close()
 
 
-def test_adaptive_review_finds_late_challenger_and_reuses_snapshot(tmp_path, monkeypatch):
+def test_market_uses_saved_annotation_without_live_completion(tmp_path, monkeypatch):
     store = Store(tmp_path / 'adaptive.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda *args: 'test-key'))
     ai = service.ai = AIService(store, service.secrets)
-    seen, sizes = [], []
     def complete(model, system, prompt, schema, operation):
         payload = json.loads(prompt)
-        sizes.append(len(prompt))
         rows = []
         for pid, group in payload.items():
-            seen.append(int(pid))
             fact = group['facts'][0]
-            rows.append(dict(product_id=int(pid), direction='emerging' if 'серии 34' in group['product'] else 'stable',
+            rows.append(dict(product_id=int(pid), direction='stable',
                              reason='Наблюдается спрос.', source_ids=[fact['source_id']],
                              evidence_quote=fact['excerpt']))
         return response(rows)
     monkeypatch.setattr(ai, '_completion', complete)
     try:
-        for i in range(35):
-            name = f'промышленный датчик серии {i}'
-            service._market_evidence(SearchResult(f'https://news.example/{i}', name,
-                f'В России спрос на {name} растёт.', 'Россия', '2026-11-01',
-                {'official_statistics': True, 'product': name}), lambda _: None)
+        service._market_evidence(SearchResult('https://news.example/coffee', '',
+            'В России спрос на кофе растёт.', 'Россия', '2026-11-01',
+            {'official_statistics': True}), lambda _: None)
+        original = service.market_ranking(['Россия'])['rows'][0]
+        assert ai.review_market(market_assessment_facts(store, ['Россия']))
+        def forbidden(*args):
+            raise AssertionError('Market activity must never request a metered completion')
+        monkeypatch.setattr(ai, '_completion', forbidden)
         service._review_market(['Россия'], lambda _: None)
-        rows = service.market_ranking(['Россия'])['rows']
-        assert rows[0]['name'] == 'промышленный датчик серии 34'
-        assert len(set(seen)) == 35
-        count = len(sizes)
-        service._review_market(['Россия'], lambda _: None)
-        assert len(sizes) == count
-        assert max(sizes) <= 6500
+        row = service.market_ranking(['Россия'])['rows'][0]
+        assert row['trend']['direction'] == 'stable'
+        assert (row['id'], row['demand_percent']) == (original['id'], original['demand_percent'])
     finally:
         store.close()
 
 
-def test_comparable_leaders_prune_candidates_that_cannot_change_rank(tmp_path, monkeypatch):
+def test_optional_market_annotations_have_a_bounded_input(tmp_path):
     store = Store(tmp_path / 'pruning.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda *args: 'test-key'))
     seen = []
@@ -140,45 +138,32 @@ def test_comparable_leaders_prune_candidates_that_cannot_change_rank(tmp_path, m
             service._market_evidence(SearchResult(f'https://news.example/{i}', name, text, 'Россия',
                 '2026-11-01', {'official_statistics': True, 'product': name}), lambda _: None)
         service._review_market(['Россия'], lambda _: None)
-        assert len(set(seen)) == 10
-        assert all(row['demand_percent'] is None for row in service.market_ranking(['Россия'])['rows'])
+        assert len(set(seen)) == 6
+        assert all(0 <= row['demand_percent'] <= 100 for row in service.market_ranking(['Россия'])['rows'])
     finally:
         store.close()
 
 
-def test_budget_failure_can_be_retried_without_changing_facts(tmp_path, monkeypatch):
+def test_no_market_generation_when_evidence_has_no_cached_annotation(tmp_path, monkeypatch):
     store = Store(tmp_path / 'budget.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda *args: 'test-key'))
     ai = service.ai = AIService(store, service.secrets)
     def refused(*args):
-        raise GigaChatBudgetLimit('Лимит токенов.')
+        raise AssertionError('Unexpected completion for market evidence')
     monkeypatch.setattr(ai, '_completion', refused)
     try:
         service._market_evidence(SearchResult('https://news.example/coffee', '',
             'В России спрос на кофе растёт.', 'Россия', '2026-11-01',
             {'official_statistics': True}), lambda _: None)
         service._review_market(['Россия'], lambda _: None)
-        assert not (service._cache(market_assessment_key(['Россия'])) or {}).get('complete')
-        monkeypatch.setattr(ai, '_completion', lambda *args: response([]))
-        service._review_market(['Россия'], lambda _: None)
-        saved = service._cache(market_assessment_key(['Россия']))
-        assert not saved['complete'] and saved['reviewed_ids'] == []
-
-        def accepted(model, system, prompt, schema, operation):
-            pid, group = next(iter(json.loads(prompt).items()))
-            fact = group['facts'][0]
-            return response([dict(product_id=int(pid), reason='Наблюдается спрос.',
-                                  direction='unclear', source_ids=[fact['source_id']],
-                                  evidence_quote=fact['excerpt'])])
-        monkeypatch.setattr(ai, '_completion', accepted)
-        service._review_market(['Россия'], lambda _: None)
-        assert service._cache(market_assessment_key(['Россия']))['complete']
+        assert service._cache(market_assessment_key(['Россия'])) is None
+        assert len(service.market_ranking(['Россия'])['rows']) == 1
     finally:
         store.close()
 
 
 @pytest.mark.parametrize('period', ['октябрь 2026 года', '2026 год'])
-def test_newer_decline_demotes_old_volume_leader_without_losing_measurement(tmp_path, period):
+def test_newer_decline_lowers_index_without_losing_positive_volume(tmp_path, period):
     store = Store(tmp_path / 'declining-leader.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda *args: ''))
     try:
@@ -186,12 +171,13 @@ def test_newer_decline_demotes_old_volume_leader_without_losing_measurement(tmp_
             service._market_evidence(SearchResult(f'https://stats.example/{name}', '',
                 f'В России за {period} продажи {name} составили {value} штук.',
                 'Россия', '2026-11-01', {'official_statistics': True}), lambda _: None)
+        earlier = next(row for row in service.market_ranking(['Россия'])['rows'] if row['name'] == 'кофе')
         service._market_evidence(SearchResult('https://stats.example/decline', '',
             'В России в ноябре 2026 года продажи кофе снизились.',
             'Россия', '2026-11-21', {'official_statistics': True}), lambda _: None)
-        rows = service.market_ranking(['Россия'])['rows']
-        assert [row['name'] for row in rows] == ['чай', 'кофе']
-        assert rows[1]['demand_percent'] is None
-        assert 'спада' in rows[1]['rank_reason']
+        coffee = next(row for row in service.market_ranking(['Россия'])['rows'] if row['name'] == 'кофе')
+        assert 0 <= coffee['demand_percent'] < earlier['demand_percent']
+        assert coffee['measurements'] == earlier['measurements']
+        assert coffee['index_inputs'][0]['change'][0]['direction'] < 0
     finally:
         store.close()

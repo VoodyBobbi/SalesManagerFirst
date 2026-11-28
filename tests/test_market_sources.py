@@ -83,7 +83,7 @@ def test_comtrade_is_keyless_market_only_source(tmp_path):
     store = Store(tmp_path / 'source.sqlite3')
     service = ResearchService(store, Mock(get=lambda *args: ''))
     assert 'comtrade' in KEYLESS_PROVIDERS
-    assert 'comtrade' not in service.available_sources('market')
+    assert 'comtrade' in service.available_sources('market')
     assert 'comtrade' not in service.available_sources('companies')
     assert isinstance(service._providers()['comtrade'], ComtradeProvider)
     store.close()

@@ -57,8 +57,10 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
     elif state in ('paused', 'interrupted', 'failed'):
         state = 'interrupted' if state == 'paused' else state
         start = {'user': 'Поиск отменён.', 'time_limit': 'Достигнут лимит времени.',
+                 'pass_limit': 'Достигнут лимит прохода.',
                  'request_limit': 'Достигнут лимит запросов.', 'error': 'Поиск прерван из-за технической ошибки.'}
-        message = (start.get(reason, 'Работа прервана.') + ' Незавершённое исследование сохранено для восстановления. '
+        saved = ' Найденные результаты сохранены. ' if reason == 'user' else ' Незавершённое исследование сохранено. '
+        message = (start.get(reason, 'Работа прервана.') + saved +
                    f'Найдено товаров: {count}. Заданий в очереди: {pending}.')
         if rss_remaining:
             message += f' В выдаче RSS ожидают обработки ещё {rss_remaining} публикаций.'
@@ -68,12 +70,18 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
         exhausted = reason == 'sources_exhausted' or (outcome is None and count < 10)
         message = 'Поиск завершён. ' + ('Доступные источники исчерпаны. ' if exhausted else '')
         message += f'Найдено товаров: {count}.'
+        if 0 < count < 10:
+            message += ' Для полного рейтинга недостаточно достоверных данных.'
         if not count:
             detail = {'no_qualifying_facts': ' Подходящих товаров по полученным данным нет.',
                       'no_source_data': ' Доступные источники не вернули публикаций.',
                       'sources_unavailable': ' Источники не предоставили данные из-за ошибок доступа.',
                       'insufficient_data': ' Для вывода недостаточно данных. Часть материалов недоступна.'}
             message += detail.get(outcome, '')
+            access = store.one("""SELECT message FROM job_diagnostics WHERE run_id=? AND provider='tavily'
+                AND message LIKE 'TAVILY · %' ORDER BY id DESC LIMIT 1""", (run_id,))
+            if access:
+                message += ' Tavily: ' + access['message'].removeprefix('TAVILY · ')
         message += coverage_message(coverage)
     else:
         message = ''

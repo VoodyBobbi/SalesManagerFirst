@@ -94,7 +94,8 @@ def test_redirected_market_pages_keep_source_links_for_semantic_discovery(tmp_pa
         monkeypatch.setattr(service, '_page', page)
         rows = store.query('SELECT * FROM job_queue WHERE run_id=?', (run,))
         rows = [{**row, '_payload': json.loads(row['payload'])} for row in rows]
-        assert len(service._market_page_batch(run, rows, lambda _: None)) == 2
+        for row in rows:
+            assert not service._run_queue_task(run, None, row, {}, lambda _: None, set())
         assert all(json.loads(row['payload'])['result']['metadata']['market_source_id']
                    for row in store.query('SELECT payload FROM job_queue'))
         ai = SimpleNamespace(review_product_names=lambda candidates: [

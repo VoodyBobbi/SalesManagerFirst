@@ -23,11 +23,14 @@ class EmptySecrets:
         return default
 
 
-def check(directory, request_limit=90, timeout=240, replay_from=None):
+def check(directory, request_limit=90, timeout=240, replay_from=None, countries=None, feeds_only=False):
+    from sales_manager.core.diagnostics import configure_diagnostics
+    countries = countries or ['Россия']
     destination = Path(directory).resolve()
     destination.mkdir(parents=True, exist_ok=True)
     snapshots = destination / 'responses'
     snapshots.mkdir(exist_ok=True)
+    configure_diagnostics(destination)
     store = Store(destination / 'research.sqlite3')
     for name in {*KEYED_PROVIDERS, *KEYLESS_PROVIDERS}:
         store.set_setting('search.' + name + '_enabled', name == 'rss')
@@ -35,6 +38,10 @@ def check(directory, request_limit=90, timeout=240, replay_from=None):
     store.set_setting('search.free_confirmed', False)
     store.set_setting('search.request_limit', request_limit)
     service = ResearchService(store, EmptySecrets())
+    if feeds_only:
+        inputs = RSSProvider.market_inputs
+        RSSProvider.market_inputs = lambda provider, scope: (
+            entry for entry in inputs(provider, scope) if not entry[2])
     recorded = {}
     replay_root = Path(replay_from).resolve() if replay_from else None
     if replay_root:
@@ -83,35 +90,39 @@ def check(directory, request_limit=90, timeout=240, replay_from=None):
     cancel = threading.Event()
     timer = threading.Timer(timeout, cancel.set)
     started = time.monotonic()
+    cpu_started = time.process_time()
     timer.start()
     result = {}
 
     def emit(message):
         progress.append(str(message))
-        print(message, flush=True)
 
     try:
-        result = service.research_market(['Россия'], emit, cancel)
+        result = service.research_market(countries, emit, cancel)
     except Exception as exc:
         result = {'status': 'error', 'error': type(exc).__name__ + ': ' + str(exc)}
         emit(result['error'])
     finally:
         timer.cancel()
-        ranking = service.market_ranking(['Россия'])
+        if feeds_only:
+            RSSProvider.market_inputs = inputs
+        ranking = result.pop('ranking', None) or service.market_ranking(countries)
         result.update(
             checked_at=datetime.now(timezone.utc).isoformat(),
             seconds=round(time.monotonic() - started, 3),
-            country='Россия', providers=['rss'], feed_urls=RSSProvider.DEFAULT_URLS,
+            cpu_seconds=round(time.process_time() - cpu_started, 3),
+            countries=countries, providers=['rss'], feed_urls=RSSProvider.DEFAULT_URLS,
             mode='reprocessed_saved_responses' if replay_root else 'live_network',
             replay_source=str(replay_root) if replay_root else None,
             network_attempts=0 if replay_root else len(requests),
+            replay_missing=sum('Нет сохранённого ответа' in item.get('error', '') for item in requests),
             request_limit=request_limit, diagnostic_timeout=timeout,
             new_usage_records=store.one('SELECT COUNT(*) n FROM usage_log')['n'] - before_usage,
             ai_usage=store.one("SELECT COUNT(*) n FROM usage_log WHERE provider='gigachat'")['n'],
             ranking=ranking,
             facts={row['name']: [{key: source.get(key) for key in
                                   ('url', 'title', 'published_at', 'excerpt', 'fact')}
-                                 for source in market_evidence(store, row['id'], ['Россия'])]
+                                 for source in market_evidence(store, row['id'], countries)]
                    for row in ranking['rows']},
             observations=store.query('SELECT product_id,metric,value,unit,period,country,published_at,excerpt FROM market_observations'),
             queue=store.query('SELECT status,COUNT(*) n FROM job_queue GROUP BY status'),
@@ -132,5 +143,8 @@ if __name__ == '__main__':
     parser.add_argument('--request-limit', type=int, default=90)
     parser.add_argument('--timeout', type=int, default=240)
     parser.add_argument('--replay-from', help='Reprocess captured responses without any network requests')
+    parser.add_argument('--countries', nargs='+')
+    parser.add_argument('--feeds-only', action='store_true', help='Use only the common default feeds in paired comparisons')
     arguments = parser.parse_args()
-    check(arguments.directory, arguments.request_limit, arguments.timeout, arguments.replay_from)
+    check(arguments.directory, arguments.request_limit, arguments.timeout, arguments.replay_from,
+          arguments.countries, arguments.feeds_only)

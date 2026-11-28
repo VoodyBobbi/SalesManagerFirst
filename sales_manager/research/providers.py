@@ -14,6 +14,7 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit
 import httpx
 
 from .normalization import COUNTRY_CODES, COUNTRY_QIDS, osm_filters
+from .geography import REGIONS
 from .safe_http import USER_AGENT, FetchError
 
 KEYED_PROVIDERS = {'tavily': 'Tavily', 'serper': 'Serper', 'exa': 'Exa',
@@ -55,6 +56,10 @@ class RateLimitError(TransientProviderError):
     status = 'Временное ограничение'
 
 class InvalidResponseError(ProviderError):
+    pass
+
+
+class CertificateProviderError(ProviderError):
     pass
 
 def retry_seconds(value, default=60):
@@ -176,7 +181,16 @@ def json_http(method, url, **kwargs):
                 raise InvalidResponseError('Неожиданный формат ответа источника.')
             return value
     except httpx.HTTPError as exc:
-        raise TransientProviderError('Источник временно недоступен или не прошёл проверку TLS.') from exc
+        cause = exc
+        seen = set()
+        while cause is not None and id(cause) not in seen:
+            if isinstance(cause, ssl.SSLCertVerificationError):
+                raise CertificateProviderError('Источник не прошёл проверку сертификата TLS.') from exc
+            seen.add(id(cause))
+            cause = cause.__cause__ or cause.__context__
+        message = ('Превышено время ответа источника.' if isinstance(exc, httpx.TimeoutException)
+                   else 'Сетевое соединение с источником не установлено.')
+        raise TransientProviderError(message, retry_after=2) from exc
 
 class ExaProvider:
     name = 'exa'
@@ -258,11 +272,7 @@ class GDELTProvider:
              'оптический гироскоп': '"optical gyroscope" OR "optical gyroscopes"',
              'волоконно-оптический гироскоп': '"fiber optic gyroscope" OR "fiber optic gyroscopes"'}
     GOODS_ALIASES = {'криостаты': 'криостат', 'гироскопы': 'гироскоп'}
-    MARKET_NAMES = {'Россия': 'Russia OR Russian', 'Беларусь': 'Belarus OR Belarusian',
-                    'Казахстан': 'Kazakhstan OR Kazakh', 'Армения': 'Armenia OR Armenian',
-                    'Азербайджан': 'Azerbaijan OR Azerbaijani', 'Кыргызстан': 'Kyrgyzstan OR Kyrgyz',
-                    'Молдова': 'Moldova OR Moldovan', 'Таджикистан': 'Tajikistan OR Tajik',
-                    'Туркменистан': 'Turkmenistan OR Turkmen', 'Узбекистан': 'Uzbekistan OR Uzbek'}
+    MARKET_NAMES = {name: f'{region.english} OR {region.demonym}' for name, region in REGIONS.items()}
 
     def __init__(self, request=json_http):
         self.request = request
@@ -527,6 +537,21 @@ class RSSProvider:
     # Public editorial indexes with article URLs on the same site. These sites
     # publish fresh material but do not advertise a usable Russian RSS feed.
     MARKET_INDEXES = {
+        'Россия': (
+            ('https://mvideoeldorado.ru/ru/press-center/press-releases',
+             r'/ru/press-centr/press-relizy/detail/\d+/?'),
+        ),
+        'Беларусь': (
+            ('https://belta.by/economics/', r'/economics/view/[^/]+/?'),
+            ('https://eng.belta.by/economics/', r'/economics/view/[^/]+/?'),
+        ),
+        'Казахстан': (
+            ('https://stat.gov.kz/ru/news/', r'/ru/news/[^/]+/?'),
+            ('https://akab.kz/reports/', r'/reports/[^/]+/?'),
+        ),
+        'Кыргызстан': (
+            ('https://economist.kg/', r'/(?:ekonomika|biznes|rynki|agro)/20\d{2}/\d{2}/\d{2}/[^/]+/?'),
+        ),
         'Молдова': (
             ('https://agroexpert.md/rus/v-moldove/', r'/rus/v-moldove/[^/]+/?'),
             ('https://agroexpert.md/rus/tseny-i-trendy/', r'/rus/tseny-i-trendy/[^/]+/?'),
@@ -535,6 +560,10 @@ class RSSProvider:
             ('https://business.com.tm/ru/post/a/index?Post_sort=date_added.desc&path=novosti%2Fbirja', r'/ru/post/\d+/[^/]+/?'),
             ('https://turkmenistan.gov.tm/ru/razdel/ekonomika', r'/ru/post/\d+/[^/]+/?'),
             ('https://oilgas.gov.tm/ru/posts/search?' + urlencode({'q': 'ГТСБТ'}), r'/ru/posts/habarlar/\d+/[^/]+/?'),
+        ),
+        'Узбекистан': (
+            ('https://stat.uz/ru/press-tsentr/novosti-goskomstata',
+             r'/ru/press-tsentr/novosti-goskomstata/\d+-[^/]+/?'),
         ),
     }
     PREVIOUS_DEFAULT_URLS = ['https://www.retail.ru/rss/news/',
@@ -592,9 +621,16 @@ class RSSProvider:
             if (target.netloc != origin.netloc or target.scheme != origin.scheme or
                     not re.fullmatch(prefix, target.path)):
                 continue
+            date_match = re.search(r'\b(\d{2})\.(\d{2})\.(20\d{2})\s+\d{2}:\d{2}$', title)
+            published = ''
+            if date_match:
+                published = f'{date_match[3]}-{date_match[2]}-{date_match[1]}'
+                title = title[:date_match.start()].rstrip()
+            elif path_date := re.search(r'/(20\d{2})/(\d{2})/(\d{2})/', target.path):
+                published = '-'.join(path_date.groups())
             previous = results.get(url)
             if previous is None or len(previous.title) < min(len(title), 300):
-                results[url] = SearchResult(url, title[:300], country=country, metadata={
+                results[url] = SearchResult(url, title[:300], country=country, published_at=published, metadata={
                     'provider': 'rss', 'feed_url': document['url'], 'source_type': 'industry_publication'})
         return list(results.values())
 
@@ -719,9 +755,7 @@ class ComtradeProvider:
     """
     name = 'comtrade'
     ENDPOINT = 'https://comtradeapi.un.org/public/v1/preview/C/A/HS'
-    REPORTERS = {'Россия': 643, 'Беларусь': 112, 'Казахстан': 398, 'Армения': 51,
-                 'Азербайджан': 31, 'Кыргызстан': 417, 'Молдова': 498,
-                 'Таджикистан': 762, 'Туркменистан': 795, 'Узбекистан': 860}
+    REPORTERS = {name: region.comtrade for name, region in REGIONS.items()}
     GOODS = {'смартфон': '851713', 'кофе': '0901', 'чай': '0902'}
 
     def __init__(self, request=json_http, year=None):
@@ -741,13 +775,17 @@ class ComtradeProvider:
         return (type(value) in (int, float) and math.isfinite(value) and value > 0)
 
     def search(self, query, country, limit=10):
+        return self.market_search(query, [country], limit=limit)
+
+    def market_search(self, query, countries, limit=10):
         goods = self.commodity(query)
-        reporter = self.REPORTERS.get(country)
-        if not goods or reporter is None:
+        markets = {str(self.REPORTERS[country]): country for country in countries if country in self.REPORTERS}
+        if not goods or not markets:
             return []
         product, code = goods
-        params = {'reporterCode': reporter, 'period': self.year, 'partnerCode': 0,
-                  'cmdCode': code, 'flowCode': 'M', 'maxRecords': min(max(limit, 1), 10)}
+        reporters = int(next(iter(markets))) if len(markets) == 1 else ','.join(markets)
+        params = {'reporterCode': reporters, 'period': self.year, 'partnerCode': 0,
+                  'cmdCode': code, 'flowCode': 'M', 'maxRecords': min(max(limit, 1), 30)}
         data = self.request('GET', self.ENDPOINT, params=params)
         if data.get('error'):
             raise InvalidResponseError('UN Comtrade вернул ошибку вместо статистики.')
@@ -756,11 +794,15 @@ class ComtradeProvider:
         for row in rows(data, 'data'):
             if not isinstance(row, dict):
                 raise InvalidResponseError('UN Comtrade вернул некорректную запись статистики.')
-            if (str(row.get('reporterCode')) != str(reporter)
+            country = markets.get(str(row.get('reporterCode')))
+            if (country is None
                     or str(row.get('period')) != self.year
                     or str(row.get('cmdCode')) != code
                     or row.get('flowCode') != 'M'
                     or str(row.get('partnerCode')) != '0'):
+                continue
+            if (str(row.get('partner2Code', 0)) != '0' or str(row.get('motCode', 0)) != '0'
+                    or row.get('customsCode', 'C00') != 'C00'):
                 continue
             measurements = []
             for field, unit in (('primaryValue', 'USD'), ('netWgt', 'kg')):
@@ -774,7 +816,8 @@ class ComtradeProvider:
                     'source_url': source_url, 'excerpt': excerpt})
             if measurements:
                 snippet = ' '.join(m['excerpt'] for m in measurements)
-                output.append(SearchResult(source_url, f'UN Comtrade: импорт {product}, {country}, {self.year}',
+                evidence_url = self.ENDPOINT + '?' + urlencode({**params, 'reporterCode': self.REPORTERS[country]})
+                output.append(SearchResult(evidence_url, f'UN Comtrade: импорт {product}, {country}, {self.year}',
                     snippet, country, metadata={'provider': self.name, 'product': product,
                         'official_statistics': True, 'measurements': measurements,
                         'classification': row.get('classificationCode', 'HS'), 'commodity_code': code}))

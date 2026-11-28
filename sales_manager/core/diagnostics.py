@@ -1,5 +1,6 @@
 """Local diagnostics without exception messages, request data or traceback locals."""
 import logging
+import json
 import re
 import sqlite3
 import traceback
@@ -44,6 +45,11 @@ def log_exception(context, exc, *, run_id=None, company_id=None):
                  run_id if type(run_id) is int else '—', company_id if type(company_id) is int else '—',
                  '\n'.join(traces))
     return error_id
+
+
+def log_market(event, run_id, **fields):
+    """Log only application-generated metrics and identifiers."""
+    logger.info('market.%s %s', event, json.dumps({'run_id': run_id, **fields}, ensure_ascii=False))
 
 
 def humanize_error(exc, error_id):

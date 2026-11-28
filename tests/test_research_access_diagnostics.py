@@ -39,8 +39,9 @@ def test_refresh_failure_explains_why_no_source_can_run(research, monkeypatch, k
     request = Mock(side_effect=error_class(reason))
     monkeypatch.setattr(research_module, 'json_http', request)
     if kind == 'market':
-        with pytest.raises(NoSourcesError, match=f'Tavily: {reason}'):
-            research.research_market(['Россия'])
+        result = research.research_market(['Россия'])
+        assert result['reason'] == 'sources_exhausted' and result['count'] == 0
+        assert f'Tavily: {reason}' in result['message']
     else:
         product = research.store.ensure_product('кофе')
         with pytest.raises(NoSourcesError, match=f'Tavily: {reason}'):
@@ -49,7 +50,7 @@ def test_refresh_failure_explains_why_no_source_can_run(research, monkeypatch, k
     assert request.call_count == 1
     assert request.call_args.args == ('GET', 'https://api.tavily.com/usage')
     assert research.store.get_setting('search.tavily_free_access') == {}
-    assert not research.store.query('SELECT id FROM job_runs')
+    assert bool(research.store.query('SELECT id FROM job_runs')) == (kind == 'market')
 
 
 def test_refresh_failure_leaves_available_source_running(research, monkeypatch):
@@ -77,7 +78,7 @@ def test_search_retry_in_ui_preserves_saved_provider_diagnostic(research, monkey
 
     window.start_market()
     qtbot.waitUntil(lambda: not window.workers, timeout=5000)
-    assert 'Tavily: Ключ неверный или отозван' in window.action_notice.text()
+    assert 'Tavily: Ключ неверный или отозван' in window.market_research_notice.text()
 
     window.clear_guide()
     window.start_market()
@@ -97,8 +98,9 @@ def test_transient_tavily_access_retries_after_cooldown_and_rechecks_free_mode(r
     monkeypatch.setattr(research, '_json', search)
 
     for _ in range(2):
-        with pytest.raises(NoSourcesError, match='Временное ограничение запросов'):
-            research.research_market(['Россия'])
+        result = research.research_market(['Россия'])
+        assert result['reason'] == 'sources_exhausted'
+        assert 'Временное ограничение запросов' in result['message']
     request.assert_called_once()
     search.assert_not_called()
     assert research.store.get_setting('search.tavily_free_access') == {}
@@ -108,8 +110,8 @@ def test_transient_tavily_access_retries_after_cooldown_and_rechecks_free_mode(r
     research.store.set_setting('search.tavily_status', {**status, 'retry_until': time.time() - 1})
 
     if paygo:
-        with pytest.raises(NoSourcesError, match='Pay-as-you-go'):
-            research.research_market(['Россия'])
+        result = research.research_market(['Россия'])
+        assert 'Pay-as-you-go' in result['message']
         search.assert_not_called()
     else:
         assert research.research_market(['Россия'])['successful_sources'] == []
@@ -120,8 +122,7 @@ def test_transient_tavily_access_retries_after_cooldown_and_rechecks_free_mode(r
 def test_replacement_tavily_key_cannot_inherit_account_retry(research, monkeypatch):
     request = Mock(side_effect=RateLimitError('Временное ограничение запросов'))
     monkeypatch.setattr(research_module, 'json_http', request)
-    with pytest.raises(NoSourcesError, match='Временное ограничение'):
-        research.research_market(['Россия'])
+    assert 'Временное ограничение' in research.research_market(['Россия'])['message']
     status = research.store.get_setting('search.tavily_status')
     research.store.set_setting('search.tavily_status', {**status, 'retry_until': time.time() - 1})
     monkeypatch.setattr(research.secrets, 'get',
@@ -157,8 +158,11 @@ def test_saved_legacy_tavily_failure_retries_only_identifiable_transient_checks(
     monkeypatch.setattr(research, '_json', search)
 
     assert ('tavily' in research.configured_sources('market')) == should_retry
-    with pytest.raises(NoSourcesError):
-        research.research_market(['Россия'])
+    if should_retry:
+        assert research.research_market(['Россия'])['reason'] == 'sources_exhausted'
+    else:
+        with pytest.raises(NoSourcesError):
+            research.research_market(['Россия'])
     request.assert_not_called()
     search.assert_not_called()
     research.store.set_setting('search.tavily_status', {**saved_status, 'retry_until': time.time() - 1})

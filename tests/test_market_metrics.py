@@ -178,7 +178,7 @@ def test_missing_reporting_period_keeps_public_signal_not_measurement(service):
     row = service.store.one('SELECT * FROM market_observations')
     assert row['metric'] == 'public_signal' and row['value'] is None and row['measured'] == 0
     ranking = service.market_ranking(['Россия'])
-    assert ranking['preliminary'] and 'публичным признакам' in ranking['caption']
+    assert ranking['preliminary'] and 'Индекс востребованности' in ranking['caption']
     assert 'продаж' not in ranking['caption']
 
 
@@ -235,8 +235,10 @@ def test_ranking_uses_comparable_demand_and_ignores_storage_time(service):
     ingest(service, f'В России в {year} году спрос на кофе растёт.', 'https://source.example/coffee')
     ingest(service, f'В России в {year} году спрос на пылесосы растёт.', 'https://source.example/vacuum')
     before = service.market_ranking(['Россия'])['rows']
-    assert [(r['name'], r['demand_percent']) for r in before] == [
-        ('ноутбук', None), ('смартфон', None), ('кофе', None), ('пылесос', None)]
+    index = {row['name']: row['demand_percent'] for row in before}
+    assert index['ноутбук'] > index['смартфон']
+    assert index['кофе'] == index['пылесос']
+    assert index['ноутбук'] > 50 > index['смартфон']
     service.store.execute('UPDATE market_observations SET created_at=CASE WHEN product_id=? THEN ? ELSE ? END',
                           (before[-1]['id'], (current - timedelta(days=1)).isoformat(),
                            (current - timedelta(days=2)).isoformat()))
@@ -244,11 +246,12 @@ def test_ranking_uses_comparable_demand_and_ignores_storage_time(service):
     assert [(r['name'], r['demand_percent']) for r in after] == [(r['name'], r['demand_percent']) for r in before]
 
 
-def test_incompatible_measures_do_not_create_a_percentage(service):
+def test_incompatible_measures_stay_neutral_without_a_cohort(service):
     ingest(service, 'В России за 2026 год продажи кофе составили 100 штук.', 'https://source.example/coffee')
     ingest(service, 'В России за 2026 год поисковая частотность смартфонов составила 10 000 запросов.', 'https://source.example/phone')
     rows = service.market_ranking(['Россия'])['rows']
-    assert [(r['name'], r['demand_percent']) for r in rows] == [('кофе', None), ('смартфон', None)]
+    assert [(r['name'], r['demand_percent']) for r in rows] == [('кофе', 50), ('смартфон', 50)]
+    assert all(not row['index_inputs'][0]['level'] for row in rows)
 
 
 def test_brand_mentions_share_one_type_and_empty_is_not_artificial_top(service):

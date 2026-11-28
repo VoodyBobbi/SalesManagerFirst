@@ -201,7 +201,8 @@ def test_only_rss_failure_completes_with_honest_exhausted_summary(case):
     assert 'Доступные источники исчерпаны' in second['message']
     assert 'RSS' not in second['message']
     assert store.one("SELECT message FROM job_diagnostics WHERE message LIKE '%RSS%'")
-    assert rss.discover.call_count == 2
+    assert rss.discover.call_count == 1
+    assert second['diagnostic']['cooldown_deferred'] == 1
     assert store.one('SELECT status FROM job_queue')['status'] == 'done'
 
 

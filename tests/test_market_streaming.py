@@ -82,7 +82,11 @@ def test_market_filters_before_page_work_and_finishes_all_custom_feeds(market, m
     assert not store.one("SELECT id FROM job_queue WHERE json_extract(payload,'$.rss_remaining') IS NOT NULL")
     page_jobs = store.one("SELECT COUNT(*) n FROM job_queue WHERE json_extract(payload,'$.phase')='market_page'")['n']
     assert page_jobs <= module.RSS_PAGE_BATCH + module.MARKET_SOURCE_WORKERS * module.MARKET_FEED_BATCH
-    second = research.resume_market(first['run_id'], ['Молдова'])
+    with pytest.raises(ValueError, match='Сохранённое исследование'):
+        research.resume_market(first['run_id'], ['Молдова'])
+    checked.clear()
+    fetched.clear()
+    second = research.research_market(['Молдова'])
     assert second['status'] == 'complete' and second['pending'] == 0
     assert len(fetched) == len(urls) and set(fetched) == set(urls)
     assert len(checked) == len(set(checked)) == 56
@@ -155,7 +159,7 @@ def test_market_page_uses_the_article_json_ld_date():
 
 
 @pytest.mark.parametrize('interrupt', [False, True])
-def test_market_keeps_local_results_during_gigachat_review(market, monkeypatch, interrupt):
+def test_market_keeps_local_results_during_saved_semantic_review(market, monkeypatch, interrupt):
     store, research = market
     started, released, cancel = threading.Event(), threading.Event(), threading.Event()
     key = SimpleNamespace(get=lambda name, default='': 'fixture' if name == 'gigachat_key' else default)
@@ -183,6 +187,18 @@ def test_market_keeps_local_results_during_gigachat_review(market, monkeypatch, 
 
     client = httpx.Client(transport=httpx.MockTransport(answer))
     research.ai = AIService(store, key, client=client)
+    if not interrupt:
+        from sales_manager.research.market import market_assessment_facts
+        research.ai.review_market(market_assessment_facts(store, ['Молдова']))
+        started.clear()
+    def use_saved(facts):
+        started.set()
+        if interrupt:
+            assert cancel.wait(2)
+            research._check_cancelled()
+        return read_cache(facts)
+    read_cache = research.ai.review_market
+    monkeypatch.setattr(research.ai, 'review_market', use_saved)
     feed = RSSProvider(lambda url: feed_document(url, []), ['https://publisher.test/feed'])
     monkeypatch.setattr(research, '_providers', lambda: {'rss': feed})
     result = []
@@ -207,12 +223,12 @@ def test_market_keeps_local_results_during_gigachat_review(market, monkeypatch, 
         assert result[0]['count'] == 1
         if interrupt:
             assert result[0]['reason'] == 'user'
-            assert store.get_setting('ai.uncertain_requests') == 1
-            assert store.one('SELECT review_key FROM ai_review_holds')
+            assert store.token_usage() == 0
         else:
             assert result[0]['status'] == 'complete'
             assert research.market_ranking(['Молдова'])['rows'][0]['trend']['direction'] == 'rising'
             assert store.token_usage() == 340
+            assert result[0]['diagnostic']['ai_tokens'] == 0
     finally:
         cancel.set()
         released.set()

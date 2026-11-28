@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from sales_manager.research.providers import PublicPagesProvider, SearchResult
-from sales_manager.research.service import RSS_PAGE_BATCH, ResearchService
+from sales_manager.research.service import MarketPassLimit, RSS_PAGE_BATCH, ResearchService
 from sales_manager.storage import Store, now
 
 
@@ -90,21 +90,23 @@ def test_fixed_procurement_pages_are_scanned_once_for_all_selected_countries(tmp
 def test_procurement_resume_reads_every_configured_url(tmp_path, monkeypatch):
     store = Store(tmp_path / 'procurement.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
-    cancel = threading.Event()
     urls = [f'https://procurement.example/notice/{i}' for i in range(12)]
     seen, reads = [], []
+    stopped = False
     def fetch(url, country):
+        nonlocal stopped
+        if len(reads) == 3 and not stopped:
+            stopped = True
+            raise MarketPassLimit('time_limit', 'Исчерпан бюджет.')
         reads.append(url)
         return {'url': url, 'title': 'Закупки принтеров', 'text': 'В России закупили принтеры.'}
     def observe(result, emit):
         seen.append(result.url)
-        if len(seen) == 3:
-            cancel.set()
     adapter = PublicPagesProvider('procurement', urls + [urls[-1]], fetch)
     monkeypatch.setattr(service, '_providers', lambda: {'procurement': adapter})
     monkeypatch.setattr(service, '_market_evidence', observe)
     try:
-        first = service.research_market(['Россия', 'Казахстан'], cancel=cancel)
+        first = service.research_market(['Россия', 'Казахстан'])
         assert first['status'] == 'interrupted' and reads == urls[:3]
         second = service.resume_market(first['run_id'], ['Россия', 'Казахстан'])
         assert second['status'] == 'complete' and second['pending'] == 0
@@ -113,10 +115,9 @@ def test_procurement_resume_reads_every_configured_url(tmp_path, monkeypatch):
         store.close()
 
 
-def test_rss_continues_saved_publications_after_first_batch(tmp_path, monkeypatch):
+def test_rss_can_recover_saved_publications_after_a_guard_limit(tmp_path, monkeypatch):
     store = Store(tmp_path / 'feeds.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
-    cancel = threading.Event()
     stamp = datetime.now(timezone.utc).isoformat()
     urls = [f'https://publisher.example/{i}' for i in range(RSS_PAGE_BATCH + 5)]
     discover_calls, seen = [], []
@@ -127,19 +128,23 @@ def test_rss_continues_saved_publications_after_first_batch(tmp_path, monkeypatc
             discover_calls.append(country)
             return [SearchResult(url, 'Спрос на кофе растёт в России', '', country, stamp) for url in urls]
 
+    stopped = False
     def observe(result, emit):
+        nonlocal stopped
+        if len(seen) == 2 and not stopped:
+            stopped = True
+            raise MarketPassLimit('time_limit', 'Исчерпан бюджет.')
         seen.append(result.url)
-        if len(seen) == 2:
-            cancel.set()
 
     monkeypatch.setattr(service, '_providers', lambda: {'rss': Feed()})
     monkeypatch.setattr(service, '_market_evidence', observe)
     try:
-        first = service.research_market(['Россия'], cancel=cancel)
+        first = service.research_market(['Россия'])
         assert first['status'] == 'interrupted'
-        assert first['pending'] == RSS_PAGE_BATCH - 2 + 1
-        assert first['rss_remaining'] == 5
-        assert 'ещё 5 публикаций' in first['message']
+        queued_pages = store.one("""SELECT COUNT(*) n FROM job_queue
+            WHERE run_id=? AND status='pending' AND json_extract(payload,'$.phase')='market_page'""",
+            (first['run_id'],))['n']
+        assert queued_pages + first['rss_remaining'] == len(urls) - 2
         second = service.resume_market(first['run_id'], ['Россия'])
         assert second['status'] == 'complete' and second['pending'] == 0
         assert seen == urls and discover_calls == ['Россия']
@@ -197,8 +202,9 @@ def test_one_product_does_not_close_category_and_empty_sweep_is_not_repeated(
     run = store.execute('INSERT INTO job_runs(kind,status,countries,created_at,updated_at) VALUES(?,?,?,?,?)',
                         ('market', 'running', json.dumps(['Россия']), now(), now()))
     monkeypatch.setattr('sales_manager.research.service.CATEGORIES', {category: [known, *missing]})
-    monkeypatch.setattr('sales_manager.research.service.market_ranking',
-                        lambda *args, **kwargs: {'rows': [{'name': known, 'count': 1}]})
+    service._market_evidence(SearchResult('https://publisher.test/known', '',
+        f'В России вырос спрос на {known}.', published_at=now(),
+        metadata={'official_statistics': True, 'product': known}), lambda _: None)
     try:
         assert service._market_followups(run, ['Россия'], {'firecrawl': object()}, set())
         tasks = [json.loads(row['payload']) for row in store.query('SELECT payload FROM job_queue')]

@@ -26,7 +26,7 @@ ADAPTERS = {
     'wikidata': AdapterSpec(WikidataProvider, frozenset({'companies'})),
     'mediawiki': AdapterSpec(MediaWikiProvider, frozenset({'companies'})),
     'catalog': AdapterSpec(PublicPagesProvider, frozenset({'companies'})),
-    'comtrade': AdapterSpec(ComtradeProvider, frozenset({'imports'})),
+    'comtrade': AdapterSpec(ComtradeProvider, frozenset({'imports', 'market'})),
 }
 
 

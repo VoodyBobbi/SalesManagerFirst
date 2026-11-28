@@ -92,7 +92,7 @@ def assert_short_summary(result):
 
 def test_registry_counts_market_capabilities_and_new_adapter_automatically(market_case, monkeypatch):
     store, research = market_case
-    assert set(market_source_names()) == {'tavily', 'serper', 'exa', 'firecrawl', 'jina', 'gdelt', 'rss', 'procurement'}
+    assert set(market_source_names()) == {'tavily', 'serper', 'exa', 'firecrawl', 'jina', 'gdelt', 'rss', 'procurement', 'comtrade'}
 
     class AddedAdapter:
         def __init__(self, request):
@@ -231,7 +231,7 @@ def test_user_pause_preserves_queued_work_without_success(market_case, monkeypat
     assert result['sources_used'] == 0 and provider.calls == []
 
 
-def test_comtrade_is_never_called_or_enqueued_by_market(market_case, monkeypatch):
+def test_comtrade_without_typed_batch_support_is_not_a_market_source(market_case, monkeypatch):
     store, research = market_case
     imports = Answering()
     monkeypatch.setattr(research, '_providers', lambda: {'rss': Feed(), 'comtrade': imports})
