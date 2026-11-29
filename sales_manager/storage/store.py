@@ -56,12 +56,14 @@ ON CONFLICT(month,provider,operation) DO UPDATE SET
     calls=usage_totals.calls+excluded.calls
 """
 
+def app_data_directory():
+    return Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'Argon' / 'SalesManagerFirst'
+
+
 class Store:
     def __init__(self, path=None, *, defer_legacy_review=False):
         if path is None:
-            root = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'Argon' / 'SalesManagerFirst'
-            root.mkdir(parents=True, exist_ok=True)
-            path = root / 'sales.sqlite3'
+            path = app_data_directory() / 'sales.sqlite3'
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()

@@ -1,14 +1,18 @@
 """Local diagnostics without exception messages, request data or traceback locals."""
 import logging
 import json
+import os
 import re
 import sqlite3
+import sys
 import traceback
 import uuid
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import httpx
+
+from sales_manager import __version__
 
 logger = logging.getLogger('sales_manager.diagnostics')
 logger.propagate = False
@@ -17,17 +21,24 @@ logger.addHandler(logging.NullHandler())
 
 def configure_diagnostics(root):
     if any(isinstance(handler, RotatingFileHandler) for handler in logger.handlers):
-        return
+        return True
     directory = root / 'logs'
     try:
         directory.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(directory / 'app.log', maxBytes=5 * 1024 * 1024,
                                       backupCount=2, encoding='utf-8')
     except OSError:
-        return
+        return False
     handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
+    logger.info('app.start version=%s pid=%s frozen=%s', __version__, os.getpid(),
+                bool(getattr(sys, 'frozen', False) or '__compiled__' in globals()))
+    return True
+
+
+def log_app_exit(exit_code):
+    logger.info('app.exit code=%s', exit_code)
 
 
 def log_exception(context, exc, *, run_id=None, company_id=None):

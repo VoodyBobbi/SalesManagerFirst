@@ -184,7 +184,7 @@ def test_bad_page_is_isolated_and_other_page_completes(service):
         result = service._run('market', None, ['Россия'], [], {}, lambda _: None, None, run_id=run_id)
     assert result['status'] == 'complete'
     rows = service.store.query('SELECT status,error FROM job_queue ORDER BY id')
-    assert all(row['status'] == 'done' for row in rows)
+    assert [row['status'] for row in rows] == ['failed', 'done']
     assert 'ValueError' in rows[0]['error'] and not rows[1]['error']
 
 
@@ -198,7 +198,7 @@ def test_single_bad_page_does_not_abort_later_healthy_search(service):
         result = service._run('market', None, ['Россия'], tasks, {'healthy': healthy}, lambda _: None, None)
     assert result['status'] == 'complete'
     healthy.search.assert_called_once()
-    assert service.store.one("SELECT COUNT(*) n FROM job_queue WHERE status!='done'")['n'] == 0
+    assert result['pending'] == 0
     assert 'ValueError' in service.store.one("SELECT error FROM job_queue WHERE json_extract(payload,'$.phase')='market_page'")['error']
 
 

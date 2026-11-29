@@ -34,14 +34,17 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
     coverage = source_coverage(store, run_id, market=True)
     if count is None:
         count = len(market_ranking(store, countries, limit=10)['rows'])
-    pending = rss_remaining = 0
+    pending = rss_remaining = deferred = 0
     if run:
-        queue = store.one("""SELECT COUNT(*) AS pending, COALESCE(SUM(CASE WHEN json_valid(payload)
+        queue = store.one("""SELECT
+            COALESCE(SUM(status IN ('pending','running')),0) AS pending,
+            COALESCE(SUM(status='deferred'),0) AS deferred,
+            COALESCE(SUM(CASE WHEN status IN ('pending','running') AND json_valid(payload)
             THEN COALESCE(json_array_length(payload,'$.rss_remaining'),
                  MAX(0, COALESCE(json_extract(payload,'$.entries_selected'),0) -
                         COALESCE(json_extract(payload,'$.cursor'),0))) END),0) AS rss_remaining
-            FROM job_queue WHERE run_id=? AND status!='done'""", (run_id,))
-        pending, rss_remaining = queue['pending'], queue['rss_remaining']
+            FROM job_queue WHERE run_id=?""", (run_id,))
+        pending, rss_remaining, deferred = queue['pending'], queue['rss_remaining'], queue['deferred']
     state = status or (run['status'] if run else 'idle')
     if reason is None:
         reason = run['reason'] if run else ''
@@ -67,11 +70,13 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
         message += coverage_message(coverage)
     elif state in ('complete', 'complete_partial'):
         state = 'complete'
-        exhausted = reason == 'sources_exhausted' or (outcome is None and count < 10)
+        exhausted = not deferred and (reason == 'sources_exhausted' or (outcome is None and count < 10))
         message = 'Поиск завершён. ' + ('Доступные источники исчерпаны. ' if exhausted else '')
         message += f'Найдено товаров: {count}.'
         if 0 < count < 10:
             message += ' Для полного рейтинга недостаточно достоверных данных.'
+        elif outcome == 'regional_coverage_incomplete':
+            message += ' В рейтинге представлены данные только по части выбранных регионов.'
         if not count:
             detail = {'no_qualifying_facts': ' Подходящих товаров по полученным данным нет.',
                       'no_source_data': ' Доступные источники не вернули публикаций.',
@@ -82,8 +87,12 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
                 AND message LIKE 'TAVILY · %' ORDER BY id DESC LIMIT 1""", (run_id,))
             if access:
                 message += ' Tavily: ' + access['message'].removeprefix('TAVILY · ')
+        if reason == 'discovery_limited':
+            message += ' Достигнут предел расширения поиска. Отобранные публикации обработаны.'
+        if deferred:
+            message += f' Отложено заданий: {deferred}.'
         message += coverage_message(coverage)
     else:
         message = ''
-    return dict(run_id=run_id, status=state, count=count, pending=pending, rss_remaining=rss_remaining,
+    return dict(run_id=run_id, status=state, count=count, pending=pending, rss_remaining=rss_remaining, deferred=deferred,
                 message=message, **coverage)

@@ -10,9 +10,38 @@ import pytest
 from PySide6.QtCore import QLockFile
 
 from sales_manager.core import diagnostics
+from sales_manager.storage.store import Store, app_data_directory
 from sales_manager.ui import app
 from sales_manager.ui.workers import Worker
 from test_ui_workflow import window
+
+
+def test_localappdata_log_records_start_and_research(tmp_path, monkeypatch):
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    logger = diagnostics.logging.Logger('test-diagnostics-profile')
+    monkeypatch.setattr(diagnostics, 'logger', logger)
+    root = app_data_directory()
+    store = Store()
+    try:
+        assert store.path == tmp_path / 'Argon' / 'SalesManagerFirst' / 'sales.sqlite3'
+        assert diagnostics.configure_diagnostics(root)
+        assert diagnostics.configure_diagnostics(root)
+        diagnostics.log_market('finish', 42, groups=0, reason='sources_exhausted')
+        diagnostics.log_app_exit(0)
+        log = (root / 'logs' / 'app.log').read_text(encoding='utf-8')
+        assert log.count('app.start') == 1
+        assert 'market.finish {"run_id": 42, "groups": 0, "reason": "sources_exhausted"}' in log
+        assert 'app.exit code=0' in log
+    finally:
+        store.close()
+        for handler in logger.handlers:
+            handler.close()
+
+
+def test_diagnostics_reports_unavailable_log_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(diagnostics, 'logger', diagnostics.logging.Logger('test-diagnostics-blocked'))
+    (tmp_path / 'logs').write_text('Existing file', encoding='utf-8')
+    assert not diagnostics.configure_diagnostics(tmp_path)
 
 
 def test_worker_error_code_matches_redacted_traceback(tmp_path, monkeypatch):

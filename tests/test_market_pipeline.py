@@ -51,7 +51,7 @@ def test_all_sources_unavailable_complete_without_fake_goods(service):
     bad = Mock(search=Mock(side_effect=ProviderError('Недоступен')))
     result = service._run('market', None, ['Россия'], [task('bad')], {'bad': bad}, lambda _: None, None)
     assert result['status'] == 'complete' and result['reason'] == 'sources_exhausted'
-    assert service.store.one('SELECT status FROM job_queue')['status'] == 'done'
+    assert service.store.one('SELECT status FROM job_queue')['status'] == 'failed'
     assert result['count'] == 0
     assert not service.store.query('SELECT * FROM products')
     saved = service.store.one('SELECT reason,message FROM job_runs')

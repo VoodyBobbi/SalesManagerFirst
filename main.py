@@ -10,4 +10,4 @@ if __name__ == '__main__':
         market_smoke(sys.argv[2:])
     else:
         from sales_manager.ui.app import run
-        run()
+        sys.exit(run())

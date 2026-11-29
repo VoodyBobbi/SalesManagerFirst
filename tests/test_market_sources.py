@@ -99,6 +99,36 @@ def test_retail_defaults_replace_only_previous_application_default():
     assert RSSProvider.effective_urls([]) == []
 
 
+def test_default_market_inputs_cover_all_regions_and_scope_domestic_feeds():
+    from sales_manager.research.geography import COUNTRIES
+
+    provider = RSSProvider(Mock())
+    all_inputs = list(provider.market_inputs(COUNTRIES))
+    assert {country for _, _, country, _ in all_inputs} == set(COUNTRIES)
+    assert set(provider.DEFAULT_URLS) <= {url for url, _, country, _ in all_inputs if country == 'Россия'}
+
+    local = list(provider.market_inputs(['Армения', 'Азербайджан', 'Таджикистан']))
+    assert {country for _, _, country, _ in local} == {'Армения', 'Азербайджан', 'Таджикистан'}
+    assert set(provider.DEFAULT_URLS).isdisjoint(url for url, _, _, _ in local)
+
+    custom = ['https://organization.example/press.xml']
+    assert list(RSSProvider(Mock(), custom).market_inputs(['Казахстан'])) == [(custom[0], 'feed', '', '')]
+
+
+def test_regional_archive_keeps_release_date_and_headline_without_market_claim():
+    document = {'url': 'https://publisher.example/releases', 'text': '''
+        <a href="/20261127/one.html">2026-11-27 16:01:00 Продажи электроники в ноябре</a>
+        <a href="/20261127/one.html">Продажи электроники, пояснение к статистике</a>
+        <a href="/months/42">24.11.2026 Сентябрьский товарооборот в розничных сетях</a>
+        <a href="https://other.example/months/42">23.11.2026 Потребление свежих продуктов</a>
+    '''}
+    one, two = RSSProvider.market_entries(document, 'index', r'/\d{8}/[^/]+\.html|/months/\d+', 'Армения')
+    assert one.published_at == '2026-11-27'
+    assert two.published_at == '2026-11-24'
+    assert two.title == 'Сентябрьский товарооборот в розничных сетях'
+    assert all(row.country == 'Армения' and 'measurements' not in row.metadata for row in (one, two))
+
+
 def test_rss_category_reads_actual_goods_and_deduplicates_feed_items():
     feed = '''<rss><channel><item><title>В России продажи смартфонов выросли</title>
     <link>https://www.retail.ru/news/phones</link><description>Продажи iPhone и Xiaomi.</description>

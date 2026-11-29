@@ -15,6 +15,7 @@ def test_category_queries_continue_between_large_feed_batches(tmp_path, monkeypa
     store = Store(tmp_path / 'market.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
     events = []
+    second_query = threading.Event()
     stamp = datetime.now(timezone.utc).isoformat()
 
     class Feed:
@@ -30,15 +31,21 @@ def test_category_queries_continue_between_large_feed_batches(tmp_path, monkeypa
 
         def search(self, query, country, limit=10):
             events.append(('search', query))
+            if len(events) == 2:
+                second_query.set()
             return []
 
+    def observe(result, _emit):
+        assert second_query.wait(2), 'category discovery stalled behind articles'
+        events.append(('page', result.url))
+
     monkeypatch.setattr(service, '_providers', lambda: {'rss': Feed(), 'firecrawl': Search()})
-    monkeypatch.setattr(service, '_market_evidence', lambda result, emit: events.append(('page', result.url)))
+    monkeypatch.setattr(service, '_market_evidence', observe)
     monkeypatch.setattr(service, '_market_followups', lambda *args: False)
     try:
         result = service.research_market(['Россия'])
-        second_query = [i for i, item in enumerate(events) if item[0] == 'search'][1]
-        assert second_query <= 4  # One initial query, at most three article reads.
+        assert second_query.is_set()
+        assert sum(stage == 'page' for stage, _ in events) == 24
         assert sum(kind == 'page' for kind, _ in events) == 24
         assert result['pending'] == 0
         assert result['successful_sources'] == ['rss']

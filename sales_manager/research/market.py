@@ -7,16 +7,19 @@ import json
 import math
 import re
 from calendar import monthrange
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
 
+from bs4 import NavigableString
+
 from .demand_index import INDEX_VERSION, market_index
-from .geography import COUNTRY_PATTERNS
+from .geography import COUNTRY_PATTERNS, RESIDENT_NAMES
 from .normalization import (ALIASES, MARKET_ALIASES, clean_text, is_unnamed_model, market_product_candidates,
                             market_product_kind, normalize_product, product_candidates, product_phrase)
 from .extraction import domain_of
+from .statistics import STATISTICS_SOURCES, validate_retail_excerpt
 
 SENTENCE_BOUNDARY = (r'(?<!тыс\.)(?<!млн\.)(?<!млрд\.)(?<!руб\.)(?<!шт\.)'
                      r'(?<!\bг\.)(?<!\bгг\.)(?<!\bкв\.)(?<=[.!?])\s+|[\r\n]+')
@@ -29,7 +32,7 @@ METRICS = {
     'sales_growth': 'Изменение продаж', 'purchases_growth': 'Изменение закупок',
     'orders_growth': 'Изменение заказов', 'searches_growth': 'Изменение поисковых запросов',
 }
-UNITS = {'units': 'шт.', 'RUB': 'руб.', 'USD': 'USD', 'EUR': 'EUR', 'kg': 'кг',
+UNITS = {'units': 'шт.', 'RUB': 'руб.', 'USD': 'USD', 'EUR': 'EUR', 'AZN': 'AZN', 'KZT': 'KZT', 'KGS': 'KGS', 'kg': 'кг',
          'orders': 'заказов', 'queries': 'запросов', 'mentions': 'упоминаний',
          'contracts': 'контрактов', 'percent': '%'}
 METRIC_UNITS = {'sales': {'units', 'RUB', 'USD', 'EUR'}, 'purchases': {'units', 'RUB', 'USD', 'EUR', 'contracts'},
@@ -58,9 +61,15 @@ GROWTH = re.compile(r'\b(?:вырос\w*|возрос\w*|раст[её]т|рас
                     r'стал[аи]?(?:\s+\w+){0,2}\s+чаще|rose\b|grew\b|increased\b|growth\b|up\b)', re.I)
 TRANSACTION = re.compile(r'продан\w*|продал[аи]?\b|закупил[аи]?\b|закуплен(?:[аоы]|н\w*)?\b|'
                          r'приобрет[её]н(?:[аоы]|н\w*)?\b|купил[аи]?\b|приобр[её]л[аи]?\b|'
-                         r'покупал[аи]?\b|покупали\b|заказывал[аи]?\b|заказывали\b|'
+                         r'приобретал[аи]?\b|покупал[аи]?\b|заказывал[аи]?\b|реализован[аоы]?\b|'
                          r'заказал[аи]?\b|получен\w*\s+заказ\w*|продаж\w*[^.!?]{0,90}\bсоставил\w*|'
-                         r'\bзаключил[аи]?\s+сделк\w*\s+на\s+(?:закупк|приобретени|покупк)\w*', re.I)
+                         r'\bзаключил[аи]?\s+сделк\w*\s+на\s+(?:закупк|приобретени|покупк)\w*|'
+                         r'\b(?:bought|purchased|sold|ordered)\b', re.I)
+_POPULAR_PRODUCT_LIST = re.compile(
+    r'^\s*(?:список|рейтинг)\s+самых\s+(?:популярн|востребованн)\w*\s+товар\w*'
+    r'[^,:;.!?]{0,150}\bвозглав\w*\s*:\s*(?P<goods>[^\n]*)$', re.I)
+_VOUCHER_USE = re.compile(r'\bvouchers?\s+were\s+(?:used|redeemed)\s+by\s+households\b', re.I)
+_VOUCHER_PURCHASE = re.compile(r'^(?:thus,?\s+)?beneficiary\s+(?:families|households)\s+purchased\b', re.I)
 GENERAL_ARTICLE = re.compile(r'\?|календар\w*\s+спрос|как(?:ую|ой|ие|их)?\s+.*(?:покуп|выбир|прода|продви)|'
                              r'совет\w*\s+(?:по|для)\s+(?:продаж|покуп)', re.I)
 COMPARISON_BASELINE = re.compile(r'\b(?:годом\s+ранее|годом\s+раньше|'
@@ -71,7 +80,7 @@ SEPARATE_BASELINE = re.compile(r'[.!?]\s+для\s+сравнения\s*:|'
 HYPOTHETICAL_PURCHASE = re.compile(r'\b(?:вместо\s+того\s+чтобы|в\s+случае\s+(?:покупки|приобретения))\b', re.I)
 MARKET_START = date(2025, 1, 1)
 MARKET_PERIOD_LABEL = f'с {MARKET_START.year} года по настоящее время'
-MARKET_RULES_VERSION = 'market-facts-v9'
+MARKET_RULES_VERSION = 'market-facts-v14'
 MARKET_ACTIVITY_DAYS = 400
 NUMBER = re.compile(r'(?<![\w])\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?')
 YEAR_RANGE = re.compile(r'\b(20\d{2})\s*(?:[-–—]|\s+(?:до|по)\s+)\s*(20\d{2})\b', re.I)
@@ -115,7 +124,8 @@ COUNTRY_ELLIPSIS = re.compile(
     + COUNTRY_NAME + r'\s*[—–-]\s*(?P<change>на\s+)?'
     + r'(?P<number>' + NUMBER.pattern + r')\s*(?P<unit>%|штук\w*|шт\.?)\s*[.!]?$', re.I)
 MARKET_LOCATION = re.compile(
-    r'\b(?:в|во|на|in|across)\s+(?:(?:внутренн\w*\s+)?(?:рынк\w*|территори\w*)\s+)?$|'
+    r'\b(?:в|во|на|in|across)\s+(?:(?:внутренн\w*\s+)?(?:рынк\w*|территори\w*|республик\w*)\s+'
+    r'|(?:the\s+)?republic\s+of\s+)?$|'
     r'\b(?:sales|demand|retail|market|рын(?:ок|ка)|розниц\w*)\s+(?:of\s+)?$', re.I)
 TRADE_VENUE = re.compile(r'\b(?:бирж\w*|(?:commodity|mercantile|trade)\s+exchange)\b', re.I)
 TRADE_VENUE_LOCATION = re.compile(TRADE_VENUE.pattern + r'\s+(?:of\s+|в\s+|in\s+)?$', re.I)
@@ -141,7 +151,7 @@ PARTICIPANT_SUBJECT = re.compile(
     r'entrepreneurs?|businesses)\s+(?:из|from)\s+$', re.I)
 BUYER_ACTION = re.compile(
     r'^[^,;.!?]{0,45}\b(?:закупил\w*|купил\w*|приобр[её]л\w*|покупал\w*|потратил\w*|'
-    r'стал[аи]?\s+(?:чаще|больше)\s+покупать|заказал\w*|'
+    r'стал[аи]?\s+(?:чаще|больше)\s+покупать|заказал\w*|заказывал\w*|приобретал\w*|'
     r'заключил\w*\s+сделк\w*\s+на\s+(?:закупк|приобретени|покупк)\w*|bought|purchased|ordered)\b', re.I)
 MARKET_SCOPE = re.compile(r'\b(?:на\s+рынк\w*|рын(?:ок|к\w*)|потреблени\w*|спрос|продаж\w*|'
                           r'закуп\w*|заказ\w*|трат\w*|sales|demand|purchases|market)\b', re.I)
@@ -154,12 +164,66 @@ _ENGLISH_MONTHS = ('January', 'February', 'March', 'April', 'May', 'June',
 _ENGLISH_MONTH = {alias.casefold(): index for index, name in enumerate(_ENGLISH_MONTHS, 1)
                   for alias in (name, name[:3])}
 _EXPLICIT_YEAR = re.compile(r'\b(?:в|за|in|for|итогам|период\w*)\s+(20\d{2})\b', re.I)
+_DAY_RANGE = r'\bс\s+(\d{1,2})\s+(' + MONTH_WORD + r')\s+по\s+(\d{1,2})\s+(' + MONTH_WORD + r')'
+_DATED_RANGE = re.compile(_DAY_RANGE + r'\s+(20\d{2})\b', re.I)
+_YEAR_COMPARISON = re.compile(r'\b(?:по\s+сравнению\s+с|compared\s+(?:to|with))\b', re.I)
+_REPORT_LEAD = re.compile(r'^\s*(?:данные\s+|по\s+данным\s+аналитик\w*|согласно\s+аналитик\w*)', re.I)
+_REPORT_QUESTION = re.compile(r'^\s*какие\s+(?:товары|категории)\b', re.I)
+_REPORT_SALES = re.compile(r'\b(?:продаж\w*|динамик\w*\s+продаж\w*)\b', re.I)
+_REPORT_PERCENT = re.compile(r'(?P<value>\d+(?:[,.]\d+)?)\s*%')
+_REPORT_NON_SALES = re.compile(r'\b(?:число|количество)\s+продавц\w*|\bассортимент\w*', re.I)
+_REPORT_PRODUCT_RELATIVE = re.compile(
+    r'^(?P<name>[^,:;.?!]{2,65}),\s*продаж\w*\s+котор\w*\s+'
+    r'(?:выросл|увеличил)\w*\s+на\s*$', re.I)
+_REPORT_PRODUCT_CHANGE = re.compile(
+    r'^(?P<name>[^,:;.?!]{2,65}?)\s+(?:(?:выросл|увеличил)\w*\s+на|с\s+ростом\s+на|'
+    r'(?:на|\(\s*\+))\s*$', re.I)
+_REPORT_PRODUCT_LEAD = re.compile(
+    r'\b(?:показал\w*|оказал\w*|продемонстрировал\w*|продажи(?!\s+котор\w*))\s+', re.I)
+_MARKETPLACES = r'(?:wildberries|ozon|uzum(?:\s+market)?|kaspi(?:\.kz)?)'
+_MARKETPLACE_COMPARISON = re.compile(
+    r'\b(?:аналитик\w*|представител\w*|пресс-служб\w*)\s+(?:маркетплейс\w*\s+)?' + _MARKETPLACES +
+    r'\b[^.!?]{0,100}\bсравнил\w*\s+продаж\w*[^.!?]{0,100}\b(?:прошлого\s+года|годом\s+ранее)\b', re.I)
+_THIS_YEAR_RANGE = re.compile(_DAY_RANGE + r'(?!\w|\s+20\d{2})', re.I)
+_CURRENT_SERIES = re.compile(r'\b(?:в\s+этом\s+году|этого\s+(?:года|лета))\b', re.I)
+_SERIES_END = re.compile(r'^\s*(?:похожие|другие|читайте|по\s+теме|реклама|подпишитесь|источник)\b', re.I)
+_SERIES_LABEL = r'(?P<name>[^,;:!?+—–]{2,95}?)'
+_SERIES_CHANGE = re.compile(
+    r'^(?:(?:в\s+категории\s+\w+\s+)|(?:в\s+\w+(?:\s+\w+){0,2}?\s+(?=продажи\b)))?'
+    r'(?P<sales>продажи\s+)?' + _SERIES_LABEL +
+    r'\s+(?P<verb>показал\w*\s+рост|увеличил\w*|выросл\w*)\s+на\s+'
+    r'(?P<value>\d{1,7}(?:[.,]\d{1,4})?)\s*%$', re.I)
+_SERIES_PURCHASE = re.compile(
+    r'^' + _SERIES_LABEL + r'\s+(?:купил\w*|покупал\w*|стал\w*\s+(?:продавать|покупать))\s+'
+    r'(?:(?:в\s+(?P<factor>\d{1,6}(?:[.,]\d{1,4})?)\s+раз[аы]?)|'
+    r'(?:на\s+(?P<value>\d{1,7}(?:[.,]\d{1,4})?)\s*%))\s+(?:чаще|больше|активнее)$', re.I)
+_SERIES_ELLIPSIS = re.compile(
+    r'^' + _SERIES_LABEL + r'\s*[—–]\s*на\s+(?P<value>\d{1,7}(?:[.,]\d{1,4})?)\s*%$', re.I)
+_SERIES_OTHER_METRIC = re.compile(r'\b(?:популярност|просмотр|отзыв|упоминан|запрос|спрос)\w*\b', re.I)
 
 
 def _month_span(match, year):
     first = next(i for i, expression in enumerate(MONTHS, 1) if re.match(expression, match[1], re.I))
     last = next(i for i, expression in enumerate(MONTHS, 1) if re.match(expression, match[2], re.I))
     return f'{year}-{first:02d}/{year}-{last:02d}' if first <= last else ''
+
+
+def _claim_period(text):
+    subject = _YEAR_COMPARISON.split(text, maxsplit=1)[0]
+    if match := _DATED_RANGE.search(subject):
+        return _day_interval(match, int(match[5]))
+    return period_from(subject)
+
+
+def _day_interval(match, year):
+    months = [next(i for i, word in enumerate(MONTHS, 1) if re.match(word, part, re.I))
+              for part in (match[2], match[4])]
+    try:
+        first = date(year, months[0], int(match[1]))
+        last = date(year, months[1], int(match[3]))
+    except ValueError:
+        return ''
+    return f'{first}/{last}' if first <= last else ''
 
 
 def period_from(text):
@@ -329,12 +393,13 @@ def _fact_market_country(sentence):
         return ''
     roles = set()
     for country, pattern in COUNTRY_PATTERNS.items():
+        residents = RESIDENT_NAMES.get(country)
         for match in re.finditer(pattern, sentence, re.I):
             before, after = sentence[:match.start()], sentence[match.end():]
             if (TRADE_DESTINATION.search(before)
                     or ((BUYER_SUBJECT.search(before) or PARTICIPANT_SUBJECT.search(before))
                         and BUYER_ACTION.match(after))
-                    or (re.fullmatch(r'россиян(?:е|ин|ка)', match[0], re.I) and BUYER_ACTION.match(after)
+                    or (residents and re.fullmatch(residents, match[0], re.I) and BUYER_ACTION.match(after)
                         and not EXPORT_TRADE.search(sentence))):
                 roles.add(country)
     if roles:
@@ -357,7 +422,11 @@ def _market_facts(text, product, title=''):
     heading = ''
     headline = (_fact_market_country(title) if title and MARKET_SCOPE.search(title)
                 and _has_product(product, title) else '')
+    list_market = (_fact_market_country(title) if TRANSACTION.search(title) and period_from(title)
+                   and not (FORECAST.search(title) or EXPORT_TRADE.search(title)) else '')
+    following_country = ''
     for paragraph in filter(str.strip, text.splitlines()):
+        voucher_country, following_country = following_country, ''
         # An explicit country heading applies to its following block. Ordinary
         # sentences only lend context inside their own paragraph.
         if MARKET_HEADING.fullmatch(paragraph):
@@ -367,16 +436,23 @@ def _market_facts(text, product, title=''):
         mentions = _country_mentions(paragraph)
         for sentence, original in _market_fact_spans(paragraph):
             country = _fact_market_country(sentence)
-            if not country and not (EXPORT_TRADE.search(sentence) or _country_mentions(sentence)):
-                if DOMESTIC_TRADE.search(sentence):
+            sentence_markets = set(_country_mentions(sentence))
+            if not country and not EXPORT_TRADE.search(sentence):
+                if DOMESTIC_TRADE.search(sentence) and sentence_markets <= {venue}:
                     country = venue or _fact_market_country(prior)
-                elif not venue and (prior_country := _fact_market_country(prior)):
+                elif not sentence_markets and not venue and (prior_country := _fact_market_country(prior)):
                     if MARKET_SCOPE.search(prior) and (
                             _has_product(product, prior) or MARKET_FOLLOW_UP.match(sentence)
                             or (GROWTH.search(prior) and GROWTH.search(sentence) and not _sentence_products(prior))):
                         country = prior_country
                 if not country and not mentions and SIGNAL.search(sentence) and _has_product(product, sentence):
                     country = heading or headline
+                if not country and not sentence_markets and _POPULAR_PRODUCT_LIST.fullmatch(sentence):
+                    country = list_market
+                if not country and not sentence_markets and _VOUCHER_PURCHASE.search(sentence):
+                    country = voucher_country
+            if country and _VOUCHER_USE.search(sentence):
+                following_country = country
             yield sentence, original, country
             prior = sentence
         if clean_text(paragraph).strip(' .!?') != clean_text(title).strip(' .!?'):
@@ -560,8 +636,18 @@ def article_body(soup):
         main = soup.body or soup
     for node in main.select('script,style,noscript,nav,header,footer,aside,form,.tags,.tag-list,.article-tags,.article__tags,.breadcrumbs,.related,.recommended,.menu,.navigation,.sidebar,.cookie-banner'):
         node.decompose()
+    for listing in main.find_all(('ul', 'ol')):
+        lead = listing.find_previous_sibling()
+        if lead and _POPULAR_PRODUCT_LIST.fullmatch(lead.get_text(' ', strip=True)):
+            items = [item.get_text(' ', strip=True).strip(' ,.;') for item in listing.find_all('li', recursive=False)]
+            if 2 <= len(items) <= 20 and all(0 < len(item) <= 60 for item in items):
+                lead.append(' ' + ', '.join(items) + '.')
+                listing.decompose()
     # Inline links/spans must not break one fact into unrelated fragments.
     # Preserve semantic block boundaries, flatten formatting within paragraphs.
+    for text_node in main.find_all(string=re.compile(r'[\r\n]')):
+        if type(text_node) is NavigableString:
+            text_node.replace_with(re.sub(r'\s+', ' ', text_node))
     for node in main.select('br'):
         node.replace_with('\n')
     for node in main.select('p,li,h1,h2,h3,h4,blockquote,td,div,section'):
@@ -591,7 +677,7 @@ def reported_interest(text, context=''):
             and re.search(r'\bчем\b|годом\s+ранее|по\s+сравнению', text, re.I)
             and not (GROWTH.search(text) or re.search(r'\bбольше\b|\bчаще\b', text, re.I))):
         return False
-    if TRANSACTION.search(text):
+    if TRANSACTION.search(text) or _POPULAR_PRODUCT_LIST.fullmatch(text):
         return True
     if re.search(r'(?:лидер\w*\s+продаж|сам\w*\s+(?:популярн|востребованн)\w*)'
                  r'[^.!?]{0,80}\bстал[аи]?\b|'
@@ -629,6 +715,131 @@ def _reported_product_excerpt(product, sentence, context):
     return ''
 
 
+def reported_list_products(text):
+    """Only short names from a publisher's explicitly ranked product list."""
+    found = set()
+    for line in text.splitlines():
+        if match := _POPULAR_PRODUCT_LIST.fullmatch(line):
+            for label in match['goods'].split(','):
+                name = label.strip(' .')
+                if (0 < len(name) <= 60 and re.fullmatch(r'[\w\s-]+', name)
+                        and (product := market_product_kind(name))):
+                    found.add(product)
+    return found
+
+
+def _marketplace_series(text, published_at):
+    paragraphs = [paragraph for paragraph in text.splitlines() if paragraph.strip()]
+    for index, paragraph in enumerate(paragraphs[:4]):
+        if len(paragraph) > 1000 or not _MARKETPLACE_COMPARISON.search(paragraph) or EXPORT_TRADE.search(paragraph):
+            continue
+        country = _fact_market_country(paragraph)
+        if not country or set(_country_mentions(paragraph)) != {country}:
+            continue
+        period = ''
+        if match := _DATED_RANGE.search(paragraph):
+            period = _day_interval(match, int(match[5]))
+        elif (_CURRENT_SERIES.search(paragraph) and (published := _stamp(published_at))
+              and (match := _THIS_YEAR_RANGE.search(paragraph))):
+            period = _day_interval(match, published.year)
+            if period and not 0 <= (published.date() - date.fromisoformat(period.split('/')[1])).days <= 90:
+                period = ''
+        if not period:
+            continue
+        for follow in paragraphs[index + 1:index + 19]:
+            if _SERIES_END.search(follow) or EXPORT_TRADE.search(follow) or set(_country_mentions(follow)) - {country}:
+                break
+            for sentence, _ in _market_fact_spans(follow):
+                if (len(sentence) > 800 or not usable_market_excerpt(sentence) or not current_market_fact(sentence)
+                        or PRICE.search(sentence) or MARKET_SHARE.search(sentence) or _REPORT_NON_SALES.search(sentence)):
+                    continue
+                previous = False
+                for clause in CLAUSE_BOUNDARY.split(sentence.rstrip(' .!?')):
+                    claim = (_SERIES_PURCHASE.fullmatch(clause) or _SERIES_CHANGE.fullmatch(clause)
+                             or (previous and _SERIES_ELLIPSIS.fullmatch(clause)))
+                    previous = False
+                    if not claim:
+                        continue
+                    name = claim['name'].strip(' «»"')
+                    fields = claim.groupdict()
+                    if (_SERIES_OTHER_METRIC.search(name) or re.search(r'^товары\b', name, re.I)
+                            or (fields.get('verb') and not fields['sales']
+                                and not fields['verb'].casefold().startswith('показал'))):
+                        continue
+                    previous = True
+                    if re.search(r'\b(?:и|или)\b', name, re.I):
+                        continue
+                    factor = fields.get('factor')
+                    value = (round((float(factor.replace(',', '.')) - 1) * 100, 4) if factor
+                             else float(claim['value'].replace(',', '.')))
+                    if value > 0 and (product := market_product_kind(name)):
+                        yield product, dict(metric='sales_growth', value=value, unit='percent', period=period,
+                                            country=country, published_at=published_at,
+                                            excerpt=paragraph + '\n' + sentence, measured=True)
+        return
+
+
+@lru_cache(maxsize=128)
+def reported_sales_growth(text, published_at):
+    """Read measured increases from a product series with a declared market and interval."""
+    result = []
+    country = period = scope = ''
+    sales_reported = False
+    remaining = 0
+    for paragraph in filter(str.strip, text.splitlines()):
+        if EXPORT_TRADE.search(paragraph):
+            remaining = 0
+            continue
+        if _REPORT_LEAD.search(paragraph):
+            country, period = _fact_market_country(paragraph), _claim_period(paragraph)
+            remaining = 6 if country and period and not FORECAST.search(paragraph) else 0
+            scope = paragraph
+            sales_reported = False
+        if not remaining:
+            continue
+        remaining -= 1
+        if _REPORT_QUESTION.search(paragraph):
+            continue
+        if set(_country_mentions(paragraph)) - {country}:
+            remaining = 0
+            continue
+        growth = GROWTH.search(paragraph) or re.search(r'положительн\w*\s+динамик\w*', paragraph, re.I)
+        if not (growth and _REPORT_PERCENT.search(paragraph)):
+            if not _REPORT_LEAD.search(paragraph):
+                remaining = 0
+            continue
+        for sentence, _ in _market_fact_spans(paragraph):
+            if (len(sentence) > 1000 or not usable_market_excerpt(sentence)
+                    or FORECAST.search(sentence) or NEGATIVE.search(sentence)
+                    or PRICE.search(sentence) or MARKET_SHARE.search(sentence)
+                    or _REPORT_NON_SALES.search(sentence) or _comparison_baseline(sentence)):
+                continue
+            sales_reported |= bool(_REPORT_SALES.search(sentence))
+            if not sales_reported:
+                continue
+            previous = 0
+            for quantity in _REPORT_PERCENT.finditer(sentence):
+                head = sentence[previous:quantity.start()].strip(' ),;')
+                previous = quantity.end()
+                head = _REPORT_PRODUCT_LEAD.split(head)[-1]
+                head = re.sub(r'^(?:(?:а|и)\s+|в\s+категории\s+)', '', head, flags=re.I)
+                label = _REPORT_PRODUCT_RELATIVE.fullmatch(head) or _REPORT_PRODUCT_CHANGE.fullmatch(head)
+                if not label:
+                    continue
+                name = label['name'].strip(' «»"')
+                if (re.search(r'\b(?:и|или)\b', name, re.I)
+                        or clean_text(name) in ('бытовая химия', 'красота', 'продукт', 'продукты')):
+                    continue
+                product = market_product_kind(name)
+                value = float(quantity['value'].replace(',', '.'))
+                if product and math.isfinite(value) and value > 0:
+                    excerpt = sentence if sentence in scope else scope + '\n' + sentence
+                    result.append((product, dict(metric='sales_growth', value=value, unit='percent',
+                        period=period, country=country, published_at=published_at, excerpt=excerpt, measured=True)))
+    result.extend(_marketplace_series(text, published_at))
+    return tuple(result)
+
+
 def _stamp(value):
     if not value:
         return None
@@ -641,8 +852,22 @@ def _stamp(value):
 
 
 def _period_bounds(period):
+    if window := re.fullmatch(r'P(\d{1,3})D/(20\d{2}-\d{2}-\d{2})', period):
+        try:
+            end = date.fromisoformat(window[2])
+        except ValueError:
+            return None
+        days = int(window[1])
+        return (end - timedelta(days=days - 1), end) if 1 <= days <= 400 else None
     bounds = []
     for part in period.split('/'):
+        if re.fullmatch(r'20\d{2}-\d{2}-\d{2}', part):
+            try:
+                day = date.fromisoformat(part)
+            except ValueError:
+                return None
+            bounds.append((day, day))
+            continue
         match = re.fullmatch(r'(20\d{2})(?:-(Q[1-4]|0[1-9]|1[0-2]))?', part)
         if not match:
             return None
@@ -857,7 +1082,8 @@ def _structured(product, entry, text, published_at):
 
 def extract_observations(product, text, country='', published_at='', metadata=None, *, title='', reject=None):
     """Extract explicit typed numbers, otherwise keep one public demand signal."""
-    output = []
+    output = [item for kind, item in reported_sales_growth(text, published_at)
+              if kind == market_product_kind(product)]
     for entry in (metadata or {}).get('measurements', []):
         item = _structured(product, entry, text, published_at)
         if item:
@@ -899,7 +1125,7 @@ def extract_observations(product, text, country='', published_at='', metadata=No
         if not actual_country:
             if reject is not None:
                 reject('geography_unproven')
-        period = period_from(sentence) or (period_from(original_sentence) if not FORECAST.search(original_sentence) else '')
+        period = _claim_period(sentence) or (_claim_period(original_sentence) if not FORECAST.search(original_sentence) else '')
         if not period and (stamp := _stamp(published_at)):
             if match := re.search(MONTH_SPAN, sentence, re.I):
                 period = _month_span(match, stamp.year)
@@ -924,7 +1150,7 @@ def extract_observations(product, text, country='', published_at='', metadata=No
             local, offset = _number_context(sentence, match)
             if _comparison_baseline(local) or not _number_belongs(product, sentence, match, offset, len(local)):
                 continue
-            actual_period = period_from(local) or period
+            actual_period = _claim_period(local) or period
             if len(years) > 1:
                 if trailing_years:
                     year = next((year for year in years if year.start() >= match.end()), None)
@@ -1030,7 +1256,9 @@ def _format_number(value):
 
 def measurement_basis(item):
     scope = ''
-    if item['unit'] == 'percent':
+    if re.search(r'\b(?:аналитик\w*|пресс-служб\w*)\s+' + _MARKETPLACES, item.get('excerpt') or '', re.I):
+        scope = ' · выборка маркетплейса'
+    elif item['unit'] == 'percent':
         for match in NUMBER.finditer(item.get('excerpt') or ''):
             value = float(re.sub(r'[ \u00a0\u202f]', '', match[0]).replace(',', '.'))
             if math.isclose(value, item['value'], rel_tol=1e-12):
@@ -1039,7 +1267,10 @@ def measurement_basis(item):
                 if gender:
                     scope = ' · ' + gender[0].strip()
                 break
-    return f"{METRICS.get(item['metric'], item['metric'])}: {_format_number(item['value'])} {UNITS.get(item['unit'], item['unit'])}{scope} · {item['period']} · {item['country']}"
+    period = item['period']
+    if window := re.fullmatch(r'P(\d{1,3})D/(20\d{2}-\d{2}-\d{2})', period):
+        period = f'{window[1]} дн. к {window[2]}'
+    return f"{METRICS.get(item['metric'], item['metric'])}: {_format_number(item['value'])} {UNITS.get(item['unit'], item['unit'])}{scope} · {period} · {item['country']}"
 
 
 DEMAND_METRICS = {'sales', 'purchases', 'orders', 'searches',
@@ -1060,6 +1291,8 @@ def _parsed_declines(product, content, published_at, title):
 
 def _validated_excerpt(item, as_of):
     excerpt = item.get('excerpt') or ''
+    if item['url'] in STATISTICS_SOURCES and _current_fact(item, as_of):
+        return validate_retail_excerpt(item)
     if not usable_market_excerpt(excerpt) or not _has_product(item['name'], excerpt) or not _current_fact(item, as_of):
         return ''
     if item['metric'] == 'imports':
@@ -1222,7 +1455,8 @@ def _accepted_facts(store, countries, as_of, product_id=None):
                     output.append({**item, 'excerpt': excerpt})
     # Re-evaluate legacy identities without deleting any source link.
     for item in output:
-        context = _event_context(item.get('text') or '', item.get('title') or '', item['excerpt'])
+        context = (item['excerpt'] if item['url'] in STATISTICS_SOURCES else
+                   _event_context(item.get('text') or '', item.get('title') or '', item['excerpt']))
         item['event_key'] = event_key(market_product_kind(item['name']), item['metric'], item['value'], item['unit'],
                                       item['period'], item['country'], item['excerpt'], context)
     # Aggregate old model-specific observations into the product kind without
@@ -1307,6 +1541,29 @@ def import_statistics(store, countries):
     return rows
 
 
+def _regional_selection(ranked, indices, limit):
+    """Retain the highest scores while giving each evidenced market a place."""
+    selected = set(range(limit))
+    coverage = [{market['country'] for market in indices[pid]['index_inputs']} for pid in ranked]
+    counts = Counter(country for countries in coverage[:limit] for country in countries)
+    missing = set().union(*coverage) - counts.keys()
+    for index in range(limit, len(ranked)):
+        if not missing:
+            break
+        additions = coverage[index]
+        if not additions & missing:
+            continue
+        for remove in sorted(selected, reverse=True):
+            if all(counts[country] > 1 or country in additions for country in coverage[remove]):
+                counts.subtract(coverage[remove])
+                counts.update(additions)
+                selected.remove(remove)
+                selected.add(index)
+                missing.difference_update(additions)
+                break
+    return [ranked[index] for index in sorted(selected)]
+
+
 def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
     """Calculate a common 0–100 index from validated observations."""
     as_of = as_of or datetime.now(timezone.utc)
@@ -1329,7 +1586,8 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
         # from cross-product volume comparisons.
         limited_scope = bool(re.search(
             r'\b(?:тендер\w*|контракт\w*|аукцион\w*|на\s+маркетплейс\w*|'
-            r'по\s+данным\s+(?:ozon|wildberries)|на\s+сумм\w*|'
+            r'(?:(?:по\s+)?данн(?:ые|ым)\s+|на\s+|аналитик\w*\s+|пресс-служб\w*\s+)'
+            r'(?:аналитик\w*\s+)?' + _MARKETPLACES + r'|на\s+сумм\w*|'
             r'(?:восстановлен|складн|премиальн)\w*|(?:серия|модель)\s+[a-z])\b', item['excerpt'], re.I))
         comparable = bool(item['measured'] and item['period'] and not limited_scope)
         normalized = {**item, 'fact_date': fact_date, 'change': change, 'comparable': comparable,
@@ -1349,8 +1607,11 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
             except (ValueError, KeyError, TypeError):
                 pass
     ranked = sorted(indices, key=lambda pid: (-indices[pid]['demand_percent'], by_product[pid][0]['name'], pid))
+    selected = ranked[:limit]
+    if 1 < len(set(countries)) <= limit < len(ranked):
+        selected = _regional_selection(ranked, indices, limit)
     result = []
-    for pid in ranked[:limit]:
+    for pid in selected:
         evidence = by_product[pid]
         direct = [row for row in evidence if row['metric'] not in ('imports', 'demand_decline')]
         detail = max(direct, key=lambda row: (row['measured'], row['fact_date'], -row['source_id']))
@@ -1376,6 +1637,8 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
     caption = ('Индекс востребованности — сравнительная оценка по наблюдаемым рыночным данным. '
                '50% соответствует середине шкалы при нейтральных или неполных данных. '
                'Уверенность указана отдельно для каждой группы.')
+    if selected != ranked[:limit]:
+        caption += ' При совместном поиске учтены все рынки, по которым найдены данные.'
     ranked_ids = {row['id'] for row in result}
     publication_days = (_stamp(item['published_at'] or '') for item in facts if item['product_id'] in ranked_ids)
     newest = max((stamp.date() for stamp in publication_days if stamp), default=None)

@@ -5,22 +5,33 @@ from pathlib import Path
 
 
 def smoke(directory):
+    import os
+    import _sqlite3
+    from PySide6 import QtCore
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QTabWidget, QPushButton
+    from sales_manager.core.diagnostics import configure_diagnostics, log_app_exit
     from sales_manager.storage import Store, Secrets
+    from sales_manager.storage.store import app_data_directory
     from sales_manager.ui.app import Window
 
     destination = Path(directory).resolve()
     destination.mkdir(parents=True, exist_ok=True)
+    os.environ['LOCALAPPDATA'] = str(destination / 'LocalAppData')
+    profile = app_data_directory()
+    logging_ready = configure_diagnostics(profile)
     app = QApplication.instance() or QApplication([])
     app.setApplicationName('SalesManagerFirst diagnostics')
-    store = Store(destination / 'smoke.sqlite3')
+    store = Store()
     # Namespace is separate; diagnostics never read a user's API keys or mailbox.
     secrets = Secrets(service='Argon.SalesManagerFirst.Diagnostics')
     window = Window(store=store, secrets=secrets)
     window.show()
     result = {'frozen': bool(getattr(sys, 'frozen', False) or '__compiled__' in globals()),
               'python': sys.version.split()[0], 'executable': sys.executable}
+    bundle = getattr(sys, '_MEIPASS', None)
+    result['bundled_runtime'] = (all(Path(module.__file__).resolve().is_relative_to(Path(bundle).resolve())
+                                     for module in (QtCore, _sqlite3)) if bundle else None)
     from sales_manager import __version__
     result['application_version'] = __version__
     try:
@@ -97,10 +108,14 @@ def smoke(directory):
             result['previous_launch_persistence'] = store.get_setting('diagnostics.persistence') == 'ok'
             store.set_setting('diagnostics.persistence', 'ok')
             store.close()
-            reopened = Store(destination / 'smoke.sqlite3')
+            reopened = Store()
             result['persistence'] = reopened.get_setting('diagnostics.persistence') == 'ok'
             reopened.close()
+            log_path = profile / 'logs' / 'app.log'
+            result['log_path'] = str(log_path.relative_to(destination))
+            result['file_logging'] = logging_ready and 'app.start' in log_path.read_text(encoding='utf-8')
             result['ok'] = bool(result['persistence'] and result['gigachat_tls']
+                                and result['file_logging'] and result['bundled_runtime'] is not False
                                 and result['russian_inflections']
                                 and result['application_icon'] and result['ui_icons']
                                 and result['market_ui'] and result['busy_overlay'] and result['schema_version'] >= 5)
@@ -113,6 +128,7 @@ def smoke(directory):
 
     QTimer.singleShot(700, capture)
     app.exec()
+    log_app_exit(0 if result.get('ok') else 1)
     if not result.get('ok'):
         raise SystemExit(1)
 
@@ -120,23 +136,38 @@ def smoke(directory):
 def market_smoke(arguments):
     """Exercise the real market button in the Windows bundle with public sources."""
     import argparse
+    import os
     import time
 
     from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QInputDialog
     from sales_manager.core.diagnostics import configure_diagnostics
     from sales_manager.research.normalization import COUNTRIES
     from sales_manager.storage import Store
+    from sales_manager.storage.store import app_data_directory
     from sales_manager.ui.app import Window
+    from sales_manager.ui.dialogs import CompanyDialog, CountriesDialog
 
     parser = argparse.ArgumentParser(description=market_smoke.__doc__)
     parser.add_argument('directory')
     parser.add_argument('--countries', nargs='+', default=COUNTRIES, choices=COUNTRIES)
     parser.add_argument('--cancel-after', type=float)
+    parser.add_argument('--profile-layout', action='store_true')
+    parser.add_argument('--company-url')
+    parser.add_argument('--company-product')
     options = parser.parse_args(arguments)
+    if bool(options.company_url) != bool(options.company_product) or (options.company_url and options.cancel_after):
+        parser.error('Supply both company arguments and run without cancellation.')
     destination = Path(options.directory).resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    configure_diagnostics(destination)
+    if options.profile_layout:
+        os.environ['LOCALAPPDATA'] = str(destination / 'LocalAppData')
+        profile = app_data_directory()
+        store = Store()
+    else:
+        profile = destination
+        store = Store(destination / 'market.sqlite3')
+    logging_ready = configure_diagnostics(profile)
 
     class PublicSources:
         warnings = []
@@ -144,8 +175,6 @@ def market_smoke(arguments):
         def get(self, name, default=''):
             return default
 
-    store = Store(destination / 'market.sqlite3')
-    store.set_setting('research.countries', options.countries)
     before = store.one("SELECT COALESCE(MAX(id),0) id FROM job_runs WHERE kind='market'")['id']
     app = QApplication.instance() or QApplication([])
     window = Window(store=store, secrets=PublicSources())
@@ -165,6 +194,50 @@ def market_smoke(arguments):
         window.close()
         app.quit()
 
+    def check_company():
+        if window.research_cancel is not None or window._foreground_worker is not None:
+            if time.monotonic() - started > 380:
+                finish(False)
+            return
+        run = store.one("SELECT id,status FROM job_runs WHERE kind LIKE 'manual:%' ORDER BY id DESC LIMIT 1")
+        match = next(((index, company) for index, company in enumerate(window.company_rows)
+                      if company['fit_manual'] and not company['branch_name']), None)
+        if not run or run['status'] != 'complete' or not match:
+            result['company'] = {'ok': False, 'run': run, 'rows': len(window.company_rows)}
+            finish(False)
+            return
+        row, company = match
+        result['company'] = {'run': run, 'name': company['name'], 'url': company['url'],
+                             'card_opened': False, 'live_source': bool(store.one(
+                                 'SELECT 1 FROM sources WHERE url=? AND length(text)>100', (company['url'],)))}
+
+        def close_card():
+            dialog = app.activeModalWidget()
+            if isinstance(dialog, CompanyDialog):
+                result['company']['card_opened'] = dialog.company_id == company['id']
+                dialog.accept()
+
+        QTimer.singleShot(0, close_card)
+        window.company_table.cellDoubleClicked.emit(row, 1)
+        result['company']['ok'] = result['company']['card_opened'] and result['company']['live_source']
+        finish(result['company']['ok'])
+
+    def start_company():
+        timer.timeout.disconnect(check)
+        timer.timeout.connect(check_company)
+        window.branches.setEditText(options.company_product)
+        window.add_product()
+
+        def provide_url():
+            dialog = app.activeModalWidget()
+            if isinstance(dialog, QInputDialog):
+                dialog.setTextValue(options.company_url)
+                dialog.accept()
+
+        QTimer.singleShot(0, provide_url)
+        window.add_company()
+        timer.start()
+
     def check():
         nonlocal cancelled
         elapsed = time.monotonic() - started
@@ -182,15 +255,18 @@ def market_smoke(arguments):
         if window.research_cancel is not None or window._foreground_worker is not None:
             return
         run = store.one("SELECT id,status,reason FROM job_runs WHERE kind='market' ORDER BY id DESC LIMIT 1")
-        if not run:
+        if not run or run['id'] <= before:
             finish(False)
             return
         diagnostic = store.one("SELECT message FROM job_diagnostics WHERE run_id=? AND provider='market' "
                                "ORDER BY id DESC LIMIT 1", (run['id'],))
         rows = window.market_rows
         values = [row['demand_percent'] for row in rows]
+        represented = {item['country'] for row in rows for item in row.get('index_inputs', ())}
         result.update(seconds=round(elapsed, 3), run=run, overlay_closed=not window.busy_overlay.isVisible(),
                       diagnostic=json.loads(diagnostic['message']) if diagnostic else None,
+                      top_10_complete=len(rows) == 10,
+                      countries_with_ranked_evidence=[country for country in options.countries if country in represented],
                       rows=[{field: row[field] for field in ('id', 'name', 'demand_percent', 'confidence', 'source_ids')}
                             for row in rows])
         if cancelled is not None:
@@ -198,14 +274,49 @@ def market_smoke(arguments):
         status_ok = (run['status'] == 'complete' if options.cancel_after is None else
                      run['reason'] == 'user' and result.get('cancel_acknowledged'))
         window.grab().save(str(destination / 'market.png'))
-        log_path = destination / 'logs' / 'app.log'
-        result['log_bytes'] = log_path.stat().st_size if log_path.exists() else 0
-        finish(bool(result['started_by_button'] and status_ok and result['overlay_closed'] and diagnostic
-                    and result['log_bytes'] and all(0 <= value <= 100 for value in values)
-                    and values == sorted(values, reverse=True) and len(rows) <= 10))
+        result['product_workspace'] = None
+        if rows:
+            item = window.market_table.item(0, 0)
+            if item is not None:
+                window.market_table.setCurrentCell(0, 0)
+                window.market_table.itemClicked.emit(item)
+                product_id = rows[0]['id']
+                result['product_workspace'] = (window.tabs.currentIndex() == 1
+                                               and window.product_id == product_id
+                                               and store.get_setting('product.active') == product_id
+                                               and window.company_start.isEnabled())
+        log_path = profile / 'logs' / 'app.log'
+        log_text = log_path.read_text(encoding='utf-8') if logging_ready else ''
+        result['log_path'] = str(log_path.relative_to(destination))
+        result['log_bytes'] = len(log_text.encode('utf-8'))
+        latest_launch = log_text.rfind('INFO app.start ')
+        current_log = log_text[latest_launch:] if latest_launch >= 0 else log_text
+        result['log_events'] = {event: current_log.count('INFO ' + event + ' ')
+                                for event in ('app.start', 'market.start', 'market.task', 'market.finish')}
+        ok = bool(result['regions_selected'] and result['started_by_button'] and status_ok
+                  and result['overlay_closed'] and diagnostic
+                  and all(result['log_events'].values()) and all(0 <= value <= 100 for value in values)
+                  and values == sorted(values, reverse=True) and len(rows) <= 10
+                  and (not rows or result['product_workspace']))
+        if ok and options.company_url:
+            timer.stop()
+            QTimer.singleShot(0, start_company)
+        else:
+            finish(ok)
 
     def start():
         nonlocal started
+        def select_regions():
+            dialog = app.activeModalWidget()
+            if isinstance(dialog, CountriesDialog):
+                for checkbox in dialog.checks:
+                    checkbox.setChecked(checkbox.text() in options.countries)
+                dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
+
+        QTimer.singleShot(0, select_regions)
+        window.country_button.click()
+        result['regions_selected'] = (set(window.countries) == set(options.countries)
+                                      and store.get_setting('research.countries') == window.countries)
         result['started_by_button'] = (store.one("SELECT COALESCE(MAX(id),0) id FROM job_runs WHERE kind='market'")['id']
                                        == before)
         started = time.monotonic()

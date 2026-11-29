@@ -16,10 +16,10 @@ REGIONS = {
     'Россия': Region('RU', 'Q159', 643, 'Russia', 'Russian', r'росси\w*|рф'),
     'Беларусь': Region('BY', 'Q184', 112, 'Belarus', 'Belarusian', r'беларус\w*|белорус\w*'),
     'Казахстан': Region('KZ', 'Q232', 398, 'Kazakhstan', 'Kazakh', r'казахстан\w*|қазақстан\w*'),
-    'Армения': Region('AM', 'Q399', 51, 'Armenia', 'Armenian', r'армени\w*|армянск\w*|հայաստան\w*'),
+    'Армения': Region('AM', 'Q399', 51, 'Armenia', 'Armenian', r'армени\w*|армянск\w*|армяне|հայաստան\w*'),
     'Азербайджан': Region('AZ', 'Q227', 31, 'Azerbaijan', 'Azerbaijani', r'азербайджан\w*|azərbaycan\w*'),
     'Кыргызстан': Region('KG', 'Q813', 417, 'Kyrgyzstan', 'Kyrgyz', r'кыргыз\w*|киргиз\w*'),
-    'Молдова': Region('MD', 'Q217', 498, 'Moldova', 'Moldovan', r'молдов\w*|молдави\w*|молдавск\w*'),
+    'Молдова': Region('MD', 'Q217', 498, 'Moldova', 'Moldovan', r'молдов\w*|молдави\w*|молдавск\w*|молдаване'),
     'Таджикистан': Region('TJ', 'Q863', 762, 'Tajikistan', 'Tajik', r'таджик\w*|тоҷикистон\w*'),
     'Туркменистан': Region('TM', 'Q874', 795, 'Turkmenistan', 'Turkmen', r'туркмен\w*|türkmenistan\w*'),
     'Узбекистан': Region('UZ', 'Q265', 860, 'Uzbekistan', 'Uzbek', r'узбек\w*|ўзбекистон\w*|o[ʻʼ‘’\x27]zbekiston\w*'),
@@ -27,6 +27,18 @@ REGIONS = {
 COUNTRIES = list(REGIONS)
 COUNTRY_CODES = {name: region.iso for name, region in REGIONS.items()}
 COUNTRY_QIDS = {name: region.wikidata for name, region in REGIONS.items()}
+RESIDENT_NAMES = {
+    'Россия': r'россиян(?:е|ин|ка)',
+    'Беларусь': r'белорус(?:ы|ка)?',
+    'Казахстан': r'казахстанц(?:ы|ами)|казахстанец',
+    'Армения': r'армяне',
+    'Азербайджан': r'азербайджанц(?:ы|ами)|азербайджанец',
+    'Кыргызстан': r'кыргызстанц(?:ы|ами)|кыргызстанец',
+    'Молдова': r'молдаване',
+    'Таджикистан': r'таджикистанц(?:ы|ами)|таджикистанец',
+    'Туркменистан': r'туркменистанц(?:ы|ами)|туркменистанец',
+    'Узбекистан': r'узбекистанц(?:ы|ами)|узбекистанец',
+}
 
 # Foreign markets are recognized so their facts do not inherit a selected market.
 COUNTRY_PATTERNS = {

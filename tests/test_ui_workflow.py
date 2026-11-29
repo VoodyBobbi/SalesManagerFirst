@@ -137,7 +137,7 @@ def test_all_sources_exhausted_finishes_without_resume_control(window, qtbot, mo
     run = window.store.one('SELECT status FROM job_runs WHERE id=?', (first['run_id'],))
     work = window.store.one('SELECT status,error FROM job_queue WHERE run_id=?', (first['run_id'],))
     assert run['status'] == 'complete'
-    assert work['status'] == 'done' and work['error']
+    assert work['status'] == ('failed' if kind == 'market' else 'done') and work['error']
     assert not hasattr(window, 'market_pause') and not hasattr(window, 'company_pause')
 
 

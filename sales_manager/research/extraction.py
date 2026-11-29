@@ -47,6 +47,7 @@ MARKETPLACE_DOMAINS = {'ozon.ru', 'wildberries.ru', 'megamarket.ru', 'aliexpress
                        'kaspi.kz', 'satu.kz', 'prom.ua', 'deal.by'}
 SELLER_NAME = re.compile(
     r'(?:продавец|магазин|seller|store)\s*[:—–-]?\s*([«"]?)([^«»"\n|]{2,80})\1', re.I)
+_NAVIGATION_TITLE = re.compile(r'главная(?:\s+страница)?|о\s+(?:компании|нас)|home(?:\s?page)?|about\s+us', re.I)
 
 def domain_of(url):
     host = (urlsplit(url).hostname or '').casefold().rstrip('.')
@@ -679,8 +680,9 @@ def parse_page(html, url, country=''):
     products = _page_products(soup, structured)
     title = soup.title.get_text(' ', strip=True)[:250] if soup.title else ''
     og = soup.find('meta', attrs={'property': 'og:site_name'})
-    og_name = og.get('content') if og else ''
-    page_name = _record_text(og_name) or re.split(r'\s[|—–]\s', title)[0][:180].strip()
+    names = [_record_text(og.get('content')) if og else '', *re.split(r'\s[|—–]\s', title)]
+    page_name = next((part.strip()[:180] for part in names
+                      if part.strip() and not _NAVIGATION_TITLE.fullmatch(part.strip())), '')
     structured += _microdata_organizations(soup) + _hydrated_organizations(soup, url, page_name)
     records = _organization_records(structured, url, country)
     roots = [entry for entry in records if not entry['parent'] and entry['site_relation'] != 'external']

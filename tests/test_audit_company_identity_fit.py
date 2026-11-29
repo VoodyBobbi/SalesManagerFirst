@@ -11,6 +11,17 @@ from sales_manager.research.service import ResearchService
 from sales_manager.storage import Store, now
 
 
+@pytest.mark.parametrize('title,expected', [
+    ('Главная | ПАО «Северная техника»', 'ПАО «Северная техника»'),
+    ('Home', 'supplier.example.org'),
+    ('North Hardware | Home', 'North Hardware'),
+])
+def test_company_name_skips_navigation_titles(title, expected):
+    page = parse_page(f'<title>{title}</title><meta property="og:site_name" content="Главная">',
+                      'https://supplier.example.org/')
+    assert page['name'] == expected
+
+
 @pytest.fixture
 def research(tmp_path):
     store = Store(tmp_path / 'companies.sqlite3')

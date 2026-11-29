@@ -29,8 +29,9 @@ from sales_manager.research.providers import RSSProvider, close_provider_http
 from sales_manager.research.reporting import coverage_message, market_summary
 from sales_manager.storage import Secrets, Store
 from sales_manager.storage.settings_save import apply_settings
+from sales_manager.storage.store import app_data_directory
 from sales_manager.core.company_listing import visible_companies
-from sales_manager.core.diagnostics import configure_diagnostics, humanize_error, log_exception
+from sales_manager.core.diagnostics import configure_diagnostics, humanize_error, log_app_exit, log_exception
 from .dialogs import CompanyDialog, CountriesDialog, HistoryDialog, OfferDialog, SourcesDialog, confirm, label, open_site
 from .theme import COLORS, STYLE, DemandDelegate, enable_row_hover, font as theme_font, notice_tone, palette as theme_palette
 from .workers import Worker
@@ -1862,15 +1863,16 @@ def acquire_lock(lock):
 
 
 def run():
+    root = app_data_directory()
+    logging_ready = configure_diagnostics(root)
     application = QApplication.instance() or QApplication(sys.argv)
     configure_application(application)
-    root = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'Argon' / 'SalesManagerFirst'
-    configure_diagnostics(root)
     lock = None
     try:
         root.mkdir(parents=True, exist_ok=True)
         lock = QLockFile(str(root / 'application.lock'))
         if not acquire_lock(lock):
+            log_app_exit(0)
             return 0
         window = Window()
     except Exception as exc:
@@ -1878,6 +1880,7 @@ def run():
         QMessageBox.critical(None, 'Не удалось открыть приложение', humanize_error(exc, error_id))
         if lock is not None and lock.isLocked():
             lock.unlock()
+        log_app_exit(1)
         return 1
     previous_hook = sys.excepthook
 
@@ -1889,13 +1892,19 @@ def run():
         QMessageBox.critical(window, 'Ошибка приложения', humanize_error(exc, error_id))
 
     sys.excepthook = show_unhandled
+    exit_code = 1
     try:
         window.show()
+        if not logging_ready:
+            window.guide('Не удалось открыть журнал приложения. Проверьте доступ к папке logs '
+                         'и свободное место на диске.', tone='error')
         window.start_maintenance(startup=True)
-        return application.exec()
+        exit_code = application.exec()
+        return exit_code
     finally:
         sys.excepthook = previous_hook
         try:
             close_provider_http()
         finally:
+            log_app_exit(exit_code)
             lock.unlock()

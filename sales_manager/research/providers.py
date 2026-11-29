@@ -16,6 +16,7 @@ import httpx
 from .normalization import COUNTRY_CODES, COUNTRY_QIDS, osm_filters
 from .geography import REGIONS
 from .safe_http import USER_AGENT, FetchError
+from .statistics import STATISTICS_SOURCES
 
 KEYED_PROVIDERS = {'tavily': 'Tavily', 'serper': 'Serper', 'exa': 'Exa',
                    'firecrawl': 'Firecrawl', 'jina': 'Jina Search'}
@@ -164,6 +165,9 @@ def json_http(method, url, **kwargs):
     """Only fixed provider endpoints are passed here; page URLs use SafeFetcher."""
     try:
         with _provider_client().stream(method, url, **kwargs) as response:
+            if (response.status_code in (401, 403) and url.startswith('https://api.firecrawl.dev/')
+                    and not kwargs.get('headers', {}).get('Authorization')):
+                raise MissingKeyError('Firecrawl не разрешает поиск без ключа с этого IP. Используйте другие открытые источники.')
             data = bytearray()
             for chunk in response.iter_bytes():
                 data.extend(chunk)
@@ -174,8 +178,6 @@ def json_http(method, url, **kwargs):
             except (ValueError, UnicodeError) as exc:
                 check_response(response.status_code, {}, response.headers)
                 raise InvalidResponseError('Источник вернул некорректный JSON; данные не добавлены.') from exc
-            if response.status_code in (401, 403) and url.startswith('https://api.firecrawl.dev/') and not kwargs.get('headers', {}).get('Authorization'):
-                raise MissingKeyError('Firecrawl не разрешает поиск без ключа с этого IP. Используйте другие открытые источники.')
             check_response(response.status_code, value, response.headers)
             if not isinstance(value, dict):
                 raise InvalidResponseError('Неожиданный формат ответа источника.')
@@ -218,8 +220,9 @@ class FirecrawlProvider:
 
     def search(self, query, country, limit=10):
         kwargs = {'json': {'query': query, 'limit': min(limit, 10), 'sources': ['web'],
-                           'country': COUNTRY_CODES.get(country, 'RU'), 'location': country,
                            'highlights': False, 'safe': True}}
+        if country in COUNTRY_CODES:
+            kwargs['json'].update(country=COUNTRY_CODES[country], location=country)
         # An omitted header is important: Bearer with an empty token is invalid.
         if self.key:
             kwargs['headers'] = {'Authorization': 'Bearer ' + self.key}
@@ -533,6 +536,7 @@ class RSSProvider:
                           'Беларусь': ('https://interfax.by/',)}
     MARKET_FEEDS = {
         'Молдова': ('https://www.moldpres.md/config/rss.php?lang=rus', 'https://agroexpert.md/rus/feed/'),
+        'Таджикистан': ('https://www.stat.tj/ru/feed/',),
     }
     # Public editorial indexes with article URLs on the same site. These sites
     # publish fresh material but do not advertise a usable Russian RSS feed.
@@ -544,10 +548,20 @@ class RSSProvider:
         'Беларусь': (
             ('https://belta.by/economics/', r'/economics/view/[^/]+/?'),
             ('https://eng.belta.by/economics/', r'/economics/view/[^/]+/?'),
+            ('https://www.butb.by/en/news/', r'/en/news/20\d{2}/[^/]+/?'),
         ),
         'Казахстан': (
             ('https://stat.gov.kz/ru/news/', r'/ru/news/[^/]+/?'),
             ('https://akab.kz/reports/', r'/reports/[^/]+/?'),
+            ('https://kao.kz/ru/novosti/', r'/ru/novosti/\d+/?'),
+        ),
+        'Армения': (
+            ('https://hetq.am/ru', r'/ru/article/\d+/?'),
+            ('https://am.sputniknews.ru/economy/', r'/\d{8}/[^/]+\.html'),
+            ('https://a1plus.am/ru/videos/business', r'/ru/article/\d+/?'),
+        ),
+        'Азербайджан': (
+            ('https://www.stat.gov.az/news/?lang=en', r'/news/index\.php'),
         ),
         'Кыргызстан': (
             ('https://economist.kg/', r'/(?:ekonomika|biznes|rynki|agro)/20\d{2}/\d{2}/\d{2}/[^/]+/?'),
@@ -556,14 +570,36 @@ class RSSProvider:
             ('https://agroexpert.md/rus/v-moldove/', r'/rus/v-moldove/[^/]+/?'),
             ('https://agroexpert.md/rus/tseny-i-trendy/', r'/rus/tseny-i-trendy/[^/]+/?'),
         ),
+        'Таджикистан': (
+            ('https://www.stat.tj/ru/?' + urlencode({'s': 'товарооборот'}), r'/ru/[^/]+/?'),
+        ),
         'Туркменистан': (
             ('https://business.com.tm/ru/post/a/index?Post_sort=date_added.desc&path=novosti%2Fbirja', r'/ru/post/\d+/[^/]+/?'),
-            ('https://turkmenistan.gov.tm/ru/razdel/ekonomika', r'/ru/post/\d+/[^/]+/?'),
+            ('https://turkmenistan.gov.tm/ru/razdel/ekonomika', r'(?:/index\.php)?/ru/post/\d+/[^/]+/?'),
             ('https://oilgas.gov.tm/ru/posts/search?' + urlencode({'q': 'ГТСБТ'}), r'/ru/posts/habarlar/\d+/[^/]+/?'),
         ),
         'Узбекистан': (
             ('https://stat.uz/ru/press-tsentr/novosti-goskomstata',
              r'/ru/press-tsentr/novosti-goskomstata/\d+-[^/]+/?'),
+        ),
+    }
+    MARKET_EXPANSION_INDEXES = {
+        'Туркменистан': tuple(
+            (f'https://turkmenistan.gov.tm/ru/razdel/ekonomika?page={page}', r'(?:/index\.php)?/ru/post/\d+/[^/]+/?')
+            for page in (2, 3, 4, 5)
+        ),
+    }
+    MARKET_REFERENCES = {
+        'Беларусь': (
+            'https://mediabrest.by/news/obschestvo/chto-belorusy-chasche-vsego-zakazyvali-na-wildberries-v-2025-godu',
+            'https://rstorona.by/2026/08/20/belorusy-massovo-skupayut-tovary-s-natsionalnym-koloritom-na-wildberries-spros-vyros-v-sot-20845/',
+        ),
+        'Молдова': (
+            'https://cned.gov.md/en/content/1611-families-replaced-old-household-appliances-new-energy-efficient-ones-first-2026-session',
+            'https://www.cned.gov.md/en/content/ecovoucher-beneficiaries-save-around-20-million-lei-energy-efficient-appliances-2025',
+        ),
+        'Армения': (
+            'https://a1plus.am/ru/article/508055', 'https://a1plus.am/ru/article/508824',
         ),
     }
     PREVIOUS_DEFAULT_URLS = ['https://www.retail.ru/rss/news/',
@@ -590,15 +626,31 @@ class RSSProvider:
 
     def market_inputs(self, countries):
         if self._use_regional_discovery:
+            for source in STATISTICS_SOURCES.values():
+                if source.country in countries:
+                    yield source.url, 'retail_table', source.country, ''
             for country in countries:
+                for url in self.MARKET_REFERENCES.get(country, ()):
+                    yield url, 'reference', country, ''
                 for url in self.MARKET_FEEDS.get(country, ()):
                     yield url, 'feed', country, ''
                 for url, prefix in self.MARKET_INDEXES.get(country, ()):
                     yield url, 'index', country, prefix
                 for url in self.REGIONAL_DISCOVERY.get(country, ()):
                     yield url, 'seed', country, ''
+            if 'Россия' not in countries:
+                return
+            for url in dict.fromkeys(self.urls):
+                yield url, 'feed', 'Россия', ''
+            return
         for url in dict.fromkeys(self.urls):
             yield url, 'feed', '', ''
+
+    def market_expansion_inputs(self, countries):
+        if self._use_regional_discovery:
+            for country in countries:
+                for url, prefix in self.MARKET_EXPANSION_INDEXES.get(country, ()):
+                    yield url, 'index', country, prefix
 
     @staticmethod
     def market_entries(document, kind, prefix, country):
@@ -621,18 +673,28 @@ class RSSProvider:
             if (target.netloc != origin.netloc or target.scheme != origin.scheme or
                     not re.fullmatch(prefix, target.path)):
                 continue
-            date_match = re.search(r'\b(\d{2})\.(\d{2})\.(20\d{2})\s+\d{2}:\d{2}$', title)
-            published = ''
-            if date_match:
-                published = f'{date_match[3]}-{date_match[2]}-{date_match[1]}'
-                title = title[:date_match.start()].rstrip()
-            elif path_date := re.search(r'/(20\d{2})/(\d{2})/(\d{2})/', target.path):
-                published = '-'.join(path_date.groups())
+            title, published = RSSProvider._index_title(title, target.path)
+            if len(title) < 20:
+                continue
             previous = results.get(url)
-            if previous is None or len(previous.title) < min(len(title), 300):
+            if previous is None or (bool(published), min(len(title), 300)) > (
+                    bool(previous.published_at), len(previous.title)):
                 results[url] = SearchResult(url, title[:300], country=country, published_at=published, metadata={
                     'provider': 'rss', 'feed_url': document['url'], 'source_type': 'industry_publication'})
         return list(results.values())
+
+    @staticmethod
+    def _index_title(title, path):
+        # Editorial cards may place a date beside the headline. A reporting
+        # date within the headline is part of the title and must be preserved.
+        iso = r'(20\d{2})-(\d{2})-(\d{2})(?:\s+\d{2}:\d{2}(?::\d{2})?)?'
+        local = r'(\d{2})\.(\d{2})\.(20\d{2})(?:\s+\d{2}:\d{2})?'
+        for pattern, order in ((iso, (1, 2, 3)), (local, (3, 2, 1))):
+            match = re.match(pattern + r'\s+', title) or re.search(r'\s+' + pattern + r'$', title)
+            if match:
+                return (title[:match.start()] + title[match.end():]).strip(), '-'.join(match[i] for i in order)
+        path_date = re.search(r'/(20\d{2})/?(\d{2})/?(\d{2})/', path)
+        return title, '-'.join(path_date.groups()) if path_date else ''
 
     def _load_items(self):
         """Read each configured feed once during a research pass, including failures."""

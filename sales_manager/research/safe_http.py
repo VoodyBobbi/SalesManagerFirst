@@ -6,6 +6,7 @@ hostname. This avoids the DNS validation/connection rebinding race.
 import http.client
 import codecs
 import ipaddress
+import json
 import math
 import re
 import select
@@ -41,6 +42,10 @@ class TransientFetchError(FetchError):
     def __init__(self, message, retry_after=0):
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class DnsFetchError(TransientFetchError):
+    """The resolver did not return an address for a public host."""
 
 
 def _retry_after(value, default):
@@ -150,11 +155,11 @@ def validate_url(url):
 def public_addresses(host, port):
     try:
         entries = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise FetchError('Не удалось определить адрес сайта.') from exc
+    except socket.gaierror as exc:
+        raise DnsFetchError('Не удалось определить адрес сайта.') from exc
     addresses = list(dict.fromkeys(item[4][0] for item in entries))
     if not addresses:
-        raise FetchError('У сайта нет доступного адреса.')
+        raise DnsFetchError('У сайта нет доступного адреса.')
     for address in addresses:
         try:
             ip = ipaddress.ip_address(address)
@@ -443,22 +448,23 @@ class SafeFetcher:
                    else FetchError)
         raise failure('Сайт недоступен или не прошёл проверку TLS.') from error
 
-    def _raw(self, url, limit, respect_robots=False, truncate=False):
+    def _raw(self, url, limit, respect_robots=False, truncate=False, *, statistical_document=False):
         current = validate_url(url)
         deadline = time.monotonic() + self.timeout
+        timeout_error = TransientFetchError if self.market_policy else FetchError
         max_redirects = max(5, self.max_redirects) if truncate else self.max_redirects
         for hop in range(max_redirects + 1):
             self._check_cancel()
             policy_started = time.monotonic()
             if policy_started >= deadline:
-                raise FetchError('Превышено время загрузки.')
+                raise timeout_error('Превышено время загрузки.')
             if respect_robots:
                 self._check_robots(current)
                 # Site policy can require a longer wait than the network timeout.
                 deadline += time.monotonic() - policy_started
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise FetchError('Превышено время загрузки.')
+                raise timeout_error('Превышено время загрузки.')
             if truncate:
                 status, headers, content = self._request(current, limit, timeout=remaining, truncate=True)
             else:
@@ -467,7 +473,19 @@ class SafeFetcher:
                 location = headers.get('location')
                 if not location or hop == max_redirects:
                     raise FetchError('Слишком много перенаправлений сайта.')
-                current = validate_url(urljoin(current, location))
+                if statistical_document:
+                    # Official download endpoints may send UTF-8 filenames with
+                    # literal spaces in Location. Encode before URL validation.
+                    try:
+                        location = location.encode('latin-1').decode('utf-8')
+                    except UnicodeError:
+                        pass
+                    location = location.replace(' ', '%20')
+                target = validate_url(urljoin(current, location))
+                if statistical_document and (urlsplit(target).scheme, urlsplit(target).hostname) != (
+                        'https', urlsplit(current).hostname):
+                    raise FetchError('Статистическая таблица перенаправлена на другой сайт.')
+                current = target
                 continue
             ctype = headers.get('content-type', '')
             header = Message()
@@ -576,6 +594,37 @@ class SafeFetcher:
                 'application/xml', 'text/xml', 'text/plain', 'text/html', 'application/rss', 'application/atom')
                 or result.media_type.endswith('+xml')):
             raise FetchError('Ожидается XML/RSS или публичная текстовая страница.')
+        return result
+
+    def fetch_spreadsheet(self, url, *, max_bytes=None):
+        limit = self.max_bytes if max_bytes is None else max_bytes
+        result = self._raw(url, limit, respect_robots=True, statistical_document=True)
+        if result.status != 200:
+            self._status_error(result, 'Источник статистики', 'таблица не получена')
+        if result.media_type not in ('application/vnd.ms-excel',
+                                     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                                     'application/octet-stream'):
+            raise FetchError('Ожидается публичная таблица Excel.')
+        return result
+
+    def fetch_public_json(self, url):
+        result = self._raw(url, self.max_bytes, respect_robots=True, statistical_document=True)
+        if result.status != 200:
+            self._status_error(result, 'Источник статистики', 'данные не получены')
+        if result.media_type not in ('application/json', 'text/json'):
+            raise FetchError('Ожидается опубликованный документ JSON.')
+        try:
+            return json.loads(result.content)
+        except (UnicodeError, ValueError) as exc:
+            raise FetchError('Источник вернул некорректный JSON.') from exc
+
+    def fetch_statistics_pdf(self, url):
+        result = self._raw(url, self.max_bytes, respect_robots=True, statistical_document=True)
+        if result.status != 200:
+            self._status_error(result, 'Источник статистики', 'отчёт не получен')
+        if (result.media_type not in ('application/pdf', 'application/octet-stream')
+                or not result.content.startswith(b'%PDF-')):
+            raise FetchError('Ожидается опубликованный PDF-отчёт.')
         return result
 
     def _status_error(self, result, label, ending):

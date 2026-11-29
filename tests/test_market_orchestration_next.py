@@ -9,7 +9,7 @@ import pytest
 
 from sales_manager.research import service as module
 from sales_manager.research.access import verify_free_access
-from sales_manager.research.providers import ProviderError, SearchResult
+from sales_manager.research.providers import ProviderError, RateLimitError, SearchResult
 from sales_manager.research.registry import ADAPTERS, AdapterSpec, market_source_names
 from sales_manager.research.reporting import market_summary
 from sales_manager.research.service import Paused, ResearchService
@@ -140,7 +140,7 @@ def test_gdelt_failure_does_not_block_rss_or_erase_results(market_case, monkeypa
     store, research = market_case
     texts = {}
     feed = Feed(goods_results(['смартфон', 'ноутбук', 'принтер', 'телевизор'], texts))
-    failed = Answering([ProviderError('HTTP 429')])
+    failed = Answering([RateLimitError('HTTP 429', retry_after=120)])
     monkeypatch.setattr(research, '_providers', lambda: {'rss': feed, 'gdelt': failed})
     monkeypatch.setattr(research, '_page', saved_page_loader(store, texts))
     result = research.research_market(['Россия'])
@@ -148,6 +148,7 @@ def test_gdelt_failure_does_not_block_rss_or_erase_results(market_case, monkeypa
     assert result['count'] == 4
     assert result['successful_sources'] == ['rss']
     assert result['status'] == 'complete' and result['pending'] == 0
+    assert result['deferred'] > 0
     assert_short_summary(result)
 
 

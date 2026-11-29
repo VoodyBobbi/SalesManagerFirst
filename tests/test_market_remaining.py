@@ -90,7 +90,7 @@ def test_disabled_source_no_longer_blocks_saved_queue(service_for_market, name):
     second = service._run('market', None, ['Россия'], [], {}, lambda _: None, None)
     assert second['run_id'] == first['run_id'] and second['status'] == 'complete'
     saved = service.store.one('SELECT status,error FROM job_queue')
-    assert saved['status'] == 'done' and saved['error']
+    assert saved['status'] == 'skipped' and saved['error']
     assert provider.search.call_count == 1
 
 
