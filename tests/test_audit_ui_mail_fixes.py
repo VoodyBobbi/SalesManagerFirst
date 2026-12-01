@@ -280,26 +280,40 @@ def test_manual_research_does_not_switch_to_old_startup_context(window, monkeypa
                          (old, 'old', '{}', 'pending'))
     calls = []
     monkeypatch.setattr(window.research, 'research_market', lambda *args: calls.append('manual') or {'status': 'complete'}, raising=False)
-    monkeypatch.setattr(window.research, 'resume_market', lambda *args: calls.append('old') or {'status': 'complete'}, raising=False)
+    def resume(run_id, countries, *_):
+        calls.append(('old', countries))
+        window.store.execute("UPDATE job_runs SET status='complete' WHERE id=?", (run_id,))
+        return {'status': 'complete'}
+    monkeypatch.setattr(window.research, 'resume_market', resume, raising=False)
     window.countries = ['Россия']
     window.start_market()
     qtbot.waitUntil(lambda: not window.workers)
     window.recover_research()
-    assert calls == ['manual']
+    qtbot.waitUntil(lambda: not window.workers)
+    assert calls == ['manual', ('old', ['Беларусь'])]
     assert window.countries == ['Россия']
     assert not window.recovery_timer.isActive()
 
 
-def test_startup_recovery_does_not_restart_saved_context(window, monkeypatch, qtbot):
+def test_startup_recovery_obeys_ready_at_in_saved_context(window, monkeypatch, qtbot):
     old = window.store.execute('INSERT INTO job_runs(kind,status,countries,created_at,updated_at) VALUES(?,?,?,?,?)',
                                ('market', 'interrupted', json.dumps(['Беларусь']), now(), now()))
     window.store.execute('INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,?)',
-                         (old, 'old', '{}', 'pending'))
+                         (old, 'old', '{"ready_at":9999999999}', 'deferred'))
     calls = []
     monkeypatch.setattr(window.research, 'research_market', lambda *args: None, raising=False)
-    monkeypatch.setattr(window.research, 'resume_market', lambda run_id, *args: calls.append(run_id) or {'status': 'interrupted'}, raising=False)
+    def resume(run_id, countries, *_):
+        calls.append((run_id, countries))
+        window.store.execute("UPDATE job_queue SET status='done' WHERE run_id=?", (run_id,))
+        window.store.execute("UPDATE job_runs SET status='complete' WHERE id=?", (run_id,))
+        return {'status': 'complete'}
+    monkeypatch.setattr(window.research, 'resume_market', resume, raising=False)
+    window.recover_research()
+    assert calls == []
+    assert window.recovery_timer.isActive()
+    window.store.execute("UPDATE job_queue SET payload='{}' WHERE run_id=?", (old,))
     window.recover_research()
     qtbot.waitUntil(lambda: not window.workers)
-    assert calls == []
+    assert calls == [(old, ['Беларусь'])]
     assert not window.recovery_timer.isActive()
-    assert window.store.one('SELECT status FROM job_runs WHERE id=?', (old,))['status'] == 'interrupted'
+    assert window.store.one('SELECT status FROM job_runs WHERE id=?', (old,))['status'] == 'complete'

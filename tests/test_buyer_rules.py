@@ -403,8 +403,7 @@ def test_run_rechecks_completed_queue_id_after_company_evidence_changes(research
             paused = research._run('companies', product['id'], countries, tasks, {}, lambda _: None, cancel, first['run_id'])
         assert paused['status'] == 'interrupted' and paused['fit_pending'] == 1 and not calls
         store.close()
-        monkeypatch.setattr(research, '_refresh_access', lambda *_: None)
-        monkeypatch.setattr(research, '_providers', lambda: {})
+        monkeypatch.setattr(research, '_research_providers', dict)
         final = research.resume_companies(first['run_id'], product['id'], countries)
     else:
         final = research._run('companies', product['id'], countries, tasks, {}, lambda _: None, None, first['run_id'])

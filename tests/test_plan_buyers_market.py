@@ -78,7 +78,7 @@ def test_marketplace_is_hint_only_and_excluded_from_fit(research):
         'phase': 'company',
         'result': SearchResult('https://www.ozon.ru/product/1', 'Кофе', 'Продавец: Альфа Кофе', 'Россия').to_dict(),
         'manual': False,
-    }, {}, lambda _: None)
+    }, {'firecrawl': object()}, lambda _: None)
     assert calls and calls[0]['phase'] == 'search'
     assert 'Альфа Кофе' in calls[0]['query']
     assert research.store.query('SELECT * FROM companies') == []

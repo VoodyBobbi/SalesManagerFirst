@@ -105,7 +105,7 @@ def test_market_persists_distinct_discovery_limits(market, monkeypatch, limit, v
     monkeypatch.setattr(research, '_providers', lambda: {'rss': feed})
     monkeypatch.setattr(research.fetcher, 'fetch_document', lambda *_: pytest.fail('budget exhausted'))
     result = research.research_market(['Молдова'])
-    assert result['status'] == 'complete' and result['pending'] == 0 and result['deferred'] == 1
+    assert result['status'] == 'paused' and result['pending'] == 0 and result['deferred'] == 1
     assert result['reason'] == 'discovery_limited' and result['diagnostic']['discovery_limit'] == reason
     assert store.one('SELECT reason FROM job_runs')['reason'] == 'discovery_limited'
     assert not store.one("SELECT id FROM job_queue WHERE status='running'")
@@ -142,7 +142,9 @@ def test_market_drain_continues_after_discovery_budget(market, monkeypatch):
 
     def handle(run_id, _product, task, *_):
         if task['phase'] == 'search':
-            assert task['query'] == 'first'
+            if task['query'] == 'second':
+                inspected.append('second')
+                return
             research._take_request()
             research._enqueue(run_id, {'phase': 'market_page',
                                        'result': SearchResult('https://publisher.test/story').to_dict()})
@@ -152,10 +154,13 @@ def test_market_drain_continues_after_discovery_budget(market, monkeypatch):
 
     monkeypatch.setattr(research, '_handle', handle)
     result = research._run('market', None, countries, tasks, {'fixture': object()}, lambda _: None, None)
-    assert result['status'] == 'complete' and result['pending'] == 0
+    assert result['status'] == 'paused' and result['pending'] == 0
     assert result['diagnostic']['discovery_limit'] == 'request_limit'
     assert inspected == ['https://publisher.test/story']
     assert store.one('SELECT status FROM job_queue WHERE json_extract(payload,"$.query")=?', ('second',))['status'] == 'deferred'
+    resumed = research._run('market', None, countries, tasks, {'fixture': object()}, lambda _: None, None)
+    assert resumed['run_id'] == result['run_id'] and resumed['status'] == 'complete'
+    assert inspected == ['https://publisher.test/story', 'second']
 
 
 def test_market_cooling_pages_do_not_starve_discovery(market, monkeypatch):
@@ -178,7 +183,7 @@ def test_market_cooling_pages_do_not_starve_discovery(market, monkeypatch):
 
     monkeypatch.setattr(research, '_handle', handle)
     result = research._run('market', None, countries, tasks, {'fixture': object()}, lambda _: None, None)
-    assert result['status'] == 'complete' and result['pending'] == 0
+    assert result['status'] == 'paused' and result['pending'] == 0
     assert healthy == ['https://healthy.test/0']
     assert store.one("SELECT COUNT(*) n FROM job_queue WHERE status='deferred'")['n'] == 4
 

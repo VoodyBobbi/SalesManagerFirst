@@ -2,6 +2,7 @@
 import re
 
 from .extraction import domain_of
+from .geography import COUNTRY_NAMES, canonical_countries
 from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_EQUIPMENT,
                             PRODUCTS, clean_text, mentions_product, normalize_product, product_phrase)
 
@@ -35,7 +36,8 @@ ACTIVITIES = (
      r'(?:эксплуатир\w*|развёртыва\w*|развертыва\w*|обслужива\w*|используем).{0,40}сервер\w*|'
      r'серверн\w*\s+(?:парк|инфраструктур|площадк)\w*'),
     ('construction', 'строительство и ремонт', r'строительн\w*\s+компани\w*|подрядчик\w*|услуг\w*.{0,35}ремонт\w*\s+помещен\w*|магазин\w*\s+стройматериал\w*'),
-    ('furniture', 'продажа мебели', r'магазин\w*\s+мебел\w*|поставщик\w*\s+мебел\w*|каталог\w*\s+мебел\w*'),
+    ('furniture', 'продажа мебели', r'магазин\w*\s+мебел\w*|поставщик\w*\s+мебел\w*|каталог\w*\s+мебел\w*|'
+     r'\bfurniture\s+(?:store|shop|supplier|wholesaler)|\bmöbel(?:handel|haus|geschäft)|\bmagasin de meubles\b'),
     ('agriculture', 'сельское хозяйство', r'фермерск\w*\s+хозяйств\w*|агропредприят\w*|садов\w*\s+центр\w*'),
     ('pet_retail', 'зоотовары', r'зоомагазин\w*|магазин\w*\s+зоотовар\w*'),
 )
@@ -49,7 +51,18 @@ OSM_ACTIVITIES = {
     ('shop', 'hardware'): 'construction', ('shop', 'doityourself'): 'construction',
     ('craft', 'builder'): 'construction', ('shop', 'pet'): 'pet_retail',
     ('amenity', 'internet_cafe'): 'server_ops',
+    ('shop', 'honey'): 'honey_trade', ('shop', 'clothes'): 'apparel',
+    ('craft', 'cabinet_maker'): 'furniture_maker',
 }
+OSM_LABELS = {'honey_trade': 'торговля мёдом', 'apparel': 'продажа одежды',
+              'furniture_maker': 'столярное производство мебели'}
+
+OWN_PURCHASE = r'\b(?:закупаем|покупаем|we (?:buy|purchase|source)|wir (?:kaufen|beziehen)|nous achetons|compramos)\b'
+OWN_USE = r'\b(?:используем|эксплуатируем|развёртываем|развертываем|оснащаем|we (?:use|operate|install)|nous utilisons|wir (?:verwenden|betreiben)|utilizamos)\b'
+ASSORTMENT = (r'магазин|каталог|прода[её]м|продаж|поставля[её]м|ассортимент|дистрибьют|'
+              r'\b(?:wholesal\w*|distribut\w*|supplier|we (?:sell|supply|stock|import)|shop|catalogue?|'
+              r'großhandel|fachhandel|lieferant|sortiment|vente|grossiste|fournisseur|'
+              r'distribuidor\w*|proveedor\w*|mayorista\w*|tienda)\b')
 
 NEARBY_PLACE = (r'рядом(?:\s+с(?:\s+нами)?)?|поблизости|по\s+соседству|через\s+дорогу|'
                 r'(?:вход|проход|дойти|пройти|доехать|проехать)\s+через|'
@@ -118,7 +131,9 @@ def _own_activity(text, start, end, code=''):
     before = text[left:start]
     after = text[end:right]
     fragment = clean_text(before + matched + after)
-    if re.search(r'\bнаш\w*\s+(?:клиент|партнер)\w*|'
+    if re.search(r'\b(?:our clients?|our customers?|customer story|case study|'
+                 r'unser(?:e|er) kund\w*|not (?:a|an|in|selling)|do not (?:sell|use|buy|stock))\b|'
+                 r'\bнаш\w*\s+(?:клиент|партнер)\w*|'
                  r'\b(?:клиент|партнер)\w*\s*[:—–-]|'
                  r'\b(?:клиент|партнер)\w*\s+(?:(?:компани|организаци)\w*\s*[:—–-]|'
                  r'(?:владе|закупа|использу|прода|поставля|откр|работа|явля|сообщ|рассказ|заяви)\w*)|'
@@ -173,11 +188,16 @@ def _sentence_quote(text, start, end):
 
 
 def _company_country(pages, metadata, country):
-    if metadata.get('entity_id') or (metadata.get('provider') == 'overpass' and metadata.get('source_url')):
+    if (metadata.get('entity_id') and metadata.get('country_verified', True)) or (
+            metadata.get('provider') == 'overpass' and metadata.get('source_url')):
         return country
     candidates = {item for item in (country, *metadata.get('company_countries', ())) if item in COUNTRY_CODES}
+    declared = canonical_countries(page.get('organization_country', '') for page in pages)
+    if declared:
+        return declared[0] if len(declared) == 1 and declared[0] in candidates else ''
     text = clean_text(' '.join(page.get('text', '') for page in pages))
-    terms = {item: r'\b(?:' + COUNTRY_WORDS.get(item, re.escape(item.casefold()[:-2]) + r'\w*') + r')\b'
+    terms = {item: r'\b(?:' + COUNTRY_WORDS.get(item, '|'.join(re.escape(clean_text(alias))
+             for alias in COUNTRY_NAMES.get(item, (item,)))) + r')\b'
              for item in candidates}
     explicit = [item for item, pattern in terms.items() if re.search(LOCATION_STATEMENT + pattern, text)]
     if explicit:
@@ -186,6 +206,12 @@ def _company_country(pages, metadata, country):
                                               for page in pages)]
     if tld:
         return tld[0] if len(tld) == 1 else ''
+    phones = [str(phone) for page in pages for phone in page.get('phones', ())]
+    called_from = {item for item, prefixes in {'Россия': ('+73', '+74', '+78', '+79'),
+                                               'Казахстан': ('+76', '+77')}.items()
+                   if item in candidates and any(phone.startswith(prefixes) for phone in phones)}
+    if len(called_from) == 1:
+        return called_from.pop()
     mentioned = [item for item, pattern in terms.items() if re.search(pattern, text)]
     return mentioned[0] if len(mentioned) == 1 else ''
 
@@ -206,7 +232,7 @@ def activity_profile(pages, metadata, country):
                 break
             if facts and facts[-1]['code'] == code:
                 break
-    labels = {code: label for code, label, _ in ACTIVITIES}
+    labels = {**{code: label for code, label, _ in ACTIVITIES}, **OSM_LABELS}
     if metadata.get('provider') == 'overpass' and metadata.get('source_url'):
         for tag, value in sorted(metadata.get('tags', {}).items()):
             code = OSM_ACTIVITIES.get((tag, value))
@@ -266,10 +292,16 @@ def evaluate_fit(product_name, pages, metadata, country):
     elif any(product in CATEGORIES[c] for c in ('строительные материалы', 'отделка и ремонт', 'сантехника', 'инструменты', 'электрика и освещение')):
         strong = {'construction'}
         relationship = 'товар используется в строительстве, ремонте или соответствующем ассортименте'
-    elif product in CATEGORIES['мебель'] or product in ('мебель', 'офисная мебель'):
+    elif product in CATEGORIES['мебель'] or product in ('мебель', 'офисная мебель', 'furniture', 'möbel', 'meubles', 'muebles'):
         strong = {'furniture', 'office_furniture'}
         weak = {'hospitality', 'office_outfit'}
         relationship = 'мебель соответствует ассортименту или оснащению помещений'
+    elif product in ('мёд', 'мед', 'honey', 'honig', 'miel'):
+        strong = {'honey_trade'}
+        relationship = 'организация торгует мёдом'
+    elif product in ('одежда', 'clothing', 'bekleidung', 'vêtements', 'ropa'):
+        strong = {'apparel'}
+        relationship = 'организация торгует одеждой'
     elif product in CATEGORIES['сельское хозяйство']:
         strong = {'agriculture'}
         relationship = 'товар относится к снабжению сельского хозяйства'
@@ -285,7 +317,7 @@ def evaluate_fit(product_name, pages, metadata, country):
     for page, start, end in _page_clauses(pages):
         text = page.get('text', '')
         sentence = text[start:end]
-        usage = re.search(r'\b(?:используем|эксплуатируем|развёртываем|развертываем|оснащаем)\b', sentence, re.I)
+        usage = re.search(OWN_USE, sentence, re.I)
         if (not usage or _denied_assortment(sentence) or not _own_activity(text, start, end)
                 or not mentions_product(product, sentence)):
             continue
@@ -307,14 +339,14 @@ def evaluate_fit(product_name, pages, metadata, country):
     for page, start, end in _page_clauses(pages):
         text = page.get('text', '')
         sentence = text[start:end]
-        purchase = re.search(r'\b(?:закупаем|покупаем)\b', sentence, re.I)
-        assortment = re.search(r'магазин|каталог|прода[её]м|продаж|поставля[её]м|ассортимент|дистрибьют', sentence, re.I)
+        purchase = re.search(OWN_PURCHASE, sentence, re.I)
+        assortment = re.search(ASSORTMENT, sentence, re.I)
         # A following phrase such as «для нашего предприятия» describes the
         # purpose of a purchase, not a new product type. Require the purchased
         # noun immediately after the verb so «чехлы для смартфонов» cannot
         # accidentally become a purchase of smartphones.
         direct_purchase = bool(purchase and re.search(
-            r'\b(?:закупаем|покупаем)\s+' + product_phrase(product).pattern, sentence, re.I))
+            OWN_PURCHASE + r'\s+' + product_phrase(product).pattern, sentence, re.I))
         if (not (purchase or assortment) or _denied_assortment(sentence) or not _own_activity(text, start, end)
                 or not (mentions_product(product, sentence) or direct_purchase)):
             continue

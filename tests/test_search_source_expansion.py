@@ -3,8 +3,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from sales_manager.research.normalization import normalize_product, product_candidates
-from sales_manager.research.providers import RSSProvider
+from sales_manager.research.geography import canonical_countries
+from sales_manager.research.normalization import is_plausible_product_name, matches_product, normalize_product, product_candidates
+from sales_manager.research.providers import RSSProvider, TEDProvider
 
 
 @pytest.mark.parametrize('name,kind', [
@@ -83,3 +84,28 @@ def test_regional_feed_is_discovered_only_for_selected_country():
     assert [item.url for item in results] == ['https://www.inform.kz/article']
     provider.discover('Казахстан')
     assert sum(call.args[0] == regional for call in fetch.call_args_list) == 1
+
+
+def test_ted_uses_only_notices_for_one_buyer_in_the_selected_country():
+    notice = {'publication-number': '123456-2026', 'notice-title': {'deu': 'Kaffee für Schulen'},
+              'buyer-country': ['DEU'], 'buyer-name': ['Stadt Muster'],
+              'buyer-internet-address': ['https://buyer.example/']}
+    request = Mock(return_value={'notices': [notice, {**notice, 'buyer-country': ['DEU', 'FRA']},
+        {**notice, 'buyer-name': ['Stadt Muster', 'Anderer Auftraggeber']},
+        {**notice, 'notice-title': {'deu': 'Lieferung von Tee'}}]})
+    source = TEDProvider(request)
+    assert source.search('Kaffee', 'Казахстан') == []
+    request.assert_not_called()
+    result, = source.search('Kaffee', 'Германия')
+    assert [result.country] == canonical_countries(('DE',))
+    assert result.metadata['buyer_name'] == 'Stadt Muster'
+    assert result.metadata['discovery_urls'] == ['https://buyer.example/']
+    assert not request.call_args.kwargs.get('headers')
+
+
+@pytest.mark.parametrize('product,text', [
+    ('معدات المختبر', 'توريد معدات المختبر'), ('实验设备', '采购实验设备'),
+    ('เครื่องมือแพทย์', 'จัดซื้อเครื่องมือแพทย์'), ('máy bơm', 'cung cấp máy bơm'),
+])
+def test_explicit_products_match_unicode_scripts(product, text):
+    assert is_plausible_product_name(product) and matches_product(product, text)

@@ -151,7 +151,7 @@ def test_company_dedup_does_not_merge_different_legal_entities(service):
 
 
 def test_market_vocabulary_does_not_prepopulate_fake_top(service):
-    with patch.object(service, '_providers', return_value={}):
+    with patch.object(service, '_research_providers', return_value={}):
         with pytest.raises(NoSourcesError, match='Нет доступных источников'):
             service.research_market(['Россия'])
     assert service.store.query('SELECT * FROM market_signals') == []
@@ -174,7 +174,7 @@ def test_explicit_cancellation_keeps_queue_and_new_search_uses_a_new_run(service
     stopped = threading.Event()
     stopped.set()
     provider = Mock(search=Mock(return_value=[]))
-    with patch.object(service, '_providers', return_value={'firecrawl': provider}):
+    with patch.object(service, '_research_providers', return_value={'firecrawl': provider}):
         first = service.research_market(['Россия'], cancel=stopped)
         assert first['status'] == 'interrupted'
         assert not provider.search.called
@@ -240,7 +240,7 @@ def test_unavailable_primary_not_hammered_for_other_queries(service):
 
 
 def test_market_routes_web_once_and_sweeps_categories_before_next_country(service):
-    with patch.object(service, '_providers', return_value={'exa': Mock(), 'firecrawl': Mock(), 'gdelt': Mock()}), patch.object(service, '_run', return_value={}) as run:
+    with patch.object(service, '_research_providers', return_value={'exa': Mock(), 'firecrawl': Mock(), 'gdelt': Mock()}), patch.object(service, '_run', return_value={}) as run:
         service.research_market(['Россия', 'Казахстан'])
     tasks = run.call_args.args[3]
     web_tasks = [task for task in tasks if task['provider'] == 'exa']

@@ -228,10 +228,25 @@ CREATE TABLE mail_reply_reviews(
 CREATE INDEX mail_reply_reviews_mailbox ON mail_reply_reviews(mailbox,imap_host,imap_port,dismissed);
 '''
 
+SCOPED_COMPANY_RESULTS = '''
+CREATE TABLE job_companies(
+    run_id INTEGER NOT NULL REFERENCES job_runs(id) ON DELETE CASCADE,
+    company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    PRIMARY KEY(run_id,company_id)
+);
+CREATE TABLE market_observation_scopes(
+    observation_id INTEGER NOT NULL REFERENCES market_observations(id) ON DELETE CASCADE,
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    countries TEXT NOT NULL,
+    PRIMARY KEY(observation_id,source_id,countries)
+);
+CREATE INDEX market_observation_scopes_countries ON market_observation_scopes(countries);
+'''
+
 MIGRATIONS = {1: SCHEMA, 2: MARKET_AND_FIT, 3: MARKET_SOURCES, 4: PREDICTABLE_ACTIONS,
               5: MARKET_PROGRESS, 6: COMPANY_LOCATIONS, 7: USAGE_ACCOUNTING, 8: MAIL_DELIVERY_AND_OPT_OUT,
               9: LEGACY_OUTBOUND_RESERVATION, 10: RESUMABLE_REVIEWS_AND_COVERAGE, 11: EMPTY_REVIEW_EXPIRY,
-              12: MAIL_REPLY_REVIEW}
+              12: MAIL_REPLY_REVIEW, 13: SCOPED_COMPANY_RESULTS}
 
 def migrate(connection):
     current = connection.execute('PRAGMA user_version').fetchone()[0]

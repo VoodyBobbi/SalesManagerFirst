@@ -42,7 +42,11 @@ AGGREGATOR_DOMAINS = {'wikipedia.org', 'wikidata.org', 'openstreetmap.org', '2gi
                       'all.biz', 'flagma.ru', 'flagma.kz', 'rusprofile.ru', 'list-org.com',
                       'tass.ru', 'ria.ru', 'rbc.ru', 'kommersant.ru', 'vc.ru', 'dzen.ru',
                       'ozon.ru', 'wildberries.ru', 'megamarket.ru', 'aliexpress.ru',
-                      'kaspi.kz', 'satu.kz', 'prom.ua', 'deal.by'}
+                      'kaspi.kz', 'satu.kz', 'prom.ua', 'deal.by', 'cnews.ru', 'retail.ru',
+                      'vedomosti.ru', 'bfm.ru', 'interfax.ru', 'youtube.com', 'youtu.be', 'rutube.ru',
+                      't.me', 'telegram.me', 'vk.com', 'linkedin.com', 'facebook.com',
+                      'instagram.com', 'bing.com', 'duckduckgo.com', 'clck.ru', 'apple.com',
+                      'rambler.ru', 'smi2.ru', 'liveinternet.ru', 'cnews-forum.ru'}
 MARKETPLACE_DOMAINS = {'ozon.ru', 'wildberries.ru', 'megamarket.ru', 'aliexpress.ru',
                        'kaspi.kz', 'satu.kz', 'prom.ua', 'deal.by'}
 SELLER_NAME = re.compile(
@@ -211,9 +215,13 @@ def sitemap_links(xml, site_url, limit=30):
     return list(dict.fromkeys(v for _, v in sorted(candidates, reverse=True)))[:limit]
 
 
-def external_links(html, url, limit=10):
+def external_links(html, url, limit=10, *, publication=False):
     """Potential organization links in public articles/directories, not official claims."""
     soup = BeautifulSoup(html, 'html.parser')
+    for item in soup.select('nav, footer, aside, [role="navigation"]'):
+        item.decompose()
+    if publication:
+        soup = soup.find('article') or soup.find('main') or soup
     output = []
     for a in soup.find_all('a', href=True):
         target = urljoin(url, str(a['href'])).split('#')[0]
@@ -221,6 +229,15 @@ def external_links(html, url, limit=10):
             if not any(domain_of(target).endswith(d) for d in ('facebook.com', 't.me', 'vk.com', 'youtube.com', 'twitter.com', 'instagram.com', 'wikimedia.org')):
                 output.append(target)
     return list(dict.fromkeys(output))[:limit]
+
+
+def mentioned_organizations(text):
+    """Company names explicitly marked by a legal form or an editorial attribution."""
+    names = re.findall(
+        r'\b(?i:ООО|АО|ПАО|ОАО|ТОО|компания|сеть|дистрибьютор|производитель)\s+[«„"]([^»“"\n]{3,80})[»“"]'
+        r'|(?<![\w-])([A-Z][\w&.-]+(?:\s+[A-Z][\w&.-]+){0,4}\s+(?:GmbH|Ltd|Inc|LLC|SAS|PLC|S\.A\.))(?!\w)',
+        text)
+    return list(dict.fromkeys(' '.join((left or right).split()) for left, right in names))[:5]
 
 
 def _evidence_text(parts):
@@ -559,8 +576,11 @@ def _organization_records(entries, url, country):
             continue
         address = entry.get('address')
         region = ''
+        address_country = ''
         if isinstance(address, dict):
             region = _record_text(address.get('addressLocality')) or _record_text(address.get('addressRegion'))
+            nation = address.get('addressCountry')
+            address_country = _record_text(nation.get('name') if isinstance(nation, dict) else nation)
             address = ', '.join(dict.fromkeys(filter(None, (region, _record_text(address.get('streetAddress'))))))
         else:
             address = _record_text(address)
@@ -586,6 +606,7 @@ def _organization_records(entries, url, country):
         # sameAs can point to social profiles, and does not establish a second owner.
         links = declared_urls + list(_record_urls(_record_values(entry.get('sameAs')), url))
         records.append({'name': name, 'parent': parent, 'address': address, 'region': region,
+                        'address_country': address_country,
                         'branch_name': name if parent else '', 'emails': sorted(emails),
                         'phones': sorted(phones), 'phone_values': sorted(phone_values), 'urls': links,
                         'description': _record_text(entry.get('description')), 'types': kinds,
@@ -694,6 +715,9 @@ def parse_page(html, url, country=''):
             primary = next((entry for entry in roots if not entry['address']), roots[0])
     published = soup.find('meta', attrs={'property': 'article:published_time'}) or soup.find(attrs={'itemprop': 'datePublished'})
     published_at = (published.get('content') or published.get('datetime') or published.get_text(strip=True)) if published else ''
+    og_type = soup.find('meta', property='og:type')
+    publication = bool(published_at or (og_type and str(og_type.get('content', '')).casefold() in ('article', 'news'))
+                       or any({'NewsArticle', 'BlogPosting'}.intersection(_schema_types(entry)) for entry, _ in structured))
     organization_name = (primary['name'] if primary else '') or page_name or site_domain
     links = []
     for link in soup.find_all('a', href=True):
@@ -704,6 +728,8 @@ def parse_page(html, url, country=''):
                 label = link.get_text(' ', strip=True)
                 score = sum(word in (href + ' ' + label).casefold() for word in (
                     'contact', 'kontakt', 'контакт', 'about', 'компани', 'каталог', 'catalog', 'услуг', 'service',
+                    'impressum', 'unternehmen', 'assortiment', 'produits', 'productos', 'produkte',
+                    'stores', 'filialen', 'standorte', 'magasins', 'адреса магазинов',
                     'проект', 'project', 'филиал', 'branch', 'адрес', 'locations'))
                 if score and (domain_of(absolute) == site_domain or re.search(r'контакт|филиал|адрес|contact|branch', label, re.I)):
                     links.append((score, absolute.split('#')[0]))
@@ -739,6 +765,7 @@ def parse_page(html, url, country=''):
                           | owner_phone_values)
     phones = sorted({phone_normalize(raw, country) for raw in phone_values})
     return {'url': url, 'title': title, 'name': organization_name, 'text': text, 'published_at': published_at,
+            'publication': publication, 'organization_country': primary['address_country'] if primary else '',
             'emails': emails, 'phones': phones, 'phone_values': phone_values, 'developer_emails': developer_emails,
             'excluded_emails': excluded_emails, 'organizations': records, 'branches': branches, 'products': products,
             'organization_text': _visible_text(soup),

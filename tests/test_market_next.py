@@ -75,7 +75,7 @@ def test_valid_organization_name_and_og_fallback():
 
 
 def test_registry_includes_import_data_and_excludes_company_enrichment(monkeypatch):
-    assert len(ADAPTERS) == 13
+    assert ADAPTERS['ted'].capabilities == frozenset({'companies'})
     assert set(market_source_names()) == {'tavily', 'serper', 'exa', 'firecrawl', 'jina', 'gdelt', 'rss', 'procurement', 'comtrade'}
     monkeypatch.setitem(ADAPTERS, 'newsearch', AdapterSpec(object, frozenset({'market'}), True))
     assert 'newsearch' in market_source_names()

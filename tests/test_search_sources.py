@@ -282,11 +282,11 @@ def test_no_sources_does_not_create_empty_job(service):
     assert service.store.one('SELECT * FROM company_fit')['manual'] == 1
 
 
-def test_exhausted_sources_finish_and_new_provider_can_start_new_search(service):
+def test_unavailable_sources_finish_and_new_provider_can_start_new_search(service):
     first = Mock(search=Mock(side_effect=QuotaError('Лимит исчерпан')))
     task = {'phase': 'search', 'provider': 'web', 'query': 'кофе', 'country': 'Россия', 'route': ['tavily']}
     result = service._run('companies', None, ['Россия'], [task], {'tavily': first}, lambda _: None, None)
-    assert result['status'] == 'complete' and result['reason'] == 'sources_exhausted'
+    assert result['status'] == 'complete' and result['reason'] == 'sources_unavailable'
     assert service.store.one('SELECT * FROM job_queue')['status'] == 'done'
     second = Mock(search=Mock(return_value=[]))
     result2 = service._run('companies', None, ['Россия'], [task], {'serper': second}, lambda _: None, None)
@@ -422,10 +422,15 @@ def test_source_status_distinguishes_disabled_unconfigured_and_empty(service):
     assert service.provider_status('catalog')['status'] == 'Отключён'
     service.store.set_setting('search.catalog_enabled', True)
     assert service.provider_status('catalog')['status'] == 'Не настроен'
-    service._search('overpass', Mock(search=Mock(return_value=[])), 'кофе', 'Россия', force=True)
+    def responds(query, country, limit):
+        service._take_request()
+        return []
+    service._search('overpass', Mock(search=responds), 'кофе', 'Россия', force=True)
     assert service.provider_status('overpass')['status'] == 'Нет результатов'
-    service._search('overpass', Mock(search=Mock(return_value=[SearchResult('https://example.org/')])),
-                    'кофе', 'Россия', force=True)
+    def finds(query, country, limit):
+        service._take_request()
+        return [SearchResult('https://example.org/')]
+    service._search('overpass', Mock(search=finds), 'кофе', 'Россия', force=True)
     assert service.provider_status('overpass')['status'] == 'Работает'
 
 

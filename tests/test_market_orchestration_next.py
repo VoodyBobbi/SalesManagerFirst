@@ -147,7 +147,7 @@ def test_gdelt_failure_does_not_block_rss_or_erase_results(market_case, monkeypa
     assert feed.calls == 1 and len(failed.calls) == 1
     assert result['count'] == 4
     assert result['successful_sources'] == ['rss']
-    assert result['status'] == 'complete' and result['pending'] == 0
+    assert result['status'] == 'paused' and result['pending'] == 0
     assert result['deferred'] > 0
     assert_short_summary(result)
 
@@ -278,11 +278,13 @@ def test_unknown_billing_key_is_never_sent_to_a_search_endpoint(market_case, mon
         store.set_setting(f'search.{name}_enabled', True)
         research.secrets.values[name + '_key'] = 'synthetic-key'
     monkeypatch.setattr(research, '_access_request', Mock(return_value={}))
-    search = Mock(side_effect=AssertionError('Unverified key reached search'))
+    search = Mock(return_value={'data': {'web': []}})
     monkeypatch.setattr(research, '_json', search)
     result = research.research_market(['Россия'])
     assert result['sources_used'] == 0 and result['successful_sources'] == []
-    search.assert_not_called()
+    assert search.called
+    assert all(call.args[:2] == ('POST', 'https://api.firecrawl.dev/v2/search')
+               and not call.kwargs.get('headers') for call in search.call_args_list)
 
 
 def test_expired_verified_access_can_be_refreshed_before_background_search(market_case, monkeypatch):

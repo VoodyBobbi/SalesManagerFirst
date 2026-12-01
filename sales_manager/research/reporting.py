@@ -57,6 +57,15 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
         state = 'interrupted'
     if state == 'running':
         message = f'Идёт исследование. Найдено товаров: {count} из 10.' + coverage_message(coverage)
+    elif state == 'paused' and reason in ('cooldown', 'discovery_limited'):
+        stage = ('Ожидаем ответа источников.' if reason == 'cooldown' else 'Продолжим поиск следующим проходом.')
+        message = (f'{stage} Найдено товаров: {count}. Ожидают продолжения заданий: {pending + deferred}.'
+                   + coverage_message(coverage))
+        if reason == 'cooldown' and not count:
+            access = store.one("""SELECT message FROM job_diagnostics WHERE run_id=? AND provider='tavily'
+                AND message LIKE 'TAVILY · %' ORDER BY id DESC LIMIT 1""", (run_id,))
+            if access:
+                message += ' Tavily: ' + access['message'].removeprefix('TAVILY · ')
     elif state in ('paused', 'interrupted', 'failed'):
         state = 'interrupted' if state == 'paused' else state
         start = {'user': 'Поиск отменён.', 'time_limit': 'Достигнут лимит времени.',

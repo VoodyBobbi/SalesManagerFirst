@@ -178,7 +178,7 @@ def test_close_during_http_headers_keeps_queue_resumable(qtbot, tmp_path, monkey
     resumed_store = Store(path)
     try:
         run = resumed_store.one('SELECT id,status,reason FROM job_runs')
-        assert (run['status'], run['reason']) == ('interrupted', 'user')
+        assert (run['status'], run['reason']) == ('interrupted', 'interrupted')
         job = resumed_store.one('SELECT status,error FROM job_queue')
         assert (job['status'], job['error']) == ('pending', '')
         assert resumed_store.one('SELECT id FROM sources') is None

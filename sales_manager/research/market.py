@@ -15,7 +15,7 @@ from functools import lru_cache
 from bs4 import NavigableString
 
 from .demand_index import INDEX_VERSION, market_index
-from .geography import COUNTRY_PATTERNS, RESIDENT_NAMES
+from .geography import COUNTRY_PATTERNS, RESIDENT_NAMES, canonical_countries
 from .normalization import (ALIASES, MARKET_ALIASES, clean_text, is_unnamed_model, market_product_candidates,
                             market_product_kind, normalize_product, product_candidates, product_phrase)
 from .extraction import domain_of
@@ -1393,7 +1393,7 @@ def market_assessment_facts(store, countries, *, facts=None, as_of=None):
             for row in [group[position]]]
 
 
-def _accepted_facts(store, countries, as_of, product_id=None):
+def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
     """One source-of-truth selection for ranking and its source preview."""
     if not countries:
         return []
@@ -1411,6 +1411,10 @@ def _accepted_facts(store, countries, as_of, product_id=None):
         ids = [row['id'] for row in products if market_product_kind(row['name']) == kind]
         selected_ids = ' AND {alias}.product_id IN (' + ','.join('?' for _ in ids) + ')'
         params += tuple(ids)
+    scope_clause = ''
+    if scoped:
+        scope_clause = ''' AND EXISTS(SELECT 1 FROM market_observation_scopes scope
+            WHERE scope.observation_id=o.id AND scope.source_id=s.id AND scope.countries=?)'''
     observations = store.query('''SELECT o.id AS observation_id,o.product_id,o.metric,o.value,o.unit,
         o.period,o.country,o.measured,o.event_key,o.created_at,p.name,
         COALESCE(l.source_id,o.source_id) AS source_id,
@@ -1420,11 +1424,12 @@ def _accepted_facts(store, countries, as_of, product_id=None):
         FROM market_observations o JOIN products p ON p.id=o.product_id
         LEFT JOIN market_observation_sources l ON l.observation_id=o.id
         JOIN sources s ON s.id=COALESCE(l.source_id,o.source_id)
-        WHERE o.country IN (''' + placeholders + ')' + selected_ids.format(alias='o') + '''
+        WHERE o.country IN (''' + placeholders + ')' + selected_ids.format(alias='o') + scope_clause + '''
         AND (COALESCE(NULLIF(l.published_at,''),NULLIF(s.published_at,''),o.published_at) >= '2025' OR
              COALESCE(NULLIF(l.published_at,''),NULLIF(s.published_at,''),o.published_at) = '' OR
              LENGTH(COALESCE(NULLIF(l.published_at,''),NULLIF(s.published_at,''),o.published_at)) < 10)
-        ORDER BY o.published_at DESC,o.created_at DESC,o.id DESC''', params)
+        ORDER BY o.published_at DESC,o.created_at DESC,o.id DESC''',
+                               params + (json.dumps(canonical_countries(countries), ensure_ascii=False),) if scoped else params)
     output = []
     for item in observations:
         if not market_product_kind(item['name']):
@@ -1434,7 +1439,7 @@ def _accepted_facts(store, countries, as_of, product_id=None):
             output.append({**item, 'excerpt': excerpt})
     # Recheck legacy records from their saved text, without changing or deleting history.
     # This also recovers old reprints not yet linked to an existing observation.
-    legacy = store.query('''SELECT ms.product_id,p.name,ms.country,ms.created_at,ms.source_id,
+    legacy = [] if scoped else store.query('''SELECT ms.product_id,p.name,ms.country,ms.created_at,ms.source_id,
         s.url,s.title,s.text,s.published_at,s.fetched_at,ms.description
         FROM market_signals ms JOIN products p ON p.id=ms.product_id
         JOIN sources s ON s.id=ms.source_id
@@ -1498,11 +1503,13 @@ def _public_basis(item):
     return f"{kind} · {period} · {item['country']}"
 
 
-def market_evidence(store, product_id, countries, as_of=None, *, review=None):
+def market_evidence(store, product_id, countries, as_of=None, *, review=None, scoped=False):
     """Only sources backing accepted facts for this product, geography and window."""
     as_of = as_of or datetime.now(timezone.utc)
     sources = {}
-    for item in _accepted_facts(store, countries, as_of, product_id):
+    accepted = (_accepted_facts(store, countries, as_of, product_id, scoped=True) if scoped
+                else _accepted_facts(store, countries, as_of, product_id))
+    for item in accepted:
         if item['product_id'] != product_id:
             continue
         source = sources.setdefault(item['url'], {key: item[key] for key in
@@ -1564,10 +1571,10 @@ def _regional_selection(ranked, indices, limit):
     return [ranked[index] for index in sorted(selected)]
 
 
-def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
+def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, scoped=False):
     """Calculate a common 0–100 index from validated observations."""
     as_of = as_of or datetime.now(timezone.utc)
-    facts = _accepted_facts(store, countries, as_of)
+    facts = _accepted_facts(store, countries, as_of, scoped=True) if scoped else _accepted_facts(store, countries, as_of)
     by_product = defaultdict(list)
     indexed_facts = []
     for item in facts:
@@ -1608,7 +1615,7 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True):
                 pass
     ranked = sorted(indices, key=lambda pid: (-indices[pid]['demand_percent'], by_product[pid][0]['name'], pid))
     selected = ranked[:limit]
-    if 1 < len(set(countries)) <= limit < len(ranked):
+    if len(set(countries)) > 1 and 0 < limit < len(ranked):
         selected = _regional_selection(ranked, indices, limit)
     result = []
     for pid in selected:

@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import traceback
 import uuid
 from logging.handlers import RotatingFileHandler
@@ -62,6 +63,11 @@ def log_market(event, run_id, **fields):
     """Log only application-generated metrics and identifiers."""
     logger.info('market.%s %s', event, json.dumps({'run_id': run_id, **fields}, ensure_ascii=False))
 
+
+def log_transport(provider, operation, started, *, status=None, error=None, **fields):
+    payload = {'provider': provider, 'operation': operation, 'seconds': round(time.monotonic() - started, 3),
+               'status': status, 'error': type(error).__name__ if error else None, **fields}
+    logger.info('research.transport %s', json.dumps(payload, ensure_ascii=False))
 
 def humanize_error(exc, error_id):
     if isinstance(exc, sqlite3.Error):

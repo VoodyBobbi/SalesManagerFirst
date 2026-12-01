@@ -686,11 +686,11 @@ def test_each_source_test_calls_selected_provider_outside_ui(window, qtbot, monk
     calls = []
     gate = threading.Event()
     main_thread = threading.get_ident()
-    def test_source(name):
+    def test_source(self, name, *, cancel=None):
         calls.append((name, threading.get_ident()))
         gate.wait(1)
         return 'GDELT: Работает'
-    monkeypatch.setattr(window.research, 'test_provider', test_source, raising=False)
+    monkeypatch.setattr(app.ResearchService, 'test_provider', test_source, raising=False)
     window.tabs.setCurrentIndex(2)
     qtbot.mouseClick(window.source_checks['gdelt'], Qt.MouseButton.LeftButton)
     assert window.search_check_busy
@@ -711,6 +711,29 @@ def test_unavailable_keyed_source_does_not_offer_a_checkbox_activation(window):
     assert 'Введите API-ключ' in window.action_notice.text()
     assert window.source_checks['tavily'].isEnabled()
     assert window.free_confirmed.isHidden()
+
+
+def test_cancelled_source_check_discards_late_status(window, monkeypatch, qtbot):
+    started = threading.Event()
+    release = threading.Event()
+
+    def probe(self, name, *, cancel):
+        started.set()
+        assert release.wait(3)
+        assert cancel.is_set()
+        return {'message': 'Поздний ответ', 'settings': {'search.gdelt_status': {'status': 'Работает'}}}
+
+    monkeypatch.setattr(app.ResearchService, 'test_provider', probe, raising=False)
+    window.test_search('gdelt')
+    qtbot.waitUntil(started.is_set)
+    assert window.source_status['gdelt'].text() == 'Проверяется…'
+    window.busy_overlay.cancel_button.click()
+    assert window.busy_overlay.isHidden() and not window.search_check_busy
+    assert window.source_status['gdelt'].text() == 'Неактивен'
+    release.set()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert not window.store.get_setting('search.gdelt_status')
+    assert 'Поздний ответ' not in window.action_notice.text()
 
 
 def test_source_list_keeps_unsaved_keys_and_shows_all_checks(window, qtbot):

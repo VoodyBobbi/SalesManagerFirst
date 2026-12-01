@@ -231,7 +231,7 @@ def is_unnamed_model(name):
 def is_plausible_product_name(name):
     """Reject orphaned context fragments without modifying saved workspaces."""
     value = clean_text(name).strip(' .,;:!?')
-    words = re.findall(r'[а-яa-z]+', value)
+    words = re.findall(r'[^\W\d_]+', value)
     if not words or words[0] in {'в', 'во', 'на', 'по', 'из', 'за', 'для', 'от', 'с', 'со', 'к', 'ко', 'о', 'об', 'при', 'у', 'до', 'без', 'под', 'над', 'перед', 'между'}:
         return False
     if len(words) == 1 and words[0] in {'россия', 'россии', 'казахстан', 'казахстана', 'беларусь', 'беларуси', 'данные', 'данным', 'компания', 'компании'}:
@@ -372,7 +372,9 @@ def electronics_group(kind):
 
 @lru_cache(maxsize=4096)
 def product_phrase(product):
-    words = re.findall(r'[a-zа-я0-9]+(?:[-][a-zа-я0-9]+)*', product)
+    tokens = ''.join(char if char.isalnum() or char == '-' or unicodedata.category(char).startswith('M')
+                     else ' ' for char in product)
+    words = [word.strip('-') for word in tokens.split() if word.strip('-')]
     if not words:
         return re.compile(r'(?!)')
     # Strip only a possible inflection, never a final consonant:
@@ -403,6 +405,8 @@ def product_phrase(product):
             else:
                 parts.append(inflections(word, case))
         phrase = r'\s+'.join(parts)
+    if re.fullmatch(r'[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\s-]+', product):
+        return re.compile(phrase, re.I)
     return re.compile(r'(?<!\w)' + phrase + r'(?!\w)', re.I)
 
 
@@ -647,7 +651,9 @@ _APPLICATIONS = (
      ('магазин аксессуаров для мобильной техники', 'дистрибьютор мобильных аксессуаров', 'магазин мобильной техники')),
 )
 _APPLICATION_TEXT = re.compile(
-    r'\b(?:применя\w*|использу\w*|эксплуатир\w*)\s+(?:в|на)\s+([а-я -]{4,64})')
+    r'\b(?:(?:применя\w*|использу\w*|эксплуатир\w*)\s+(?:в|на)|'
+    r'(?:used|deployed|installed)\s+(?:in|at|by)|eingesetzt\s+in|utilis[ée]\w*\s+dans)'
+    r'\s+([^\W\d_][^\d.,:;!?\n]{3,63})')
 
 
 def product_context(product):
@@ -673,11 +679,14 @@ def buyer_segments(product, *, evidence=(), technical_only=False):
     reported = []
     for excerpt in sections:
         for candidate in _APPLICATION_TEXT.findall(excerpt):
-            words = re.split(r'\s+(?:и|или|для|с|чтобы|котор\w*|при)\s+', candidate.strip(), maxsplit=1)[0].split()[:4]
+            words = re.split(r'\s+(?:и|или|для|с|чтобы|котор\w*|при|and|or|for|und|oder|et)\s+',
+                             candidate.strip(), maxsplit=1)[0].split()[:4]
             name = ' '.join(words)
             if len(words) >= 2 and not UNSAFE.search(name):
                 if application := _product_noun_phrase(name):
                     reported.append(application + ' закупки')
+                elif re.fullmatch(r'[^\W\d_]+(?:[ -][^\W\d_]+){1,3}', name):
+                    reported.append(name)
     related = _catalog_buyer_segments(context['related_kind']) if context['related_kind'] else []
     if choices := list(dict.fromkeys([*specialist, *reported, *catalog, *related])):
         return choices[:6]
@@ -690,6 +699,12 @@ def buyer_segments(product, *, evidence=(), technical_only=False):
 
 def osm_filters(product):
     p = normalize_product(product)
+    if p in ('мебель', 'офисная мебель', 'furniture', 'möbel', 'meubles', 'muebles'):
+        return [('shop', 'furniture'), ('tourism', 'hotel'), ('craft', 'cabinet_maker')]
+    if p in ('мёд', 'мед', 'honey', 'honig', 'miel'):
+        return [('shop', 'honey'), ('craft', 'beekeeper'), ('shop', 'confectionery')]
+    if p in ('одежда', 'clothing', 'bekleidung', 'vêtements', 'ropa'):
+        return [('shop', 'clothes'), ('craft', 'tailor')]
     if p in CATEGORIES[IT_EQUIPMENT]:
         return [('telecom', 'data_center')]
     if p in CATEGORIES[CONSUMER_ELECTRONICS]:

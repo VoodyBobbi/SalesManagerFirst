@@ -10,7 +10,7 @@ from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMessageBox,
-    QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from sales_manager.storage import now
@@ -51,12 +51,30 @@ class CountriesDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(10)
+        self.resize(380, 520)
+        search = QLineEdit()
+        search.setPlaceholderText('Найти страну')
+        layout.addWidget(search)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        choices = QVBoxLayout(body)
         self.checks = []
         for name in countries:
             checkbox = QCheckBox(name)
             checkbox.setChecked(name in selected)
-            layout.addWidget(checkbox)
+            choices.addWidget(checkbox)
             self.checks.append(checkbox)
+        choices.addStretch()
+        scroll.setWidget(body)
+        layout.addWidget(scroll)
+        def filter_countries(value):
+            from sales_manager.research.geography import COUNTRY_NAMES
+            terms = value.casefold().strip()
+            for checkbox in self.checks:
+                names = COUNTRY_NAMES.get(checkbox.text(), (checkbox.text(),))
+                checkbox.setVisible(any(terms in name.casefold() for name in names))
+        search.textChanged.connect(filter_countries)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Выбрать')
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('Отмена')

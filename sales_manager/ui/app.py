@@ -24,6 +24,7 @@ from sales_manager.ai import AIService
 from sales_manager.mail import MailService
 from sales_manager.mail.service import daily_limit
 from sales_manager.research import COUNTRIES, ResearchService
+from sales_manager.research.geography import DEFAULT_COUNTRIES, canonical_countries
 from sales_manager.research.market import MARKET_PERIOD_LABEL, import_statistics, market_evidence, market_ranking
 from sales_manager.research.providers import RSSProvider, close_provider_http
 from sales_manager.research.reporting import coverage_message, market_summary
@@ -40,7 +41,7 @@ from .busy import BusyOverlay
 
 KEYED_SOURCES = {'tavily': 'Tavily', 'serper': 'Serper', 'exa': 'Exa', 'firecrawl': 'Firecrawl', 'jina': 'Jina Search'}
 UNVERIFIABLE_KEYS = {'serper', 'exa', 'jina'}
-KEYLESS_SOURCES = {'overpass': 'OpenStreetMap / Overpass', 'gdelt': 'GDELT', 'wikidata': 'Wikidata', 'mediawiki': 'Wikipedia', 'rss': 'RSS', 'comtrade': 'UN Comtrade · статистика торговли', 'catalog': 'Открытые каталоги', 'procurement': 'Публикации закупок'}
+KEYLESS_SOURCES = {'overpass': 'OpenStreetMap / Overpass', 'gdelt': 'GDELT', 'wikidata': 'Wikidata', 'mediawiki': 'Wikipedia', 'rss': 'RSS', 'comtrade': 'UN Comtrade · статистика торговли', 'ted': 'TED · закупки ЕС', 'catalog': 'Открытые каталоги', 'procurement': 'Публикации закупок'}
 
 
 class CellButton(QPushButton):
@@ -140,11 +141,14 @@ class Window(QMainWindow):
         self.mail_cancel = threading.Event()
         self.maintenance_cancel = None
         self.search_check_busy = False
+        self._checking_source = None
+        self._scope_generation = 0
         self._closing = False
         self._close_started = None
         self.product_id = None
         self.company_rows = []
-        self.countries = self.store.get_setting('research.countries', list(COUNTRIES))
+        self.countries = canonical_countries(self.store.get_setting('research.countries', DEFAULT_COUNTRIES))
+        self._scoped_view = self.store.get_setting('research.scoped_view', False)
         self.setWindowTitle('SALES MANAGER FIRST')
         self.resize(1200, 780)
         self.setMinimumSize(1020, 680)
@@ -185,8 +189,7 @@ class Window(QMainWindow):
         self.busy_overlay = BusyOverlay(self)
         self._foreground_worker = None
         self._recovery_attempted = set()
-        # Saved searches are resumed only after an explicit user action.
-        self._auto_recovery_enabled = False
+        self._auto_recovery_enabled = True
         self.refresh_branches()
         self.refresh_market()
         self.refresh_companies()
@@ -209,23 +212,29 @@ class Window(QMainWindow):
         self.recovery_timer = QTimer(self)
         self.recovery_timer.setSingleShot(True)
         self.recovery_timer.timeout.connect(self.recover_research)
-        if self._auto_recovery_enabled:
-            self.recovery_timer.start(400)
+        self.schedule_recovery(minimum_delay=400)
 
     def submit(self, function, success=None, owner=None, failed=None, finished=None, busy_message=None, silent=False,
-               cancel=None, *, context=None, run_id=None, company_id=None, progress_callback=None):
+               cancel=None, *, context=None, run_id=None, company_id=None, progress_callback=None,
+               discard_on_cancel=False):
         if busy_message and self._foreground_worker is not None:
             return None
         worker = Worker(function, cleanup=self.store.close, context=context or busy_message or 'Фоновая операция',
                         run_id=run_id, company_id=company_id)
         self.workers.add(worker)
         owner = owner or self
+        discarded = False
+        def cancel_visible():
+            nonlocal discarded
+            discarded = True
+            release_busy()
+            cancel()
         if busy_message:
             self._foreground_worker = worker
             self.tabs.setEnabled(False)
             if owner is not self:
                 owner.setEnabled(False)
-            self.busy_overlay.start(busy_message, owner, cancel=cancel)
+            self.busy_overlay.start(busy_message, owner, cancel=cancel_visible if discard_on_cancel else cancel)
         def release_busy():
             if self._foreground_worker is worker and isValid(self):
                 self._foreground_worker = None
@@ -235,7 +244,7 @@ class Window(QMainWindow):
                     if owner is not self and isValid(owner):
                         owner.setEnabled(True)
         def alive():
-            return not self._closing and isValid(self) and isValid(owner)
+            return not discarded and not self._closing and isValid(self) and isValid(owner)
         def completed(result):
             release_busy()
             if alive():
@@ -251,7 +260,7 @@ class Window(QMainWindow):
                 else:
                     self.guide(message, settings='настройк' in message.casefold() or 'ключ' in message.casefold() or 'источник' in message.casefold(), tone='error')
         def progress(message):
-            if not self._closing and isValid(self):
+            if alive():
                 if busy_message and busy_message != 'Идёт поиск…':
                     self.busy_overlay.message.setText(self.operation_stage(message, busy_message))
                 if progress_callback:
@@ -263,7 +272,7 @@ class Window(QMainWindow):
                 return
             if hasattr(self, 'ai_status') and not self._closing:
                 self.update_ai_budget()
-            if finished:
+            if finished and not discarded:
                 finished()
         worker.signals.succeeded.connect(completed)
         worker.signals.failed.connect(error)
@@ -368,15 +377,27 @@ class Window(QMainWindow):
     def choose_countries(self):
         dialog = CountriesDialog(COUNTRIES, self.countries, self)
         if dialog.exec():
-            selected = dialog.selected()
+            selected = canonical_countries(dialog.selected())
             if not selected:
                 self.statusBar().showMessage('Выберите хотя бы одну страну.', 10000)
                 return
+            if selected == self.countries:
+                return
+            self._scope_generation += 1
+            self._scoped_view = True
             self.countries = selected
-            self.store.set_setting('research.countries', selected)
+            self.market_rows = []
+            self.market_table.setRowCount(0)
+            self.company_rows = []
+            self.company_table.setRowCount(0)
+            if self.research_cancel is not None:
+                self.research_cancel.shutdown = True
+                self.research_cancel.set()
             self.country_button.setText(self.country_text())
             self.country_labels.setText(' · '.join(self.countries))
+            apply_settings(self.store, self.secrets, {'research.countries': selected, 'research.scoped_view': True}, {})
             self.refresh_market()
+            self.refresh_companies()
             self.restore_research_notices()
 
     def refresh_market(self):
@@ -395,6 +416,7 @@ class Window(QMainWindow):
     def _load_market(self):
         request = self._market_request
         countries = tuple(self.countries)
+        options = {'scoped': True} if self._scoped_view else {}
         self._market_loading = True
 
         def loaded(ranking):
@@ -408,7 +430,7 @@ class Window(QMainWindow):
             if not self._closing and request != self._market_request:
                 self._load_market()
 
-        self.submit(lambda emit: market_ranking(self.store, list(countries)), loaded, finished=finished)
+        self.submit(lambda emit: market_ranking(self.store, list(countries), **options), loaded, finished=finished)
 
     def _show_market(self, ranking):
         self.market_rows = ranking['rows']
@@ -459,9 +481,13 @@ class Window(QMainWindow):
             product_id = self.market_rows[row]['id']
         countries = list(self.countries)
         review = next((row.get('trend') for row in self.market_rows if row['id'] == product_id), None)
-        self.submit(lambda emit: (market_evidence(self.store, product_id, countries, review=review) if review else
-                                 market_evidence(self.store, product_id, countries)),
-                    lambda sources: SourcesDialog(sources, self).exec() if countries == self.countries else None)
+        generation = self._scope_generation
+        options = {'scoped': True} if self._scoped_view else {}
+        if review:
+            options['review'] = review
+        self.submit(lambda emit: market_evidence(self.store, product_id, countries, **options),
+                    lambda sources: SourcesDialog(sources, self).exec()
+                    if generation == self._scope_generation and countries == self.countries else None)
 
     def show_import_statistics(self):
         sources = import_statistics(self.store, self.countries)
@@ -613,8 +639,10 @@ class Window(QMainWindow):
         if not hasattr(self, 'company_table'):
             return
         mode = self.company_filter.currentText()
+        scope = self.countries if self._scoped_view else None
         rows = visible_companies(self.store, self.product_id, include_rejected=mode == 'Не подходят',
-                                 include_history=True, ready_only=True) if self.product_id else []
+                                 include_history=True, ready_only=True,
+                                 countries=scope) if self.product_id else []
         if mode == 'Не подходят':
             rows = [row for row in rows if row['fit_status'] == 'NOT_FIT']
         search = self.company_search.text().strip().casefold()
@@ -759,7 +787,7 @@ class Window(QMainWindow):
         if accepted:
             self.start_research('companies', run_id=runs[names.index(name)]['id'], manual_resume=True)
 
-    def start_research(self, kind, manual_url=None, run_id=None, manual_resume=False, recovery=False):
+    def start_research(self, kind, manual_url=None, run_id=None, manual_resume=False, recovery=False, saved_scope=None):
         if self._foreground_worker is not None:
             return
         if self.search_check_busy:
@@ -768,7 +796,8 @@ class Window(QMainWindow):
         if self.research_cancel is not None:
             self.statusBar().showMessage('Дождитесь завершения текущего поиска.', 8000)
             return
-        if not self.countries:
+        countries, product_id = saved_scope or (list(self.countries), self.product_id)
+        if not countries:
             self.statusBar().showMessage('Выберите страны исследования.', 8000)
             return
         market_resume = kind == 'market' and bool(self.store.one(
@@ -782,25 +811,24 @@ class Window(QMainWindow):
                        'Нет доступных источников поиска. Проверьте подключения в настройках.')
             self.guide(message, settings=True)
             return
-        if not recovery:
-            # Once the user chooses work, old startup jobs must not take over
-            # the visible product/countries after that work completes.
-            self._auto_recovery_enabled = False
-            self.recovery_timer.stop()
+        self.recovery_timer.stop()
+        visible_scope = countries == self.countries and (kind == 'market' or product_id == self.product_id)
         self.clear_guide()
-        (self.market_research_notice if kind == 'market' else self.company_research_notice).hide()
-        if kind == 'market':
+        if kind == 'market' and visible_scope:
             self._market_run_snapshot = False
             self.clear_guide()
             self.market_research_notice.setText('Идёт исследование рынка…')
             self.market_research_notice.show()
-        else:
+        elif visible_scope:
             self.company_research_notice.setText('Поиск идёт. Ищем компании, которым может подойти товар.')
             self.company_research_notice.show()
         self.research_cancel = threading.Event()
         self.research_kind = kind
         token = self.research_cancel
-        countries, product_id = list(self.countries), self.product_id
+        generation = self._scope_generation
+        def current_scope():
+            return (generation == self._scope_generation and countries == self.countries
+                    and (kind == 'market' or product_id == self.product_id))
         self.market_start.setEnabled(False)
         self.company_start.setEnabled(False)
         self.manual_company.setEnabled(False)
@@ -816,24 +844,23 @@ class Window(QMainWindow):
             if run_id is not None:
                 return self.research.resume_companies(run_id, product_id, countries, emit, token)
             return self.research.find_companies(product_id, countries, emit, token, manual_url=manual_url)
-        def operation(emit):
-            recovery_mode = getattr(type(self.research), 'automatic_recovery', None)
-            if recovery and recovery_mode is not None:
-                with self.research.automatic_recovery():
-                    return execute(emit)
-            return execute(emit)
         def failed(message):
+            if recovery and run_id is not None:
+                self._recovery_attempted.add(run_id)
             try:
                 self.store.audit('research.failed', str(message)[:1000])
             except Exception as exc:
                 log_exception('Аудит сбоя исследования', exc, run_id=run_id)
+            if not current_scope():
+                return
             if kind == 'market':
                 self.market_research_notice.setText('Не удалось закончить поиск. Найденные результаты сохранены.')
                 self.market_research_notice.show()
                 self.guide(message, tone='error')
             else:
                 self.guide(message, tone='error')
-        self.submit(operation, self.research_done, finished=self.research_finished, failed=failed,
+        self.submit(execute, lambda result: self.research_done(result) if current_scope() else None,
+                    finished=lambda: self.research_finished(refresh=current_scope()), failed=failed,
                     context='Исследование', busy_message='Идёт поиск…', cancel=self.cancel_research, run_id=run_id)
 
     def cancel_research(self):
@@ -864,9 +891,12 @@ class Window(QMainWindow):
                 return
             status = result.get('status')
             count = result.get('count', len(self.company_rows))
-            exhausted = 'Доступные источники исчерпаны. ' if result.get('reason') == 'sources_exhausted' else ''
+            exhausted = {'sources_exhausted': 'Доступные источники исчерпаны. ',
+                         'sources_unavailable': 'Часть источников не ответила. '}.get(result.get('reason'), '')
             message = (f'Поиск завершён. {exhausted}Найдено компаний: {count}.' if status in ('complete', 'completed', 'complete_partial') else
                        'Не удалось закончить поиск. Найденные результаты сохранены.')
+            if status == 'paused':
+                message = result.get('message', message)
             if result.get('sources_total') and status in ('complete', 'completed', 'complete_partial'):
                 message += coverage_message(result)
             if result.get('fit_pending'):
@@ -875,7 +905,7 @@ class Window(QMainWindow):
             self.company_research_notice.setText(message)
             self.company_research_notice.show()
 
-    def research_finished(self):
+    def research_finished(self, *, refresh=True):
         kind = self.research_kind
         self.research_cancel = None
         if self._closing:
@@ -889,15 +919,14 @@ class Window(QMainWindow):
             check.setEnabled(True)
         self.market_start.show()
         self.company_start.show()
-        if kind == 'market' and not getattr(self, '_market_run_snapshot', False):
+        if refresh and kind == 'market' and not getattr(self, '_market_run_snapshot', False):
             self.refresh_market()
-        self.refresh_companies()
+        if refresh:
+            self.refresh_companies()
         self.update_resume_labels()
         self.update_search_usage()
         self.update_ai_status()
-        if self._auto_recovery_enabled and not self.recovery_timer.isActive():
-            self.recovery_timer.start(100)
-        else:
+        if not self.schedule_recovery():
             self.start_maintenance()
 
     def start_maintenance(self, *, startup=False):
@@ -938,7 +967,8 @@ class Window(QMainWindow):
             elif kind == 'market' and getattr(self, '_market_notice_countries', None) == signature:
                 text = widget.text()
             else:
-                if row and row['status'] == 'complete_partial' and self.research_cancel is None:
+                if row and (row['status'] == 'complete_partial' or (
+                        row['status'] == 'paused' and row['message'].startswith('Найдено'))) and self.research_cancel is None:
                     text = row['message']
                 elif row and row['status'] in ('paused', 'failed', 'running', 'interrupted', 'complete_partial'):
                     text = ('Поиск идёт. Ищем компании, которым может подойти товар.' if self.research_cancel is not None else
@@ -957,39 +987,62 @@ class Window(QMainWindow):
         # The final table is refreshed after the worker has safely stopped.
         return
 
-    def recover_research(self):
-        """Recover saved work one run at a time, with no user queue controls."""
-        if self._closing or not self._auto_recovery_enabled or not hasattr(self.research, 'research_market'):
-            return
-        if self._foreground_worker is not None or self.search_check_busy:
-            self.recovery_timer.start(1000)
-            return
-        runs = self.store.query("""SELECT * FROM job_runs WHERE status IN
-            ('paused','failed','running','interrupted','complete_partial')
-            AND kind!='market'
-            AND reason NOT IN ('pass_limit','ai_pending')
-            AND (status!='complete_partial' OR EXISTS(SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id AND q.status!='done'))
-            AND (kind NOT LIKE 'manual:%' OR EXISTS(SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id))
-            ORDER BY id""")
+    def _recovery_run(self):
+        runs = self.store.query("""SELECT r.id,r.kind,r.product_id,r.countries,r.reason,
+            COALESCE(MIN(CASE WHEN q.status IN ('pending','deferred')
+                THEN COALESCE(json_extract(q.payload,'$.ready_at'),0) ELSE 0 END),0) AS ready_at
+            FROM job_runs r LEFT JOIN job_queue q ON q.run_id=r.id AND q.status IN ('pending','deferred','running')
+                AND (COALESCE(json_extract(q.payload,'$.phase'),'')!='fit_review' OR r.reason='ai_pending')
+            WHERE r.reason!='user' AND (r.kind NOT LIKE 'manual:%' OR q.id IS NOT NULL) AND (
+                r.status IN ('paused','interrupted','failed','running') OR
+                (r.status='complete_partial' AND r.reason='ai_pending' AND q.id IS NOT NULL) OR
+                (r.status='complete' AND r.kind='market' AND q.status='deferred'))
+            GROUP BY r.id ORDER BY ready_at,r.id""")
         for run in runs:
             if run['id'] in self._recovery_attempted:
                 continue
-            self._recovery_attempted.add(run['id'])
+            if run['reason'] == 'ai_pending' and (
+                    not self.store.get_setting('ai.auto_assess', True) or not self.secrets.get('gigachat_key')):
+                continue
             try:
                 countries = json.loads(run['countries'])
             except (ValueError, TypeError):
                 continue
-            if not countries or not isinstance(countries, list):
+            if not isinstance(countries, list) or not (countries := canonical_countries(countries)):
                 continue
-            self.countries = countries
-            self.country_button.setText(self.country_text())
-            self.refresh_market()
-            if run['product_id']:
-                self.open_product(run['product_id'])
-                self.start_research('companies', run_id=run['id'], manual_resume=run['kind'].startswith('manual:'), recovery=True)
-            self.guide('Восстанавливаем сохранённый поиск. Используются доступные бесплатные источники.')
+            return run, countries
+        return None
+
+    def schedule_recovery(self, *, minimum_delay=100):
+        if self._closing or not self._auto_recovery_enabled or not hasattr(self.research, 'resume_market'):
+            return False
+        saved = self._recovery_run()
+        if saved is None:
+            self.recovery_timer.stop()
+            return False
+        delay = int(max(0, saved[0]['ready_at'] - time.time()) * 1000) + 1
+        self.recovery_timer.start(min(2_000_000_000, max(minimum_delay, delay)))
+        return delay <= minimum_delay
+
+    def recover_research(self):
+        if self._closing or not self._auto_recovery_enabled:
             return
-        self.start_maintenance()
+        if self._foreground_worker is not None or self.search_check_busy:
+            self.recovery_timer.start(1000)
+            return
+        saved = self._recovery_run()
+        if saved is None:
+            self.start_maintenance()
+            return
+        run, countries = saved
+        if run['ready_at'] > time.time():
+            self.schedule_recovery()
+            return
+        if run['reason'] == 'ai_pending':
+            self._recovery_attempted.add(run['id'])
+        kind = 'market' if run['kind'] == 'market' else 'companies'
+        self.start_research(kind, run_id=run['id'], manual_resume=run['kind'].startswith('manual:'),
+                            recovery=True, saved_scope=(countries, run['product_id']))
 
     def build_settings(self):
         page = QWidget()
@@ -1165,7 +1218,7 @@ class Window(QMainWindow):
             card_grid = QGridLayout(card)
             card_grid.setColumnStretch(1, 1)
             enabled = QCheckBox('Использовать')
-            enabled.setChecked(self.store.get_setting('search.' + name + '_enabled', (not keyed and name not in ('catalog', 'procurement')) or name == 'firecrawl'))
+            enabled.setChecked(self.store.get_setting('search.' + name + '_enabled', (not keyed and name not in ('catalog', 'procurement')) or name in ('firecrawl', 'tavily')))
             enabled.setToolTip('Firecrawl может работать без ключа в доступной бесплатной квоте.' if name == 'firecrawl' else 'Включить источник для поиска')
             self.source_enabled[name] = enabled
             card_grid.addWidget(enabled, 0, 0)
@@ -1185,7 +1238,7 @@ class Window(QMainWindow):
             check = button('Проверить', lambda checked=False, source=name: self.test_search(source))
             self.source_checks[name] = check
             card_grid.addWidget(check, 0, 2)
-            status = label('Не проверен')
+            status = label('Неактивен')
             status.setObjectName('muted')
             self.source_status[name] = status
             roles = {'overpass': 'Компании', 'wikidata': 'Компании', 'mediawiki': 'Компании',
@@ -1208,18 +1261,9 @@ class Window(QMainWindow):
         self.free_confirmed = QCheckBox(self)
         self.free_confirmed.setChecked(self.store.get_setting('search.free_confirmed', False))
         self.free_confirmed.hide()
-        note = label('Проверка API подтверждает бесплатный режим отдельно от действительности ключа. Если безопасность списаний не подтверждена, используются другие источники.')
-        note.setObjectName('muted')
-        search_layout.addWidget(note)
-        self.request_limit = spin(10, 1000, self.store.get_setting('search.request_limit', 100))
-        self.page_limit = spin(2, 20, self.store.get_setting('search.page_limit', 8))
-        limits = QFormLayout()
-        limits.addRow('Запросов в пакете', self.request_limit)
-        limits.addRow('Страниц на компанию', self.page_limit)
-        # Kept as a hidden compatibility attribute; recovery requires a user action.
+        # Recovery is part of the research workflow.
         self.auto_recovery = QCheckBox(self)
         self.auto_recovery.hide()
-        search_layout.addLayout(limits)
         self.extra_source_fields = {}
         for setting, title in [('rss_urls', 'RSS-ленты'), ('catalog_urls', 'Каталоги'), ('procurement_urls', 'Публикации закупок')]:
             item = field('URL через пробел; только разрешённые публичные страницы')
@@ -1235,7 +1279,8 @@ class Window(QMainWindow):
             item.hide()
         self.search_status = label('')
         self.search_status.setObjectName('muted')
-        search_layout.addWidget(self.search_status)
+        self.search_status.setParent(self)
+        self.search_status.hide()
         grid.addWidget(search_group, 1, 0, 1, 2)
         scroll.setWidget(content)
         layout.addWidget(scroll, 1)
@@ -1313,14 +1358,14 @@ class Window(QMainWindow):
                 'search.exa_enabled': self.exa_enabled.isChecked(),
                 'search.firecrawl_enabled': self.fire_enabled.isChecked(),
                 'search.free_confirmed': self.free_confirmed.isChecked(),
-                'search.request_limit': self.request_limit.value(),
-                'search.page_limit': self.page_limit.value(),
             }
             settings.update({'search.' + name + '_enabled': widget.isChecked()
                              for name, widget in self.source_enabled.items()})
             credentials = {'gigachat_key': self.giga_key.text().strip()}
             credentials.update({name + '_key': widget.text().strip()
                                 for name, widget in self.source_keys.items()})
+            if credentials['tavily_key'] and credentials['tavily_key'] != self.secrets.get('tavily_key'):
+                settings['search.tavily_enabled'] = True
             ai_changed = (credentials['gigachat_key'] != self.secrets.get('gigachat_key') or
                           settings['ai.scope'] != self.store.get_setting('ai.scope', 'GIGACHAT_API_PERS'))
             if ai_changed:
@@ -1361,8 +1406,10 @@ class Window(QMainWindow):
             # Phase 2: one SQLite transaction and compensating credential restore.
             apply_settings(self.store, self.secrets, settings, credentials,
                            mail_values, mail_password, sent_folder=sent_folder)
-            self._auto_recovery_enabled = False
-            self.recovery_timer.stop()
+            self.source_enabled['tavily'].setChecked(settings['search.tavily_enabled'])
+            if ai_changed:
+                self._recovery_attempted.clear()
+            self.schedule_recovery()
             if mail_values is not None:
                 self.mail_status.setText('Подключено' if sent_folder is not None else 'Не подключено')
                 self.mail_disconnect.setVisible(sent_folder is not None)
@@ -1472,30 +1519,19 @@ class Window(QMainWindow):
         for name, widget in self.source_status.items():
             state = states.get(name, {}) if bulk_status else (
                 self.research.provider_status(name) if hasattr(self.research, 'provider_status') else {})
-            blocked = state.get('status') == 'Отключён: оплата не проверена'
-            if not self.source_enabled[name].isChecked():
-                text = ('Отключён · провайдер не подтверждает бесплатный режим'
-                        if name in UNVERIFIABLE_KEYS else 'Отключён')
-            elif name in UNVERIFIABLE_KEYS:
-                text = 'Поиск с ключом недоступен. Провайдер не подтверждает бесплатный режим.'
-            elif name == 'firecrawl' and keys.get(name):
-                text = 'Поиск с ключом недоступен. Очистите поле ключа для доступа по IP.'
-            elif blocked:
-                text = 'Недоступен: оплата не проверена'
-            elif name in KEYED_SOURCES and name != 'firecrawl' and not keys.get(name):
-                text = 'Не настроен'
-            else:
-                text = state.get('status') or 'Не проверен'
+            enabled = self.source_enabled[name].isChecked()
+            usable = (enabled and name not in UNVERIFIABLE_KEYS
+                      and not (name == 'firecrawl' and keys.get(name))
+                      and (name not in KEYED_SOURCES or name == 'firecrawl' or keys.get(name)))
+            text = 'Работает' if usable and state.get('status') in ('Работает', 'Нет результатов') and state.get('checked_at') else 'Неактивен'
+            if name == self._checking_source:
+                text = 'Проверяется…'
             widget.setText(text)
-            widget.setToolTip(state.get('message', 'Нажмите «Проверить» для проверки источника и бесплатного доступа.'))
+            widget.setToolTip(state.get('message', 'Нажмите «Проверить» для проверки источника.')
+                              if enabled else 'Источник отключён.')
             self.source_checks[name].setEnabled(name not in UNVERIFIABLE_KEYS and not self.search_check_busy
                                                 and self.research_cancel is None)
-            self.source_checks[name].setToolTip(text if name in UNVERIFIABLE_KEYS else
-                                                  'Проверить подключение и возможность бесплатного использования')
-            coverage = {'gdelt': 'Англоязычный индекс. Доступны категории, термины с переводом и английские названия.',
-                        'comtrade': 'Кофе, чай и смартфоны. Отдельная статистика импорта вне поиска рынка.'}.get(name)
-            if coverage:
-                widget.setText(f'{text} · {coverage}')
+            self.source_checks[name].setToolTip('Проверить подключение и условия бесплатного доступа')
             quota = state.get('quota')
             balance = str(quota) if quota is not None else 'неизвестен'
             self.source_usage[name].setText(f'Учтено запросов: {counts.get(name, 0)} · Остаток квоты: {balance}')
@@ -1515,6 +1551,7 @@ class Window(QMainWindow):
             return
         self.ai_test.setEnabled(False)
         generation = self.store.get_setting('ai.connection_generation', '')
+        token = self._settings_cancel = threading.Event()
         self.ai_status.setText('Проверяем подключение GigaChat…')
         def failed(message):
             if generation != self.store.get_setting('ai.connection_generation', ''):
@@ -1523,9 +1560,22 @@ class Window(QMainWindow):
             self.guide(message, settings=True, tone='error')
         def succeeded(result):
             if generation == self.store.get_setting('ai.connection_generation', ''):
+                if isinstance(result, dict):
+                    settings = {'ai.' + key: result[key] for key in ('models', 'balance', 'checked_at')}
+                    if self.ai_model.currentText() not in result['models']:
+                        settings['ai.model'] = result['models'][0]
+                    apply_settings(self.store, self.secrets, settings, {})
                 self.update_ai_status()
-        self.submit(lambda emit: self.ai.test(expected_generation=generation), succeeded, failed=failed,
-                    finished=lambda: self.ai_test.setEnabled(True), busy_message='Проверяем подключение GigaChat')
+        def finished():
+            self._settings_cancel = None
+            self.ai_test.setEnabled(True)
+        def cancel():
+            token.set()
+            finished()
+            self.update_ai_status()
+        self.submit(lambda emit: self.ai.test(expected_generation=generation, cancel=token, persist=False),
+                    succeeded, failed=failed, finished=finished, busy_message='Проверяем подключение GigaChat',
+                    cancel=cancel, discard_on_cancel=True)
 
     def test_search(self, name=None):
         if self._foreground_worker is not None:
@@ -1539,27 +1589,41 @@ class Window(QMainWindow):
         if name in self.source_keys and name != 'firecrawl' and not self.source_keys[name].text().strip():
             self.guide('Введите API-ключ выбранного источника в настройках.', settings=True)
             return
-        if not self.save_settings():
+        enabled = self.source_enabled[name].isChecked()
+        key_widget = self.source_keys.get(name)
+        credentials = {name + '_key': key_widget.text().strip()} if key_widget is not None else {}
+        try:
+            apply_settings(self.store, self.secrets, {f'search.{name}_enabled': enabled}, credentials)
+        except Exception as exc:
+            error_id = log_exception('Настройки источника', exc)
+            self.guide(humanize_error(exc, error_id), settings=True, tone='error')
             return
         self.search_check_busy = True
-        for check in self.source_checks.values():
-            check.setEnabled(False)
-        self.source_status[name].setText('Проверяем источник…')
+        self._checking_source = name
+        token = self._settings_cancel = threading.Event()
+        self.update_search_usage()
         def done(result):
-            self.update_search_usage()
-            self.guide(str(result))
+            if isinstance(result, dict):
+                apply_settings(self.store, self.secrets, result['settings'], {})
+                self.guide(result['message'], settings=True, tone='error' if result.get('failed') else 'info')
+            else:
+                self.guide(str(result), settings=True)
         def failed(message):
-            self.update_search_usage()
-            self.source_status[name].setToolTip(message)
             self.guide(message, settings=True, tone='error')
         def finished():
+            self._settings_cancel = None
+            self._checking_source = None
             self.search_check_busy = False
             if not self._closing:
-                for check in self.source_checks.values():
-                    check.setEnabled(True)
                 self.update_search_usage()
-        self.submit(lambda emit: self.research.test_provider(name), done, failed=failed, finished=finished,
-                    busy_message='Проверяем поисковый источник')
+        def cancel():
+            token.set()
+            finished()
+        def verify(emit):
+            return ResearchService(self.store, self.secrets).test_provider(name, cancel=token)
+        self.submit(verify, done,
+                    failed=failed, finished=finished, busy_message='Проверяем поисковый источник',
+                    cancel=cancel, discard_on_cancel=True)
 
     def test_mail(self):
         if self._foreground_worker is not None:
@@ -1578,12 +1642,12 @@ class Window(QMainWindow):
             self.mail_error(str(exc))
             return
         first_connection = self.store.get_setting('mail.warmup_account', '') != email
-        self.mail_cancel.clear()
+        self.mail_cancel = token = threading.Event()
         self.mail_busy = True
         self.mail_test.setEnabled(False)
         self.mail_status.setText('Проверяем…')
         def verify(emit):
-            return {'sent_folder': self.mail.verify_connection(values, password, self.mail_cancel)}
+            return {'sent_folder': self.mail.verify_connection(values, password, token)}
 
         def connected(result):
             if not self.save_settings(verified_mail=(values, password, result['sent_folder'])):
@@ -1592,8 +1656,13 @@ class Window(QMainWindow):
                 self.mail_warmup.show()
                 self.store.set_setting('mail.warmup_account', email)
 
-        self.submit(verify, connected,
-                    failed=self.mail_error, finished=self.mail_finished, busy_message='Подключаем почту')
+        def cancel():
+            token.set()
+            account = self.store.one('SELECT connected FROM mail_accounts WHERE id=1') or {}
+            self.mail_status.setText('Подключено' if account.get('connected') else 'Не подключено')
+            self.mail_finished()
+        self.submit(verify, connected, failed=self.mail_error, finished=self.mail_finished,
+                    busy_message='Подключаем почту', cancel=cancel, discard_on_cancel=True)
 
     def mail_error(self, message):
         self.mail_status.setText(message)
@@ -1793,10 +1862,13 @@ class Window(QMainWindow):
         if self.workers or self.pool.activeThreadCount():
             self.timer.stop()
             self.refresh_timer.stop()
-            if self.research_cancel is not None:
+            if self.research_cancel is not None and not self.research_cancel.is_set():
+                self.research_cancel.shutdown = True
                 self.research_cancel.set()
             if self.maintenance_cancel is not None:
                 self.maintenance_cancel.set()
+            if getattr(self, '_settings_cancel', None) is not None:
+                self._settings_cancel.set()
             if self._close_started is None:
                 self._close_started = time.monotonic()
                 self.mail_cancel.set()

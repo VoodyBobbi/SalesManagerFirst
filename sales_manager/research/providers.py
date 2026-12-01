@@ -14,7 +14,7 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit
 import httpx
 
 from .normalization import COUNTRY_CODES, COUNTRY_QIDS, osm_filters
-from .geography import REGIONS
+from .geography import COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, REGIONS, canonical_countries
 from .safe_http import USER_AGENT, FetchError
 from .statistics import STATISTICS_SOURCES
 
@@ -23,6 +23,7 @@ KEYED_PROVIDERS = {'tavily': 'Tavily', 'serper': 'Serper', 'exa': 'Exa',
 KEYLESS_PROVIDERS = {'overpass': 'OpenStreetMap / Overpass', 'gdelt': 'GDELT',
                      'wikidata': 'Wikidata', 'mediawiki': 'Wikipedia / MediaWiki', 'rss': 'RSS',
                      'catalog': 'Публичные каталоги', 'procurement': 'Публикации закупок',
+                     'ted': 'TED — закупки ЕС',
                      'comtrade': 'UN Comtrade — импорт товаров'}
 NO_SOURCES_MESSAGE = ('Нет доступных источников поиска. Включите хотя бы один открытый источник в настройках')
 OVERPASS_URL = 'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
@@ -206,7 +207,7 @@ class ExaProvider:
         data = self.request('POST', 'https://api.exa.ai/search',
                             headers={'x-api-key': self.key},
                             json={'query': query, 'type': 'lite', 'numResults': min(limit, 10),
-                                  'userLocation': COUNTRY_CODES.get(country, 'RU'),
+                                  **({'userLocation': COUNTRY_CODES[country]} if country in COUNTRY_CODES else {}),
                                   'contents': {'text': {'maxCharacters': 5000}}})
         return [SearchResult(r['url'], r.get('title', ''), r.get('text', '')[:5000], country,
                              r.get('publishedDate', ''), {'provider': self.name})
@@ -275,7 +276,8 @@ class GDELTProvider:
              'оптический гироскоп': '"optical gyroscope" OR "optical gyroscopes"',
              'волоконно-оптический гироскоп': '"fiber optic gyroscope" OR "fiber optic gyroscopes"'}
     GOODS_ALIASES = {'криостаты': 'криостат', 'гироскопы': 'гироскоп'}
-    MARKET_NAMES = {name: f'{region.english} OR {region.demonym}' for name, region in REGIONS.items()}
+    MARKET_NAMES = {name: f'"{english}"' for name, english in COUNTRY_ENGLISH.items()}
+    MARKET_NAMES.update({name: f'{region.english} OR {region.demonym}' for name, region in REGIONS.items()})
 
     def __init__(self, request=json_http):
         self.request = request
@@ -335,40 +337,108 @@ def overpass_elements(data):
 class OverpassProvider:
     name = 'overpass'
 
-    def __init__(self, request=json_http, *, retry_at=None):
+    def __init__(self, request=json_http, *, retry_at=None, use_get=False):
         self.request = request
         self._retry_at = {} if retry_at is None else retry_at
+        self.use_get = use_get
+        self._centres = {}
 
     def search(self, query, country, limit=10):
+        return self.discover(query, country, limit=limit)
+
+    def discover(self, query, country, limit=10, *, channel='primary'):
+        from .normalization import clean_text
         filters = osm_filters(query)
-        if not filters:
-            return []
         code = COUNTRY_CODES.get(country)
         if not code:
             return []
-        choices = ''.join(f'nwr["{k}"="{v}"]["name"](area.a);' for k, v in filters)
-        statement = (f'[out:json][timeout:20][maxsize:134217728];'
-                     f'area["ISO3166-1"="{code}"]["admin_level"="2"]->.a;'
-                     f'({choices});out tags {min(limit, 30)};')
+        # Map roles are language-neutral. When no exact tag is available,
+        # search descriptions and names of mapped businesses for the item.
+        text = clean_text(query)
+        terms = [word for word in re.findall(r'[^\W\d_]+', text)
+                 if len(word) >= 3 and word not in {'для', 'the', 'and', 'with', 'industrial', 'оборудование'}]
+        fields = ('name', 'description', 'product')
+        if channel in ('related', 'wholesale'):
+            if channel == 'related':
+                filters = filters[1:]
+                keys = ('craft', 'industrial')
+            else:
+                filters = []
+                keys = ('office', 'wholesale', 'industrial')
+        else:
+            filters = filters[:1]
+            keys = ('shop', 'craft', 'industrial')
+        if filters:
+            choices = [f'["{key}"="{value}"]["name"]' for key, value in filters]
+        elif terms:
+            term = terms[-1] if len(terms[-1]) >= 4 else terms[0]
+            term = term.removesuffix('s') if term.isascii() and len(term) > 4 else term
+            if re.search(r'[а-я]', term) and len(term) > 4:
+                term = term[:-1]
+            pattern = json.dumps(term, ensure_ascii=False)
+            choices = [f'["{key}"]["{field}"~{pattern},i]["name"]'
+                       for key in keys for field in fields[:2]]
+            choices.append(f'["product"~{pattern},i]["name"]')
+        else:
+            return []
+        area = f'area["ISO3166-1"="{code}"]["admin_level"="2"]->.a;'
+        if self.use_get and channel != 'national':
+            if code not in self._centres:
+                query = f'[out:json][timeout:6];rel["ISO3166-1"="{code}"]["admin_level"="2"];node(r:"admin_centre");out 2;'
+                try:
+                    elements = self._elements(query, mirrors=1)
+                except TransientProviderError:
+                    elements = []
+                self._centres[code] = next(((row['lat'], row['lon'], row.get('tags', {}).get('name', ''))
+                                            for row in elements if isinstance(row.get('lat'), (int, float))
+                                            and isinstance(row.get('lon'), (int, float))), None)
+            if centre := self._centres[code]:
+                lat, lon, city = centre
+                margin = .10 if channel == 'primary' else .17
+                west_east = margin / max(.3, math.cos(math.radians(lat)))
+                bounds = f'{lat-margin:.3f},{lon-west_east:.3f},{lat+margin:.3f},{lon+west_east:.3f}'
+                body = ''.join(f'node({bounds}){choice};' for choice in choices)
+                return self._run_statement(f'[out:json][timeout:6];({body});out tags {min(limit, 30)};',
+                                           country, city=city, mirrors=2)
+        body = ''.join(f'node{choice}(area.a);' for choice in choices)
+        return self._run_statement(f'[out:json][timeout:7];{area}({body});out tags {min(limit, 30)};',
+                                   country, mirrors=2 if self.use_get else None)
+
+    def probe(self):
+        return self._run_statement('[out:json][timeout:8];node(55.750,37.610,55.752,37.612)[shop];out tags 3;',
+                                   'Россия', mirrors=1)
+
+    def _elements(self, statement, mirrors=None):
         error = None
-        for endpoint in OVERPASS_ENDPOINTS:
+        available = [endpoint for endpoint in OVERPASS_ENDPOINTS if self._retry_at.get(endpoint, 0) <= time.monotonic()]
+        for endpoint in available[:mirrors]:
             if self._retry_at.get(endpoint, 0) > time.monotonic():
                 continue
             try:
-                data = self.request('POST', endpoint, data={'data': statement})
-                elements = overpass_elements(data)
-                break
+                if self.use_get:
+                    data = self.request('GET', endpoint, params={'data': statement})
+                else:
+                    data = self.request('POST', endpoint, data={'data': statement})
+                return overpass_elements(data)
             except ProviderError as exc:
                 error = exc
-                self._retry_at[endpoint] = time.monotonic() + max(2, exc.retry_after)
+                delay = min(4, exc.retry_after) if self.use_get and isinstance(exc, TransientProviderError) and not isinstance(exc, RateLimitError) else exc.retry_after
+                self._retry_at[endpoint] = time.monotonic() + max(2, delay)
         else:
             if error is not None:
                 raise error
             raise RateLimitError('Зеркала Overpass временно недоступны.')
+
+    def _run_statement(self, statement, country, *, city='', mirrors=None):
+        elements = self._elements(statement, mirrors)
         results = []
         for row in elements:
             tags = row.get('tags', {})
-            if not tags.get('name'):
+            if not tags.get('name') or row.get('type') not in ('node', 'way', 'relation') or not isinstance(row.get('id'), int):
+                continue
+            if tags.get('disused') == 'yes' or tags.get('opening_hours') == 'closed':
+                continue
+            if tags.get('addr:country') and tags['addr:country'].upper() != COUNTRY_CODES.get(country):
                 continue
             source_url = f'https://www.openstreetmap.org/{row["type"]}/{row["id"]}'
             website = tags.get('contact:website') or tags.get('website') or ''
@@ -378,9 +448,9 @@ class OverpassProvider:
             phones = [tags[k] for k in ('contact:phone', 'phone') if tags.get(k)]
             tag_text = '; '.join(f'{k}: {v}' for k, v in tags.items())
             results.append(SearchResult(website or source_url, tags['name'], tag_text[:8000], country,
-                                       metadata={'provider': self.name, 'source_url': source_url,
+                                metadata={'provider': self.name, 'source_url': source_url,
                                                  'tags': tags, 'emails': emails, 'phones': phones,
-                                                 'website': website, 'segment_verified': True}))
+                                                 'website': website, 'segment_verified': True, 'mapped_city': city}))
         return results
 
 class WikidataProvider:
@@ -392,12 +462,14 @@ class WikidataProvider:
     def search(self, query, country, limit=10):
         qid = COUNTRY_QIDS.get(country)
         term = re.sub(r'["{}:|]', ' ', query).strip()[:150]
-        if not qid or not term:
+        if not term:
             return []
+        language = COUNTRY_LANGUAGES.get(country, 'en')
+        geography = f'haswbstatement:P17={qid}' if qid else f'"{COUNTRY_NAMES.get(country, (country,))[-1]}"'
         # Search statements, then read the actual official-website/country claims.
         data = self.request('GET', 'https://www.wikidata.org/w/api.php',
                             params={'action': 'query', 'list': 'search', 'srnamespace': 0,
-                                    'srsearch': f'{term} haswbstatement:P17={qid} haswbstatement:P856',
+                                    'srsearch': f'{term} {geography} haswbstatement:P856',
                                     'srlimit': min(limit, 10), 'format': 'json'})
         if data.get('error'):
             raise ProviderError('Wikidata не выполнил поиск.')
@@ -406,7 +478,7 @@ class WikidataProvider:
             return []
         records = self.request('GET', 'https://www.wikidata.org/w/api.php',
                                params={'action': 'wbgetentities', 'ids': '|'.join(ids),
-                                       'props': 'labels|descriptions|claims', 'languages': 'ru|en', 'format': 'json'})
+                                       'props': 'labels|descriptions|claims', 'languages': '|'.join(dict.fromkeys([language, 'ru', 'en'])), 'format': 'json'})
         result = []
         if not isinstance(records.get('entities'), dict):
             raise InvalidResponseError('Wikidata вернула некорректные сведения об организациях.')
@@ -414,17 +486,17 @@ class WikidataProvider:
             claims = entity.get('claims', {})
             values = lambda prop: [x.get('mainsnak', {}).get('datavalue', {}).get('value') for x in claims.get(prop, []) if x.get('rank') != 'deprecated']
             countries = values('P17')
-            if not any(isinstance(c, dict) and c.get('id') == qid for c in countries):
+            if qid and not any(isinstance(c, dict) and c.get('id') == qid for c in countries):
                 continue
             sites = [x for x in values('P856') if isinstance(x, str) and x.startswith(('http://', 'https://'))]
             if not sites:
                 continue
             labels, descs = entity.get('labels', {}), entity.get('descriptions', {})
-            label = (labels.get('ru') or labels.get('en') or {}).get('value', entity['id'])
-            description = (descs.get('ru') or descs.get('en') or {}).get('value', '')
+            label = (labels.get(language) or labels.get('ru') or labels.get('en') or {}).get('value', entity['id'])
+            description = (descs.get(language) or descs.get('ru') or descs.get('en') or {}).get('value', '')
             result.append(SearchResult(sites[0], label, description, country, metadata={
                 'provider': self.name, 'source_url': 'https://www.wikidata.org/wiki/' + entity['id'],
-                'website': sites[0], 'entity_id': entity['id']}))
+                'website': sites[0], 'entity_id': entity['id'], 'country_verified': bool(qid)}))
         return result
 
 
@@ -456,7 +528,8 @@ class SerperProvider:
             raise MissingKeyError('Добавьте API-ключ Serper в настройках.')
         data = self.request('POST', 'https://google.serper.dev/search',
             headers={'X-API-KEY': self.key}, json={'q': query,
-                'gl': COUNTRY_CODES.get(country, 'RU').lower(), 'hl': 'ru', 'num': max(1, min(limit, 10))})
+                **({'gl': COUNTRY_CODES[country].lower(), 'hl': COUNTRY_LANGUAGES[country]}
+                   if country in COUNTRY_CODES else {}), 'num': max(1, min(limit, 10))})
         return [SearchResult(r['link'], r.get('title', ''), str(r.get('snippet', ''))[:5000], country,
                              r.get('date', ''), {'provider': self.name})
                 for r in rows(data, 'organic') if isinstance(r, dict) and r.get('link')]
@@ -486,11 +559,16 @@ class MediaWikiProvider:
 
     def search(self, query, country, limit=10):
         # Batch extracts and links; no article HTML scraping, no Wikidata inference.
-        data = self.request('GET', 'https://ru.wikipedia.org/w/api.php', params={
+        language = COUNTRY_LANGUAGES.get(country, 'ru')
+        if not re.fullmatch('[a-z]{2,3}', language):
+            language = 'en'
+        data = self.request('GET', f'https://{language}.wikipedia.org/w/api.php', params={
             'action': 'query', 'generator': 'search', 'gsrsearch': query,
             'gsrnamespace': 0, 'gsrlimit': max(1, min(limit, 10)),
             'prop': 'extracts|info|extlinks', 'exintro': 1, 'explaintext': 1,
             'exchars': 3000, 'inprop': 'url', 'ellimit': 30, 'format': 'json', 'maxlag': 5})
+        if 'batchcomplete' not in data and 'query' not in data:
+            raise InvalidResponseError('Wikipedia вернула неполный ответ.')
         pages = data.get('query', {}).get('pages', {})
         if not isinstance(pages, dict):
             raise InvalidResponseError('Wikipedia вернула некорректные страницы.')
@@ -793,7 +871,8 @@ class RSSProvider:
             if category == label or (len(category) >= 5 and category in label):
                 wanted.update(products)
         normalized_wanted = {normalize_product(product) for product in wanted}
-        words = [w[:max(4, len(w)-2)] for w in re.findall(r'[а-яёa-z]{4,}', query.casefold())
+        words = [w[:max(4, len(w)-2)] if re.fullmatch(r'[а-яё]+', w) else w
+                 for w in re.findall(r'[^\W\d_]+', query.casefold()) if len(w) >= 2
                  if w not in ('россия', 'контакты', 'компании', 'официальный', 'спрос', 'рынок', 'новости', 'отчет', 'сайт')]
         output = []
         for item in self.discover(country, limit=None):
@@ -884,6 +963,62 @@ class ComtradeProvider:
                         'official_statistics': True, 'measurements': measurements,
                         'classification': row.get('classificationCode', 'HS'), 'commodity_code': code}))
         return output[:limit]
+
+
+class TEDProvider:
+    """Public EU procurement notices, queried by buyer country and title."""
+    name = 'ted'
+    COUNTRIES = dict(zip(
+        'AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE'.split(),
+        'AUT BEL BGR HRV CYP CZE DNK EST FIN FRA DEU GRC HUN IRL ITA LVA LTU LUX MLT NLD POL PRT ROU SVK SVN ESP SWE'.split(),
+        strict=True))
+
+    def __init__(self, request=json_http):
+        self.request = request
+
+    @staticmethod
+    def _texts(value):
+        if isinstance(value, str):
+            return [value.strip()] if value.strip() else []
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, list):
+            return [text for item in value for text in TEDProvider._texts(item)]
+        return []
+
+    def search(self, query, country, limit=10):
+        from .normalization import matches_product
+        selected = canonical_countries((country,))
+        if not selected:
+            return []
+        country = selected[0]
+        code = self.COUNTRIES.get(COUNTRY_CODES[country])
+        term = ' '.join(re.findall(r'[^\W_]+', query))[:150]
+        if not code or not term:
+            return []
+        data = self.request('POST', 'https://api.ted.europa.eu/v3/notices/search', json={
+            'query': f'buyer-country = {code} AND notice-title ~ "{term}"',
+            'fields': ['publication-number', 'notice-title', 'buyer-name', 'buyer-country', 'buyer-internet-address'],
+            'scope': 'ACTIVE', 'limit': max(1, min(limit, 10)), 'page': 1,
+        })
+        results = []
+        for item in rows(data, 'notices'):
+            if not isinstance(item, dict) or set(self._texts(item.get('buyer-country'))) != {code}:
+                continue
+            number = item.get('publication-number')
+            if not isinstance(number, str) or not re.fullmatch(r'\d{1,8}-\d{4}', number):
+                continue
+            title = next((title for title in self._texts(item.get('notice-title'))
+                          if matches_product(query, title) or matches_product(term, title)), '')
+            names = list(dict.fromkeys(self._texts(item.get('buyer-name'))))
+            if not title or len(names) != 1:
+                continue
+            links = [url for url in self._texts(item.get('buyer-internet-address'))
+                     if url.startswith(('http://', 'https://'))]
+            results.append(SearchResult(f'https://ted.europa.eu/en/notice/-/detail/{number}',
+                title, country=country, metadata={'provider': self.name, 'buyer_name': names[0],
+                                                 'discovery_urls': links[:1]}))
+        return results
 
 
 class PublicPagesProvider:

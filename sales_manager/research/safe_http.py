@@ -5,6 +5,7 @@ hostname. This avoids the DNS validation/connection rebinding race.
 """
 import http.client
 import codecs
+import hashlib
 import ipaddress
 import json
 import math
@@ -21,6 +22,8 @@ from email.message import Message
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+
+from sales_manager.core.diagnostics import log_transport
 
 _PRODUCT_TOKEN = 'SalesManagerFirst'
 USER_AGENT = f'{_PRODUCT_TOKEN}/1.0 (public business research; robots respected)'
@@ -386,18 +389,26 @@ class SafeFetcher:
         parsed = urlsplit(validate_url(url))
         port = parsed.port or (443 if parsed.scheme == 'https' else 80)
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
-        addresses = _bounded_dns(parsed.hostname, port, deadline, self._check_cancel)
+        started = time.monotonic()
+        request_id = hashlib.sha256(url.encode()).hexdigest()[:16]
         request = _PinnedRequest(deadline)
         try:
-            return _bounded_call(
+            addresses = _bounded_dns(parsed.hostname, port, deadline, self._check_cancel)
+            result = _bounded_call(
                 _HTTP_SLOTS, 'market-http',
                 lambda: self._read_response(parsed, port, addresses, request, limit, truncate),
                 deadline, self._check_cancel,
                 TransientFetchError('Загрузка сайтов временно занята; повторите позже.'),
                 (TransientFetchError if self.market_policy else FetchError)('Превышено время загрузки.'),
             )
+        except RuntimeError as exc:
+            log_transport('public_web', 'GET', started, error=exc, request_id=request_id)
+            raise
         finally:
             request.stop()
+        log_transport('public_web', 'GET', started, status=result[0], bytes_count=len(result[2]),
+                      request_id=request_id)
+        return result
 
     def _read_response(self, parsed, port, addresses, request, limit, truncate):
         error = None

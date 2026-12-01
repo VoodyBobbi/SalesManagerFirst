@@ -42,12 +42,12 @@ def test_cached_response_replayed_after_crash_before_task_commit(research, monke
     provider = Mock(search=Mock(return_value=[SearchResult('https://report.example/', 'Рынок кофе')]))
     enqueue = research._enqueue
     crashed = False
-    def crash(run_id, payload):
+    def crash(run_id, payload, **options):
         nonlocal crashed
         if payload['phase'] == 'market_page' and not crashed:
             crashed = True
             raise RuntimeError('Simulated crash before enqueue')
-        return enqueue(run_id, payload)
+        return enqueue(run_id, payload, **options)
     monkeypatch.setattr(research, '_enqueue', crash)
     with pytest.raises(RuntimeError):
         research._run('market', None, ['Россия'], [query('gdelt')], {'gdelt': provider}, lambda _: None, None)

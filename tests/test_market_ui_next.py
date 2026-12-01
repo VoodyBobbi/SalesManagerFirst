@@ -36,6 +36,47 @@ def test_market_has_no_import_button_and_keeps_three_tabs(window):
     assert [window.tabs.tabText(i) for i in range(3)] == ['Рынок', 'Компании', 'Настройки']
 
 
+def test_changing_country_set_clears_and_ignores_an_inflight_market_result(window, monkeypatch, qtbot):
+    window.countries = ['Россия', 'Казахстан']
+    window.refresh_market()
+    qtbot.waitUntil(lambda: not window.workers)
+    entered = threading.Event()
+    released = threading.Event()
+    saved_market(window, monkeypatch, count=1)
+    window.countries = ['Россия', 'Казахстан']
+    previous = app.market_ranking(window.store, window.countries)
+    window._show_market(previous)
+    window._market_loaded_countries = tuple(window.countries)
+
+    def research(countries, emit, cancel):
+        entered.set()
+        assert released.wait(3)
+        assert cancel.is_set()
+        return {'status': 'complete', 'ranking': previous}
+
+    class CountrySelection:
+        def __init__(self, *args):
+            pass
+
+        def exec(self):
+            return True
+
+        def selected(self):
+            return ['Россия']
+
+    monkeypatch.setattr(window.research, 'research_market', research, raising=False)
+    monkeypatch.setattr(app, 'CountriesDialog', CountrySelection)
+    monkeypatch.setattr(app, 'market_ranking', lambda *args, **kwargs: {**previous, 'rows': []})
+    window.start_research('market')
+    qtbot.waitUntil(entered.is_set)
+    window.choose_countries()
+    assert window.market_table.rowCount() == 0
+    released.set()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert window.market_table.rowCount() == 0
+    assert window.store.one("SELECT COUNT(*) n FROM job_runs WHERE kind='market'")['n'] == 1
+
+
 def test_bottom_status_bar_stays_hidden_and_legacy_progress_bar_is_removed(window, qtbot):
     window.statusBar().showMessage('Телефон скопирован.')
     qtbot.waitUntil(lambda: window.action_notice.text() == 'Телефон скопирован.')
@@ -123,7 +164,7 @@ def test_keyed_provider_controls_match_billing_policy(window, name):
     if name in ('serper', 'exa', 'jina'):
         assert not window.source_checks[name].isEnabled()
         assert window.source_keys[name].isReadOnly()
-        assert 'не подтверждает бесплатный режим' in window.source_status[name].text()
+        assert window.source_status[name].text() == 'Неактивен'
     else:
         assert window.source_checks[name].isEnabled()
         assert 'бесплатного' in window.source_checks[name].toolTip()

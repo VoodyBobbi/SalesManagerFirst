@@ -47,6 +47,8 @@ def apply_settings(store, secrets, settings, credentials, mail_values=None, mail
         # Do not invoke Store.execute/set_setting inside the transaction:
         # those methods independently commit each statement.
         with store.db as connection:
+            if 'tavily_key' in changed:
+                connection.execute("DELETE FROM settings WHERE key IN ('search.tavily_status','search.tavily_free_access')")
             for key, value in settings.items():
                 connection.execute(
                     'INSERT INTO settings(key,value) VALUES(?,?) '

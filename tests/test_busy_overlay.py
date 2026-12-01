@@ -102,9 +102,9 @@ def test_configured_sources_in_cooldown_reach_scheduler_and_exhausted_summary(wi
     assert window.busy_overlay.isHidden()
 
 
-def test_interrupted_run_does_not_recover_without_user_action(window, monkeypatch, qtbot):
-    run_id = window.store.execute('INSERT INTO job_runs(kind,status,countries,created_at,updated_at) VALUES(?,?,?,?,?)',
-                                  ('market', 'interrupted', json.dumps(['Россия'], ensure_ascii=False), now(), now()))
+def test_explicitly_cancelled_run_does_not_recover(window, monkeypatch, qtbot):
+    run_id = window.store.execute('INSERT INTO job_runs(kind,status,countries,created_at,updated_at,reason) VALUES(?,?,?,?,?,?)',
+                                  ('market', 'interrupted', json.dumps(['Россия'], ensure_ascii=False), now(), now(), 'user'))
     window.store.execute('INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,?)', (run_id, 'unfinished', '{}', 'pending'))
     calls = []
     def recover(saved_id, countries, emit, cancel):

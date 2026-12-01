@@ -17,6 +17,7 @@ import httpx
 import truststore
 
 from sales_manager.core.contacts import LOCAL_PART
+from sales_manager.core.diagnostics import log_transport
 from sales_manager.storage import now
 from sales_manager.core.offer_fields import MAX_SUBJECT_LENGTH
 
@@ -536,6 +537,18 @@ class AIService:
                 abandoned = True
 
     def _send(self, method, url, **kwargs):
+        started = time.monotonic()
+        path = urlsplit(url).path
+        operation = path.rsplit('/', 1)[-1]
+        try:
+            response = self._send_with_tls_retry(method, url, **kwargs)
+        except (RuntimeError, httpx.RequestError) as exc:
+            log_transport('gigachat', operation, started, error=exc)
+            raise
+        log_transport('gigachat', operation, started, status=response.status_code)
+        return response
+
+    def _send_with_tls_retry(self, method, url, **kwargs):
         try:
             return self._send_once(method, url, **kwargs)
         except httpx.ConnectError as exc:
@@ -634,22 +647,33 @@ class AIService:
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError('GigaChat: некорректный ответ авторизации. Повторите позже.') from exc
 
-    def test(self, expected_generation=None):
+    def test(self, expected_generation=None, *, cancel=None, persist=True):
+        def checkpoint():
+            if cancel and cancel.is_set():
+                raise RuntimeError('Проверка GigaChat отменена.')
         with self._lock:
+            checkpoint()
             generation = self.store.get_setting('ai.connection_generation', '')
             if expected_generation is not None and generation != expected_generation:
                 return 'Результат прежнего подключения пропущен.'
-            data = self._request('GET', '/models')
+            with self.market_transport(checkpoint, time.monotonic() + 20):
+                data = self._request('GET', '/models')
+                checkpoint()
+                balance = self._request('GET', '/balance')
             entries = data.get('data')
             models = [item['id'] for item in entries if isinstance(item, dict) and isinstance(item.get('id'), str) and item['id'].strip()] if isinstance(entries, list) else []
             if not models:
                 raise RuntimeError('GigaChat не вернул список моделей.')
-            balance = self._request('GET', '/balance')
+            checkpoint()
+            message = 'Подключено' if balance.get('status') != 'unavailable' else 'Подключено. Баланс по API недоступен.'
+            if not persist:
+                return {'models': models, 'balance': balance, 'checked_at': now(), 'message': message}
             # Serialize the generation check and writes with settings saves.
             # An older response must never update a replacement connection,
             # including an A -> B -> A change while a request is in flight.
             with self.store.db as db:
                 db.execute('BEGIN IMMEDIATE')
+                checkpoint()
                 row = db.execute("SELECT value FROM settings WHERE key='ai.connection_generation'").fetchone()
                 current_generation = json.loads(row['value']) if row else ''
                 if generation != current_generation:
@@ -662,7 +686,7 @@ class AIService:
                 for key, value in settings.items():
                     db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                                (key, json.dumps(value, ensure_ascii=False)))
-            return 'Подключено' if balance.get('status') != 'unavailable' else 'Подключено. Баланс по API недоступен.'
+            return message
 
     def _card(self, product_id, company_id, require_fit=True):
         product = self.store.one('SELECT * FROM products WHERE id=?', (product_id,))

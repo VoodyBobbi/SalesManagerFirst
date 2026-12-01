@@ -85,7 +85,7 @@ class BusyOverlay(QWidget):
         self.cancel_button.setVisible(cancel is not None)
         self.cancel_button.setEnabled(cancel is not None)
         self.cancel_button.setText('Отменить')
-        self.cancel_button.setToolTip('Остановить текущий поиск и сохранить уже найденные результаты.')
+        self.cancel_button.setToolTip('Остановить текущую операцию.')
         self.recenter()
         self.spinner.timer.start()
         self.show()
