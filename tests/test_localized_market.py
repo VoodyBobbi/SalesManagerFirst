@@ -1,0 +1,60 @@
+from sales_manager.research.localized_market import localized_claims
+
+NAMES = {'Германия': ('Germany', 'Deutschland'), 'Франция': ('France',), 'Испания': ('Spain', 'España')}
+
+
+def test_exact_multilingual_sales_claims():
+    texts = [
+        ('In Deutschland stiegen die Verkäufe von Fahrrädern 2026 um 15 %.', 'Германия', 15),
+        ('En France, les ventes de vélos ont augmenté de 12,5 % en 2026.', 'Франция', 12.5),
+        ('En España, las ventas de bicicletas aumentaron un 20 % en 2026.', 'Испания', 20),
+    ]
+    for text, country, amount in texts:
+        (product, item), = localized_claims(text, NAMES)
+        assert product == 'велосипед'
+        assert item == dict(metric='sales_growth', value=amount, unit='percent', period='2026',
+                            country=country, published_at='', excerpt=text, measured=True)
+
+
+def test_forecasts_exports_missing_geography_and_other_metrics_do_not_qualify():
+    for text in (
+        'In Deutschland werden die Verkäufe von Fahrrädern 2026 um 15 % steigen.',
+        'En France, les ventes de vélos ont augmenté de 12,5 % en 2026 à l’exportation.',
+        'En España, la cuota de mercado de bicicletas aumentó un 20 % en 2026.',
+        'En España, las ventas de bicicletas aumentaron un 20 %.',
+        'En un país, las ventas de bicicletas aumentaron un 20 % en 2026.',
+        'En España, las ventas de bicicletas aumentaron un 20 % en 2026?',
+    ):
+        assert not list(localized_claims(text, NAMES))
+
+
+def test_localized_claim_passes_actual_market_parser():
+    from sales_manager.research.market import extract_observations
+    text = 'In Deutschland stiegen die Verkäufe von Fahrrädern 2026 um 15 %.'
+    facts = extract_observations('велосипед', text, published_at='2026-11-30')
+    assert any(item['metric'] == 'sales_growth' and item['value'] == 15 and
+               item['country'] == 'Германия' for item in facts)
+
+
+def test_additional_language_queries_and_claims():
+    from sales_manager.research.localized_market import local_product_name
+    from sales_manager.research.geography import COUNTRY_NAMES, canonical_countries
+    assert local_product_name('мука', 'de') == 'Mehl'
+    assert local_product_name('велосипед', 'nl') == 'fiets'
+    assert local_product_name('пшеничная мука', 'de') == ''
+    assert local_product_name('неизвестный товар', 'fr') == ''
+    for text, iso in (
+        ('In Germany, sales of bicycles increased by 15 % in 2026.', 'DE'),
+        ('In Nederland, de verkoop van fietsen steeg met 15 % in 2026.', 'NL'),
+        ('In Italia, le vendite di biciclette sono aumentate del 15 % nel 2026.', 'IT'),
+        ('Em Portugal, as vendas de bicicletas aumentaram em 15 % em 2026.', 'PT'),
+    ):
+        (product, fact), = localized_claims(text, COUNTRY_NAMES)
+        assert product == 'велосипед' and fact['country'] == canonical_countries([iso])[0]
+        assert fact['value'] == 15 and fact['excerpt'] == text
+    assert not list(localized_claims('In Germany, sales of bicycle parts increased by 15 % in 2026.', COUNTRY_NAMES))
+    assert not list(localized_claims('In Germany, sales of bicycles will increase by 15 % in 2026.', COUNTRY_NAMES))
+
+
+def test_claim_does_not_borrow_product_from_another_language():
+    assert not list(localized_claims('In Germany, sales of Tee increased by 15 % in 2026.', NAMES))
