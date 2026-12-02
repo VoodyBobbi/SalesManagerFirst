@@ -278,7 +278,7 @@ def test_full_region_does_not_suppress_followups_for_another_market(market, monk
     assert not research._market_followups(run_id, countries, {'tavily': object(), 'gdelt': object()}, set())
 
 
-def test_combined_top_ten_keeps_evidence_from_other_selected_markets(market, monkeypatch):
+def test_combined_top_ten_does_not_replace_higher_scores_for_country_coverage(market, monkeypatch):
     from sales_manager.research import market as market_module
 
     store, _research = market
@@ -302,9 +302,9 @@ def test_combined_top_ten_keeps_evidence_from_other_selected_markets(market, mon
     alone = market_module.market_ranking(store, countries[:1], as_of=stamp)['rows']
     together = market_module.market_ranking(store, countries, as_of=stamp)['rows']
     assert len(alone) == len(together) == 10
-    assert {market['country'] for row in together for market in row['index_inputs']} == set(countries)
-    assert [row['name'] for row in together[:8]] == [row['name'] for row in alone[:8]]
-    assert [row['demand_percent'] for row in together[:8]] == [row['demand_percent'] for row in alone[:8]]
+    assert [row['name'] for row in together] == [row['name'] for row in alone]
+    assert [row['demand_percent'] for row in together] == [row['demand_percent'] for row in alone]
+    assert {market['country'] for row in together for market in row['index_inputs']} == {countries[0]}
 
 
 def test_next_market_search_retries_previously_deferred_publication(market, monkeypatch):

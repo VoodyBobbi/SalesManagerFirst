@@ -116,7 +116,7 @@ def test_old_automatic_fit_is_reviewed_without_losing_history(tmp_path):
         store.close()
 
 
-def test_manual_resume_uses_persisted_run_after_reopen(tmp_path):
+def test_manual_cancellation_is_not_resumed_after_reopen(tmp_path):
     db = tmp_path / 'manual.sqlite3'
     store = Store(db)
     secrets = Mock(get=Mock(return_value=''))
@@ -131,11 +131,14 @@ def test_manual_resume_uses_persisted_run_after_reopen(tmp_path):
     try:
         service = ResearchService(store, secrets)
         service._company = Mock()
-        result = service.resume_companies(first['run_id'], product['id'], ['Россия'])
-        assert result['run_id'] == first['run_id']
+        with pytest.raises(ValueError, match='Сохранённое исследование'):
+            service.resume_companies(first['run_id'], product['id'], ['Россия'])
+        assert not service._company.called
+        result = service.find_companies(product['id'], ['Россия'], manual_url='https://buyer.example/')
+        assert result['run_id'] != first['run_id']
         assert result['status'] == 'complete'
         assert service._company.call_count == 1
-        assert store.one('SELECT COUNT(*) AS n FROM job_runs')['n'] == 1
-        assert json.loads(store.one('SELECT payload FROM job_queue')['payload'])['manual'] is True
+        assert store.one('SELECT COUNT(*) AS n FROM job_runs')['n'] == 2
+        assert json.loads(store.one('SELECT payload FROM job_queue WHERE run_id=?', (result['run_id'],))['payload'])['manual'] is True
     finally:
         store.close()

@@ -290,7 +290,7 @@ def test_manual_research_does_not_switch_to_old_startup_context(window, monkeypa
     qtbot.waitUntil(lambda: not window.workers)
     window.recover_research()
     qtbot.waitUntil(lambda: not window.workers)
-    assert calls == ['manual', ('old', ['Беларусь'])]
+    assert calls == ['manual']
     assert window.countries == ['Россия']
     assert not window.recovery_timer.isActive()
 
@@ -308,6 +308,9 @@ def test_startup_recovery_obeys_ready_at_in_saved_context(window, monkeypatch, q
         window.store.execute("UPDATE job_runs SET status='complete' WHERE id=?", (run_id,))
         return {'status': 'complete'}
     monkeypatch.setattr(window.research, 'resume_market', resume, raising=False)
+    window.countries = ['Беларусь']
+    window._market_started_scope = tuple(window.countries)
+    window._market_run_id = old
     window.recover_research()
     assert calls == []
     assert window.recovery_timer.isActive()

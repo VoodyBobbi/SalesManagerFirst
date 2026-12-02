@@ -109,6 +109,7 @@ def test_import_statistics_dialog_is_separate_and_shows_period(window, monkeypat
             captured['shown'] = True
     monkeypatch.setattr(app, 'SourcesDialog', Dialog)
     window.countries = ['Россия']
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: not window.workers)
     assert window.market_rows == []
@@ -257,6 +258,7 @@ def test_add_company_accepts_new_url_while_another_manual_run_is_saved(window, m
 def test_market_selection_opens_branch_without_search(window, qtbot, monkeypatch):
     product = window.store.ensure_product('Картон')
     monkeypatch.setattr(app, 'market_ranking', lambda *args: {'rows': [dict(id=product['id'], name='Картон', basis='Продажи: 100 шт. · 2026-11 · Россия', count=2, source_ids=[1, 2])], 'preliminary': False})
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: window.market_table.rowCount() == 1)
     calls = []
@@ -272,6 +274,7 @@ def test_market_selection_opens_branch_without_search(window, qtbot, monkeypatch
 def test_market_demand_shows_only_percent_or_dash(window, monkeypatch, qtbot):
     rows = [dict(id=i, name=str(i), basis='факт', demand_percent=value) for i, value in enumerate((0, 50, 100, None), 1)]
     monkeypatch.setattr(app, 'market_ranking', lambda *args: {'rows': rows, 'preliminary': True})
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: window.market_table.rowCount() == 4)
     cells = [window.market_table.item(i, 1) for i in range(4)]
@@ -283,6 +286,7 @@ def test_demand_percentage_keeps_metric_details_separate(window, monkeypatch, qt
     rows = [dict(id=i, name=str(i), basis='факт', percent_basis='Рост продаж · Россия · 2026', demand_percent=value)
             for i, value in enumerate((15.3, 155), 1)]
     monkeypatch.setattr(app, 'market_ranking', lambda *args: {'rows': rows, 'preliminary': True})
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: window.market_table.rowCount() == 2)
     assert [window.market_table.item(i, 1).text() for i in (0, 1)] == ['15,3%', '155%']
@@ -304,6 +308,7 @@ def test_market_sources_button_opens_its_product_without_selecting_another(windo
         def exec(self):
             return 0
     monkeypatch.setattr(app, 'SourcesDialog', SourcePreview)
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: window.market_table.rowCount() == 1)
     assert [window.market_table.horizontalHeaderItem(i).text() for i in range(3)] == ['Товар', 'Спрос', 'Источники']
@@ -320,6 +325,7 @@ def test_market_sources_button_opens_its_product_without_selecting_another(windo
 def test_market_enter_opens_selected_branch_and_source_dialog_selects_real_fact(window, qtbot, monkeypatch):
     product = window.store.ensure_product('Кофе')
     monkeypatch.setattr(app, 'market_ranking', lambda *args: {'rows': [dict(id=product['id'], name='Кофе', basis='Продажи: 100 шт. · 2026-11 · Россия', count=2)], 'preliminary': False})
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: not window.workers)
     window.market_table.setCurrentCell(0, 1)
@@ -378,6 +384,7 @@ def test_table_controls_fit_full_labels_inside_cells_at_minimum_window(window, q
     company(window.store, product['id'], name='Очень длинное название производственного предприятия', phone='+7 999 123-45-67')
     monkeypatch.setattr(app, 'market_ranking', lambda *args: {'rows': [dict(id=product['id'], name='Офисные кресла', basis='Продажи: 100 шт. · Россия', count=2)], 'preliminary': False})
     window.resize(1020, 680)
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: window.market_table.rowCount() == 1)
     app.QApplication.processEvents()
@@ -457,18 +464,22 @@ def test_recipient_selector_prioritizes_roles_persists_choice_and_sends_snapshot
 def test_paused_reason_survives_other_notices_and_window_restart(window, qtbot):
     import json
     message = 'Достигнут лимит 100 запросов. Найдено товаров: 2. Нажмите «Найти товары» для продолжения.'
-    window.store.execute('INSERT INTO job_runs(kind,status,countries,reason,message,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+    run_id = window.store.execute('INSERT INTO job_runs(kind,status,countries,reason,message,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
                          ('market','paused',json.dumps(window.countries,ensure_ascii=False),'limit',message,now(),now()))
+    window._market_started_scope = tuple(window.countries)
+    window._market_run_id = run_id
     window.update_resume_labels()
     assert window.market_research_notice.text().startswith('Работа прервана.')
     window.guide('Проверка другого подключения')
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     assert window.market_research_notice.text().startswith('Работа прервана.')
     other = app.Window(store=window.store,secrets=window.secrets)
     other.timer.stop(); other.startup_mail_timer.stop()
     qtbot.addWidget(other)
-    assert other.market_research_notice.text().startswith('Работа прервана.')
-    assert not other.market_research_notice.isHidden()
+    assert other.market_research_notice.text() == ''
+    assert other.market_research_notice.isHidden()
+    assert other.market_table.rowCount() == 0
     other.close()
 
 
@@ -532,6 +543,7 @@ def test_market_country_filter_and_stale_evidence(window, qtbot):
             window.store.execute('INSERT INTO market_observations(product_id,source_id,metric,value,unit,period,country,published_at,excerpt,measured,event_key,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                                  (product_id, source_id, item['metric'], item['value'], item['unit'], item['period'], item['country'], item['published_at'], item['excerpt'], int(item['measured']), item['event_key'], date))
     window.countries = ['Россия']
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: not window.workers)
     assert [row['name'] for row in window.market_rows] == ['Картон']
@@ -1000,6 +1012,7 @@ def test_market_publication_caption_does_not_claim_sales(window, qtbot):
         window.store.execute('INSERT INTO market_observations(product_id,source_id,metric,value,unit,period,country,published_at,excerpt,measured,event_key,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                              (product, source, item['metric'], item['value'], item['unit'], item['period'], item['country'], item['published_at'], item['excerpt'], int(item['measured']), item['event_key'], date))
     window.countries = ['Россия']
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: not window.workers)
     assert window.market_rows[0]['id'] == product

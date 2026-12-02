@@ -69,7 +69,7 @@ def test_parallel_provider_credits_follow_the_request_row(service):
 
 def test_keyless_default_is_real_adapters_no_ai(service):
     sources = service._providers()
-    assert set(KEYLESS_PROVIDERS) - {'catalog', 'procurement'} <= set(sources)
+    assert set(KEYLESS_PROVIDERS) <= set(sources)
     assert not {'tavily', 'serper', 'exa', 'jina'} & set(sources)
     assert service.search_mode() == 'Режим поиска: базовый — без API-ключей'
     product = service.store.ensure_product('кофе')
@@ -270,7 +270,7 @@ def test_web_quota_or_unavailable_falls_back_once(service, failure):
 def test_no_sources_does_not_create_empty_job(service):
     for name in list(KEYED_PROVIDERS) + list(KEYLESS_PROVIDERS):
         service.store.set_setting('search.' + name + '_enabled', False)
-    with pytest.raises(NoSourcesError, match='Включите хотя бы один'):
+    with pytest.raises(NoSourcesError, match='Нет доступных источников'):
         service.research_market(['Россия'])
     product = service.store.ensure_product('кофе')
     with pytest.raises(NoSourcesError):
@@ -406,9 +406,9 @@ def test_source_check_uses_actual_provider_not_cache(service):
     assert service._force_refresh is False
 
 
-def test_public_catalog_is_explicit_configured_source_and_checked(service):
+def test_public_catalog_has_automatic_seeds_and_retains_configured_hints(service):
     service.store.set_setting('search.catalog_enabled', True)
-    assert 'catalog' not in service._providers()
+    assert 'catalog' in service._providers()
     service.store.set_setting('search.catalog_urls', ['https://catalog.example/companies'])
     assert 'catalog' in service._providers()
     page = {'url': 'https://catalog.example/companies', 'title': 'Компании', 'text': 'Кофе',
@@ -419,9 +419,10 @@ def test_public_catalog_is_explicit_configured_source_and_checked(service):
 
 
 def test_source_status_distinguishes_disabled_unconfigured_and_empty(service):
+    service.store.set_setting('search.catalog_enabled', False)
     assert service.provider_status('catalog')['status'] == 'Отключён'
     service.store.set_setting('search.catalog_enabled', True)
-    assert service.provider_status('catalog')['status'] == 'Не настроен'
+    assert service.provider_status('catalog')['status'] == 'Не проверен'
     def responds(query, country, limit):
         service._take_request()
         return []
@@ -476,3 +477,19 @@ def test_sitemap_contact_discovered_in_first_company_pass_without_paid_search(se
 def test_rss_rfc_date_becomes_iso_for_staleness_check():
     xml = '<rss><channel><item><title>Спрос на кофе</title><link>https://real.example/</link><pubDate>Tue, 10 Nov 2026 10:00:00 GMT</pubDate></item></channel></rss>'
     assert parse_feed(xml, 'https://feed.example/')[0].published_at == '2026-11-10T10:00:00+00:00'
+
+
+def test_national_overpass_search_includes_building_ways_and_all_known_roles():
+    request = Mock(return_value={'elements': [{'type': 'way', 'id': 42,
+        'tags': {'name': 'Пекарня', 'craft': 'bakery'}}]})
+    result = OverpassProvider(request).discover('мука', 'Россия', channel='national')
+    statement = request.call_args.kwargs['data']['data']
+    assert 'nwr' in statement and '["craft"="bakery"]' in statement
+    assert '["shop"="bakery"]' in statement and 'area.a' in statement
+    assert result[0].metadata['source_url'] == 'https://www.openstreetmap.org/way/42'
+    from sales_manager.research.fit_rules import evaluate_fit
+    result[0].metadata['structured_source_id'] = 1
+    result[0].metadata['structured_text'] = result[0].snippet
+    fit = evaluate_fit('мука', [], result[0].metadata, 'Россия')
+    assert fit['status'] == 'FIT'
+    assert fit['profile']['activities'][0]['source_id'] == 1

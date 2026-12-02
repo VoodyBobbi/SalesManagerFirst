@@ -77,7 +77,7 @@ def apply_settings(store, secrets, settings, credentials, mail_values=None, mail
                 # and then raise, in which case it must also be rolled back.
                 touched.append(key)
                 secrets.set(key, value)
-    except Exception:
+    except Exception as original_error:
         failures = []
         for key in reversed(touched):
             try:
@@ -86,5 +86,5 @@ def apply_settings(store, secrets, settings, credentials, mail_values=None, mail
                 failures.append(key)
         if failures:
             raise RuntimeError('Не удалось полностью восстановить секреты после ошибки сохранения. '
-                               'Проверьте Windows Credential Manager.') from None
+                               'Проверьте Windows Credential Manager.') from original_error
         raise

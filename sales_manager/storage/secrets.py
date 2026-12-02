@@ -30,16 +30,44 @@ class Secrets:
         targets = [self.service] + [self.backend._compound_name(name, self.service)
                                    for name in self.credential_names]
         for target in targets:
-            record = self.backend._read_credential(target)
-            if (not record or record['UserName'] not in self.credential_names
-                    or record['Persist'] != win32cred.CRED_PERSIST_ENTERPRISE):
-                continue
-            updated = dict(record)
-            # pywin32-ctypes CredWrite accepts Unicode, whereas CredRead returns
-            # the blob bytes; use keyring's existing UTF-16/UTF-8 decoder.
-            updated['CredentialBlob'] = record.value
-            updated['Persist'] = win32cred.CRED_PERSIST_LOCAL_MACHINE
             try:
+                record = self.backend._read_credential(target)
+                if (not record or record['UserName'] not in self.credential_names
+                        or record['Persist'] != win32cred.CRED_PERSIST_ENTERPRISE):
+                    continue
+                updated = dict(record)
+                # Prefer keyring's own decoder, preserving its legacy handling.
+                # A plain mapping may be returned by another backend version.
+                try:
+                    value = record.value
+                except AttributeError:
+                    blob = record['CredentialBlob']
+                    if isinstance(blob, str):
+                        value = blob
+                    elif isinstance(blob, (bytes, bytearray)):
+                        # Without keyring's decoder, an even-length byte string
+                        # may be ambiguous between UTF-8 and UTF-16. Do not
+                        # rewrite an ambiguous credential or risk corruption.
+                        if blob.startswith((b'\xff\xfe', b'\xfe\xff')):
+                            value = bytes(blob).decode('utf-16')
+                        else:
+                            candidates = set()
+                            for encoding in ('utf-8', 'utf-16-le'):
+                                try:
+                                    decoded = bytes(blob).decode(encoding)
+                                    if '\x00' not in decoded:
+                                        candidates.add(decoded)
+                                except UnicodeError:
+                                    pass
+                            if len(candidates) != 1:
+                                raise ValueError('Ambiguous credential encoding')
+                            value = candidates.pop()
+                    else:
+                        raise ValueError('Unsupported credential representation')
+                if not isinstance(value, str):
+                    raise ValueError('Invalid credential representation')
+                updated['CredentialBlob'] = value
+                updated['Persist'] = win32cred.CRED_PERSIST_LOCAL_MACHINE
                 win32cred.CredWrite(updated, 0)
             except Exception:
                 # One legacy entry must not prevent access to all local work.

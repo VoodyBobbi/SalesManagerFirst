@@ -2,7 +2,6 @@
 from dataclasses import dataclass
 import re
 
-from PySide6.QtCore import QLocale
 
 
 @dataclass(frozen=True)
@@ -33,23 +32,56 @@ COUNTRY_QIDS = {name: region.wikidata for name, region in REGIONS.items()}
 COUNTRY_NAMES = {}
 COUNTRY_ENGLISH = {}
 COUNTRY_LANGUAGES = {}
-for territory in QLocale.Country:
-    iso = QLocale.territoryToCode(territory)
-    if not re.fullmatch('[A-Z]{2}', iso) or iso == 'ZZ':
-        continue
-    locale = QLocale(QLocale.Language.AnyLanguage, territory)
-    english = QLocale.territoryToString(territory)
-    russian_locale = QLocale(f'ru_{iso}')
-    russian = (russian_locale.nativeTerritoryName()
-               if russian_locale.territory() == territory else '')
+def _locale_records():
+    # Keep the existing desktop territory names and ordering on Windows.
+    # Headless research diagnostics can use the same CLDR concepts via Babel,
+    # without importing a GUI toolkit. Babel is optional and is not required
+    # by the Windows application.
+    try:
+        from PySide6.QtCore import QLocale
+    except ModuleNotFoundError as exc:
+        if exc.name not in ('PySide6', 'PySide6.QtCore'):
+            raise
+        from babel import Locale, UnknownLocaleError
+        from babel.core import get_global
+        english_names = Locale('en').territories
+        russian_names = Locale('ru').territories
+        languages = get_global('territory_languages')
+        for iso, english in sorted(english_names.items()):
+            if not re.fullmatch('[A-Z]{2}', iso) or iso == 'ZZ' or iso not in russian_names:
+                continue
+            options = languages.get(iso, {})
+            # Prefer a national official language, then actual coverage.
+            language = max(options, key=lambda item: (
+                options[item].get('official_status') in ('official', 'de_facto_official'),
+                options[item].get('population_percent', 0)), default='en')
+            try:
+                native = Locale.parse(language).territories.get(iso, '')
+            except (UnknownLocaleError, ValueError):
+                native = ''
+            yield iso, english, russian_names[iso], native, language.split('_')[0]
+        return
+    for territory in QLocale.Country:
+        iso = QLocale.territoryToCode(territory)
+        if not re.fullmatch('[A-Z]{2}', iso) or iso == 'ZZ':
+            continue
+        locale = QLocale(QLocale.Language.AnyLanguage, territory)
+        english = QLocale.territoryToString(territory)
+        russian_locale = QLocale(f'ru_{iso}')
+        russian = (russian_locale.nativeTerritoryName()
+                   if russian_locale.territory() == territory else '')
+        native = locale.nativeTerritoryName() if locale.territory() == territory else ''
+        yield iso, english, russian, native, locale.bcp47Name().split('-')[0] if native else 'en'
+
+
+for iso, english, russian, native, language in _locale_records():
     name = next((name for name, code in COUNTRY_CODES.items() if code == iso), russian or english)
     if name in COUNTRY_CODES and COUNTRY_CODES[name] != iso:
         name = english
     COUNTRY_CODES[name] = iso
     COUNTRY_ENGLISH[name] = english
-    native = locale.nativeTerritoryName() if locale.territory() == territory else ''
     COUNTRY_NAMES[name] = tuple(dict.fromkeys(filter(None, (name, english, native))))
-    COUNTRY_LANGUAGES[name] = locale.bcp47Name().split('-')[0] if native else 'en'
+    COUNTRY_LANGUAGES[name] = language
 
 COUNTRIES = [*DEFAULT_COUNTRIES, *sorted(set(COUNTRY_CODES) - set(DEFAULT_COUNTRIES))]
 _COUNTRY_ALIASES = {alias.casefold(): name for name, aliases in COUNTRY_NAMES.items()

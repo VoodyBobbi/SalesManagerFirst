@@ -204,7 +204,7 @@ def test_gdelt_followups_use_product_translations_and_do_not_repeat_base_query(r
     extra = [task for task in tasks if task.get('followup')]
     assert result['status'] == 'complete' and extra
     from sales_manager.research.providers import GDELTProvider
-    assert all(task['query'] in GDELTProvider.GOODS for task in extra)
+    assert all(GDELTProvider.product_topic(task['query']) for task in extra)
     assert len({task['query'] for task in tasks}) == len(tasks)
 
 

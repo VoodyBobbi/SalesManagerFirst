@@ -17,6 +17,9 @@ from .normalization import COUNTRY_CODES, COUNTRY_QIDS, osm_filters
 from .geography import COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, REGIONS, canonical_countries
 from .safe_http import USER_AGENT, FetchError
 from .statistics import STATISTICS_SOURCES
+from .public_sources import source_urls
+from .trade_reference import reporter_codes, commodity_code
+from .localized_market import local_product_name
 
 KEYED_PROVIDERS = {'tavily': 'Tavily', 'serper': 'Serper', 'exa': 'Exa',
                    'firecrawl': 'Firecrawl', 'jina': 'Jina Search'}
@@ -25,7 +28,7 @@ KEYLESS_PROVIDERS = {'overpass': 'OpenStreetMap / Overpass', 'gdelt': 'GDELT',
                      'catalog': 'Публичные каталоги', 'procurement': 'Публикации закупок',
                      'ted': 'TED — закупки ЕС',
                      'comtrade': 'UN Comtrade — импорт товаров'}
-NO_SOURCES_MESSAGE = ('Нет доступных источников поиска. Включите хотя бы один открытый источник в настройках')
+NO_SOURCES_MESSAGE = 'Сейчас нет доступных источников поиска.'
 OVERPASS_URL = 'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
 OVERPASS_ENDPOINTS = (OVERPASS_URL, 'https://overpass-api.de/api/interpreter',
                       'https://overpass.private.coffee/api/interpreter')
@@ -272,6 +275,12 @@ class GDELTProvider:
     GOODS = {'смартфон': 'smartphones', 'ноутбук': 'laptops', 'кофе': 'coffee',
              'офисное кресло': '"office chairs"', 'картонная коробка': '"cardboard boxes"',
              'бумажное полотенце': '"paper towels"',
+             'мука': 'flour', 'сахар': 'sugar', 'мотоцикл': 'motorcycle OR motorcycles',
+             'холодильник': 'refrigerator OR refrigerators', 'стиральная машина': '"washing machines"',
+             'аэрогриль': '"air fryers"', 'велосипед': 'bicycle OR bicycles',
+             'цемент': 'cement', 'мёд': 'honey', 'мед': 'honey',
+             'пылесос': '"vacuum cleaners"', 'молоко': 'milk', 'сыр': 'cheese',
+             'чай': 'tea', 'мебель': 'furniture', 'одежда': 'clothing', 'обувь': 'footwear',
              'криостат': 'cryostat OR cryostats', 'гироскоп': 'gyroscope OR gyroscopes',
              'оптический гироскоп': '"optical gyroscope" OR "optical gyroscopes"',
              'волоконно-оптический гироскоп': '"fiber optic gyroscope" OR "fiber optic gyroscopes"'}
@@ -284,12 +293,42 @@ class GDELTProvider:
 
     @classmethod
     def product_topic(cls, name):
-        from .normalization import normalize_product
-        try:
-            name = normalize_product(name)
-        except ValueError:
+        from .normalization import (normalize_product, clean_text, MARKET_ALIASES,
+                                    ALIASES, SHORT_PRODUCT_FORMS, UNSAFE)
+        value = clean_text(name)
+        if UNSAFE.search(value):
             return ''
-        return cls.GOODS.get(cls.GOODS_ALIASES.get(name, name), '')
+        # Market aliases contain model-independent types outside the initial
+        # catalogue (e.g. motorcycles). Reuse those mappings for buyer queries.
+        kind = next((label for label, pattern in MARKET_ALIASES.items()
+                     if re.fullmatch(pattern, value)), '')
+        if not kind:
+            try:
+                kind = normalize_product(name)
+            except ValueError:
+                return ''
+        kind = cls.GOODS_ALIASES.get(kind, kind)
+        if known := cls.GOODS.get(kind):
+            return known
+        # Use only complete literal aliases from the existing vocabulary;
+        # never send a Russian regex or an unverified machine translation.
+        terms = []
+        patterns = [*ALIASES.get(kind, ()), MARKET_ALIASES.get(kind, ''),
+                    SHORT_PRODUCT_FORMS.get(kind, '')]
+        for pattern in patterns:
+            # Nested alternatives can be only part of a larger expression.
+            # Do not mistake such a fragment for an independent product name.
+            if any(char in pattern for char in '()[]'):
+                continue
+            for alias in pattern.split('|'):
+                if not re.fullmatch(r'[a-z]+(?:[ -][a-z]+)*(?:s\?)?', alias):
+                    continue
+                if alias.endswith('s?'):
+                    terms.extend((alias[:-2], alias[:-1]))
+                else:
+                    terms.append(alias)
+        return ' OR '.join(f'"{term}"' if ' ' in term else term
+                           for term in dict.fromkeys(terms))
 
     @classmethod
     def topic_for(cls, query):
@@ -311,13 +350,23 @@ class GDELTProvider:
         return ''
 
     def search(self, query, country, limit=10, *, countries=()):
+        return self._search_documents(query, country, limit, countries=countries)
+
+    def buyer_search(self, query, country, limit=10):
+        # Market-growth articles and candidate-company discovery are different
+        # research tasks, even when they use the same public article index.
+        return self._search_documents(query, country, limit, companies=True)
+
+    def _search_documents(self, query, country, limit, *, countries=(), companies=False):
         # The DOC index searches English translations of the monitored languages.
         topic = self.topic_for(query)
         if not topic:
             return []
         markets = [self.MARKET_NAMES[name] for name in dict.fromkeys(countries or (country,))
                    if name in self.MARKET_NAMES]
-        query = '(' + topic + ') (demand OR sales OR purchases OR orders)'
+        intent = ('(manufacturers OR distributors OR wholesalers OR suppliers OR procurement OR buyers OR factories)'
+                  if companies else '(demand OR sales OR purchases OR orders)')
+        query = '(' + topic + ') ' + intent
         if markets:
             query += ' (' + ' OR '.join(markets) + ')'
         data = self.request('GET', 'https://api.gdeltproject.org/api/v2/doc/doc',
@@ -366,7 +415,7 @@ class OverpassProvider:
                 filters = []
                 keys = ('office', 'wholesale', 'industrial')
         else:
-            filters = filters[:1]
+            filters = filters if channel == 'national' else filters[:1]
             keys = ('shop', 'craft', 'industrial')
         if filters:
             choices = [f'["{key}"="{value}"]["name"]' for key, value in filters]
@@ -397,16 +446,16 @@ class OverpassProvider:
                 margin = .10 if channel == 'primary' else .17
                 west_east = margin / max(.3, math.cos(math.radians(lat)))
                 bounds = f'{lat-margin:.3f},{lon-west_east:.3f},{lat+margin:.3f},{lon+west_east:.3f}'
-                body = ''.join(f'node({bounds}){choice};' for choice in choices)
+                body = ''.join(f'nwr({bounds}){choice};' for choice in choices)
                 return self._run_statement(f'[out:json][timeout:6];({body});out tags {min(limit, 30)};',
                                            country, city=city, mirrors=2)
-        body = ''.join(f'node{choice}(area.a);' for choice in choices)
+        body = ''.join(f'nwr{choice}(area.a);' for choice in choices)
         return self._run_statement(f'[out:json][timeout:7];{area}({body});out tags {min(limit, 30)};',
                                    country, mirrors=2 if self.use_get else None)
 
     def probe(self):
         return self._run_statement('[out:json][timeout:8];node(55.750,37.610,55.752,37.612)[shop];out tags 3;',
-                                   'Россия', mirrors=1)
+                                   'Россия', mirrors=2)
 
     def _elements(self, statement, mirrors=None):
         error = None
@@ -458,6 +507,71 @@ class WikidataProvider:
 
     def __init__(self, request=json_http):
         self.request = request
+
+    def product_labels(self, product, languages):
+        """Find exact, unambiguous multilingual search hints, never buyer evidence.
+
+        Use the existing public Wikibase API. No fuzzy matches, inferred labels,
+        or language fallback labels can change the requested product. The
+        caller continues to validate candidates against the original product.
+        """
+        from .normalization import clean_text
+        term = clean_text(product).strip()
+        if not term or len(term) > 160:
+            return {}
+        language = 'ru' if re.search(r'[а-яё]', term, re.I) else 'en'
+        targets = sorted({lang for lang in languages if re.fullmatch(r'[a-z]{2,3}', lang)
+                          and lang != language})
+        if not targets:
+            return {}
+        endpoint = 'https://www.wikidata.org/w/api.php'
+        data = self.request('GET', endpoint, params={'action': 'wbsearchentities',
+            'search': term, 'language': language, 'type': 'item', 'limit': 20, 'format': 'json'})
+        # Do not choose an exact hit from an incomplete search window.
+        if data.get('search-continue') is not None:
+            return {}
+        ids = []
+        for entry in rows(data, 'search'):
+            if not isinstance(entry, dict):
+                continue
+            qid = entry.get('id', '')
+            if isinstance(qid, str) and re.fullmatch(r'Q[1-9]\d*', qid):
+                ids.append(qid)
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return {}
+        records = self.request('GET', endpoint, params={'action': 'wbgetentities',
+            'ids': '|'.join(ids), 'props': 'labels|aliases',
+            'languages': '|'.join([language, *targets]), 'format': 'json'})
+        entities = records.get('entities')
+        if not isinstance(entities, dict):
+            raise InvalidResponseError('Wikidata вернула некорректные названия товаров.')
+        def label(entry, lang):
+            if (isinstance(entry, dict) and entry.get('language') == lang
+                    and isinstance(entry.get('value'), str)):
+                return entry['value'].strip()
+            return ''
+        exact = []
+        for qid in ids:
+            entity = entities.get(qid)
+            if not isinstance(entity, dict) or entity.get('missing') is not None:
+                continue
+            labels = entity.get('labels', {})
+            aliases = entity.get('aliases', {})
+            if not isinstance(labels, dict) or not isinstance(aliases, dict):
+                continue
+            values = [label(labels.get(language), language)]
+            alternatives = aliases.get(language, [])
+            if isinstance(alternatives, list):
+                values.extend(label(entry, language) for entry in alternatives)
+            if term in {clean_text(value) for value in values}:
+                exact.append((qid, labels))
+        if len(exact) != 1:
+            return {}
+        qid, labels = exact[0]
+        return {lang: {'name': name, 'source': 'https://www.wikidata.org/wiki/' + qid}
+                for lang in targets if (name := label(labels.get(lang), lang))
+                and len(name) <= 160 and not any(ord(ch) < 32 for ch in name)}
 
     def search(self, query, country, limit=10):
         qid = COUNTRY_QIDS.get(country)
@@ -859,6 +973,31 @@ class RSSProvider:
                             items.append(item)
             except (FetchError, ProviderError) as exc:
                 self.last_errors[seed] = str(exc)
+        # Reuse the same regional editorial entry points as market research.
+        # These are discovery hints only: a subsequent company task must verify
+        # the organisation, its activity and its actual country.
+        regional_inputs = [(url, 'feed', '') for url in self.MARKET_FEEDS.get(country, ())]
+        regional_inputs.extend((url, 'index', prefix)
+                               for url, prefix in self.MARKET_INDEXES.get(country, ()))
+        for url, kind, prefix in regional_inputs:
+            self.last_attempted += 1
+            try:
+                document = self.fetch(url)
+                entries = self.market_entries(document, kind, prefix, country)
+            except (FetchError, ProviderError) as exc:
+                self.last_errors[url] = str(exc)
+                continue
+            self.last_responded += 1
+            self.last_response_cached = bool(document.get('cached'))
+            self.last_cached += self.last_response_cached
+            callback = getattr(self, 'on_response', None)
+            if callable(callback):
+                callback()
+            for item in entries:
+                if item.url not in seen:
+                    seen.add(item.url)
+                    item.metadata['source_type'] = 'industry_publication'
+                    items.append(item)
         self._regional_items[country] = items
         return items
 
@@ -890,26 +1029,75 @@ class ComtradeProvider:
     """Small no-key official import statistics, not retail sales.
 
     Public preview contract: https://comtradeplus.un.org/en/api-docs.
-    Commodity codes follow UNSD HS: 0901 coffee, 0902 tea, 851713 smartphones.
-    Only an exact known goods group is queried; no broad code is relabelled as
-    an arbitrary user-entered product. Each query makes at most one API call.
+    Commodity codes follow UNSD HS headings; precise groups only.
+    Only exact known headings are queried; optional discovery uses the official
+    HS reference and exact civilian product aliases. Additional reporters use official reference data.
     """
     name = 'comtrade'
     ENDPOINT = 'https://comtradeapi.un.org/public/v1/preview/C/A/HS'
     REPORTERS = {name: region.comtrade for name, region in REGIONS.items()}
-    GOODS = {'смартфон': '851713', 'кофе': '0901', 'чай': '0902'}
+    REPORTER_REFERENCE = "https://comtradeapi.un.org/files/v1/app/reference/Reporters.json"
+    COMMODITY_REFERENCE = "https://comtradeapi.un.org/files/v1/app/reference/HS.json"
+    # UNSD HS headings 1101 (wheat or meslin flour) and 1701 (solid cane/beet sugar).
+    # Do not silently map all flour types to wheat flour.
+    GOODS = {'смартфон': '851713', 'кофе': '0901', 'чай': '0902',
+             'пшеничная мука': '1101', 'сахар': '1701'}
 
     def __init__(self, request=json_http, year=None):
         self.request = request
         self.year = str(year if year is not None else datetime.now(timezone.utc).year - 1)
+        self._commodity_reference = None
+        self._reporter_codes = None
+        self._reference_lock = threading.Lock()
 
     @classmethod
     def commodity(cls, query):
         from .normalization import normalize_product
+        from .normalization import clean_text
+        exact = clean_text(query).strip()
+        if exact in cls.GOODS:
+            return exact, cls.GOODS[exact]
         canonical = normalize_product(query)
         if canonical in cls.GOODS:
             return canonical, cls.GOODS[canonical]
         return None
+
+    def _reference_commodity(self, query):
+        # Accept a validated product type outside the seed catalogue. A query
+        # still requires one exact official heading; neither a fuzzy label nor
+        # a broad HS chapter can become a measurement for the specific good.
+        from .normalization import ALIASES, clean_text, market_product_kind
+        product = market_product_kind(query)
+        if not product:
+            return None
+        exact = clean_text(query).strip()
+        labels = {exact} if re.fullmatch(r'[a-z][a-z ,;()/-]+', exact) else set()
+        if term := local_product_name(product, 'en'):
+            labels.add(term)
+        # Select literal English forms only, not regular expression guesses.
+        for alias in ALIASES.get(product, ()):
+            if re.fullmatch(r'[a-z][a-z -]+s\?', alias):
+                labels.update((alias[:-2], alias[:-1]))
+            elif re.fullmatch(r'[a-z][a-z -]+', alias):
+                labels.add(alias)
+        if not labels:
+            # Reuse the public label lookup and normal request cache. Ambiguous
+            # terms simply yield no trade data; never guess a code.
+            try:
+                hint = WikidataProvider(self.request).product_labels(product, ('en',)).get('en')
+            except ProviderError:
+                # A failed label lookup must not disable UN Comtrade itself.
+                hint = None
+            if hint:
+                labels.add(hint['name'])
+        if not labels:
+            return None
+        with self._reference_lock:
+            if self._commodity_reference is None:
+                reference = self.request('GET', self.COMMODITY_REFERENCE)
+                self._commodity_reference = rows(reference, 'results')
+            code = commodity_code(self._commodity_reference, labels)
+        return (product, code) if code else None
 
     @staticmethod
     def _positive(value):
@@ -918,10 +1106,23 @@ class ComtradeProvider:
     def search(self, query, country, limit=10):
         return self.market_search(query, [country], limit=limit)
 
-    def market_search(self, query, countries, limit=10):
-        goods = self.commodity(query)
-        markets = {str(self.REPORTERS[country]): country for country in countries if country in self.REPORTERS}
-        if not goods or not markets:
+    def market_search(self, query, countries, limit=10, *, discover_hs=False):
+        goods = self.commodity(query) or (self._reference_commodity(query) if discover_hs else None)
+        if not goods:
+            return []
+        selected = canonical_countries(countries, preserve_order=True)
+        resolved = {country: self.REPORTERS[country] for country in selected if country in self.REPORTERS}
+        missing = [country for country in selected if country not in resolved]
+        if missing:
+            with self._reference_lock:
+                if self._reporter_codes is None:
+                    reference = self.request('GET', self.REPORTER_REFERENCE)
+                    self._reporter_codes = reporter_codes(rows(reference, 'results'), self.year)
+                codes = self._reporter_codes
+            resolved.update({country: codes[COUNTRY_CODES[country]] for country in missing
+                             if COUNTRY_CODES[country] in codes})
+        markets = {str(code): country for country, code in resolved.items()}
+        if not markets:
             return []
         product, code = goods
         reporters = int(next(iter(markets))) if len(markets) == 1 else ','.join(markets)
@@ -957,7 +1158,9 @@ class ComtradeProvider:
                     'source_url': source_url, 'excerpt': excerpt})
             if measurements:
                 snippet = ' '.join(m['excerpt'] for m in measurements)
-                evidence_url = self.ENDPOINT + '?' + urlencode({**params, 'reporterCode': self.REPORTERS[country]})
+                evidence_url = self.ENDPOINT + '?' + urlencode({**params, 'reporterCode': resolved[country]})
+                for measurement in measurements:
+                    measurement['source_url'] = evidence_url
                 output.append(SearchResult(evidence_url, f'UN Comtrade: импорт {product}, {country}, {self.year}',
                     snippet, country, metadata={'provider': self.name, 'product': product,
                         'official_statistics': True, 'measurements': measurements,
@@ -1022,26 +1225,34 @@ class TEDProvider:
 
 
 class PublicPagesProvider:
-    """User-configured allowed catalog/procurement pages; no invented APIs."""
+    """Published catalog/procurement entry points and optional legacy hints."""
     def __init__(self, name, urls, fetch):
-        self.name, self.urls, self.fetch = name, list(dict.fromkeys(urls)), fetch
+        self.name, self.configured_urls, self.fetch = name, urls, fetch
+        self.urls = source_urls(name, configured=urls)
+
+    def urls_for(self, countries):
+        return source_urls(self.name, countries, self.configured_urls)
 
     def read(self, url, country):
         page = self.fetch(url, country)
         return SearchResult(page['url'], page['title'], page['text'][:5000], country,
-            metadata={'provider': self.name, 'discovery_urls': page.get('external_links', []), 'publication': True})
+            published_at=page.get('published_at', ''), metadata={'provider': self.name, 'discovery_urls': page.get('external_links', []),
+                      'public_navigation': page.get('public_navigation', []), 'publication': True,
+                      'published_at': page.get('published_at', '')})
 
     def search(self, query, country, limit=10):
         if not self.urls:
-            raise ProviderError('Добавьте разрешённые публичные URL этого источника в настройках.')
+            raise ProviderError('Нет известных публичных страниц этого источника.')
         results = []
-        for url in self.urls:
+        for url in self.urls_for([country]) if country else self.urls:
             try:
-                results.append(self.read(url, country))
+                result = self.read(url, country)
+                if result.snippet.strip():
+                    results.append(result)
             except FetchError:
                 continue
             if len(results) >= limit:
                 break
         if not results:
-            raise ProviderError('Публичные страницы недоступны или запрещают чтение. Проверьте URL источника.')
+            raise ProviderError('Публичные страницы не предоставили пригодного содержимого.')
         return results[:limit]

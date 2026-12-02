@@ -53,19 +53,15 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
                                "AND json_valid(message) ORDER BY id DESC LIMIT 1", (run_id,))
         if diagnostic:
             outcome = json.loads(diagnostic['message']).get('outcome')
-    if pending and state in ('complete', 'complete_partial'):
-        state = 'interrupted'
+    if (pending or deferred) and state in ('complete', 'complete_partial'):
+        state = 'paused' if deferred and not pending else 'interrupted'
+        if state == 'paused':
+            reason = 'cooldown'
     if state == 'running':
         message = f'Идёт исследование. Найдено товаров: {count} из 10.' + coverage_message(coverage)
     elif state == 'paused' and reason in ('cooldown', 'discovery_limited'):
         stage = ('Ожидаем ответа источников.' if reason == 'cooldown' else 'Продолжим поиск следующим проходом.')
-        message = (f'{stage} Найдено товаров: {count}. Ожидают продолжения заданий: {pending + deferred}.'
-                   + coverage_message(coverage))
-        if reason == 'cooldown' and not count:
-            access = store.one("""SELECT message FROM job_diagnostics WHERE run_id=? AND provider='tavily'
-                AND message LIKE 'TAVILY · %' ORDER BY id DESC LIMIT 1""", (run_id,))
-            if access:
-                message += ' Tavily: ' + access['message'].removeprefix('TAVILY · ')
+        message = f'{stage} Найдено товаров: {count}.' + coverage_message(coverage)
     elif state in ('paused', 'interrupted', 'failed'):
         state = 'interrupted' if state == 'paused' else state
         start = {'user': 'Поиск отменён.', 'time_limit': 'Достигнут лимит времени.',
@@ -73,9 +69,7 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
                  'request_limit': 'Достигнут лимит запросов.', 'error': 'Поиск прерван из-за технической ошибки.'}
         saved = ' Найденные результаты сохранены. ' if reason == 'user' else ' Незавершённое исследование сохранено. '
         message = (start.get(reason, 'Работа прервана.') + saved +
-                   f'Найдено товаров: {count}. Заданий в очереди: {pending}.')
-        if rss_remaining:
-            message += f' В выдаче RSS ожидают обработки ещё {rss_remaining} публикаций.'
+                   f'Найдено товаров: {count}.')
         message += coverage_message(coverage)
     elif state in ('complete', 'complete_partial'):
         state = 'complete'
@@ -92,14 +86,8 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
                       'sources_unavailable': ' Источники не предоставили данные из-за ошибок доступа.',
                       'insufficient_data': ' Для вывода недостаточно данных. Часть материалов недоступна.'}
             message += detail.get(outcome, '')
-            access = store.one("""SELECT message FROM job_diagnostics WHERE run_id=? AND provider='tavily'
-                AND message LIKE 'TAVILY · %' ORDER BY id DESC LIMIT 1""", (run_id,))
-            if access:
-                message += ' Tavily: ' + access['message'].removeprefix('TAVILY · ')
         if reason == 'discovery_limited':
             message += ' Достигнут предел расширения поиска. Отобранные публикации обработаны.'
-        if deferred:
-            message += f' Отложено заданий: {deferred}.'
         message += coverage_message(coverage)
     else:
         message = ''

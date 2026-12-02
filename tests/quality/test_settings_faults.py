@@ -35,3 +35,27 @@ def test_credential_validation_precedes_any_write(isolated_store, fake_secrets):
 def test_valid_extra_source_urls_are_normalized_to_expected_key():
     result = validate_extra_urls({'rss_urls': ['https://company.ru/rss', 'http://site.ru/feed']})
     assert result == {'search.rss_urls': ['https://company.ru/rss', 'http://site.ru/feed']}
+
+
+def test_partial_rollback_preserves_original_exception(tmp_path):
+    from sales_manager.storage import Store
+    original = ValueError('synthetic original failure')
+
+    class BrokenSecrets:
+        def get(self, key):
+            return 'old-value'
+
+        def set(self, key, value):
+            if value == 'new-value':
+                raise original
+            raise OSError('synthetic restoration failure')
+
+    store = Store(tmp_path / 'rollback.sqlite3', defer_legacy_review=True)
+    try:
+        store.set_setting('sender.name', 'before')
+        with pytest.raises(RuntimeError) as failure:
+            apply_settings(store, BrokenSecrets(), {'sender.name': 'after'}, {'tavily_key': 'new-value'})
+        assert failure.value.__cause__ is original
+        assert store.get_setting('sender.name') == 'before'
+    finally:
+        store.close()

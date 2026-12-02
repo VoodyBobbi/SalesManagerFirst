@@ -1,10 +1,10 @@
 """Reproducible index of observed demand on the selected markets."""
 from collections import defaultdict
-from math import exp, log
+from math import exp, log, isfinite
 from statistics import median
 
 
-INDEX_VERSION = 'demand-index-v1'
+INDEX_VERSION = 'demand-index-v2'
 WEIGHTS = {'level': .65, 'change': .25, 'trade': .10}
 LEVEL_METRICS = frozenset({'sales', 'purchases', 'orders', 'searches'})
 CHANGE_SCALE = 25
@@ -29,12 +29,19 @@ def _evidence_ids(items):
 
 
 def market_index(facts, countries, as_of):
-    """Score proven activity. Each missing dimension contributes its midpoint."""
+    """Score comparable, measured demand; absent dimensions contribute nothing.
+
+    An unquantifiable confirmed signal is retained as evidence, not a numeric rank.
+    The index is relative, not a market-share estimate.
+    """
     by_group = defaultdict(list)
     strata = defaultdict(lambda: defaultdict(list))
     # Duplicate editions retain their references, but cannot skew a median.
     events = {}
+    selected_countries = set(countries)
     for fact in facts:
+        if fact['country'] not in selected_countries:
+            continue
         key = (fact['product_id'], fact['country'], fact['event_key'])
         current = events.get(key)
         if current is None or (fact['fact_date'], -fact['source_id']) > (current['fact_date'], -current['source_id']):
@@ -43,7 +50,9 @@ def market_index(facts, countries, as_of):
         product_id = fact['product_id']
         by_group[product_id, fact['country']].append(fact)
         metric = fact['metric']
-        if (metric in LEVEL_METRICS or (metric == 'imports' and fact['unit'] == 'USD')) and fact['comparable']:
+        if ((metric in LEVEL_METRICS or (metric == 'imports' and fact['unit'] == 'USD'))
+                and fact['comparable'] and fact['measured']
+                and type(fact['value']) in (int, float) and isfinite(fact['value'])):
             key = (fact['country'], metric, fact['unit'], fact['period'])
             strata[key][product_id].append(fact)
 
@@ -77,14 +86,15 @@ def market_index(facts, countries, as_of):
         realized = [level[metric] for metric in ('sales', 'purchases', 'orders') if metric in level]
         level_inputs = realized or list(level.values())
         level_signal = median(item['signal'] for item in level_inputs) if level_inputs else 0
-        changes = [item for item in items if item['change'] is not None]
+        changes = [item for item in items if item['change'] is not None
+                   and item['measured'] and type(item['value']) in (int, float)
+                   and isfinite(item['value']) and isfinite(item['change'])
+                   and item['metric'] != 'public_signal']
         if changes:
             # Allow older publications about the same reporting interval, but
             # do not mix a historical shift into the current direction.
             newest = max(item['fact_date'] for item in changes)
             changes = [item for item in changes if (newest - item['fact_date']).days <= 45]
-        measured = [item for item in changes if item['metric'] != 'public_signal' and item['value'] is not None]
-        changes = measured or changes
         unique_changes = {}
         for item in changes:
             identity = (item['metric'], item['period'] or item['fact_date'].isoformat(),
@@ -100,10 +110,19 @@ def market_index(facts, countries, as_of):
         change_signal = median(signals) if signals else 0
         contradictory = any(value < 0 for value in signals) and any(value > 0 for value in signals)
         trade_signal = trade['signal'] if trade is not None else 0
-        index = 50 + 50 * (WEIGHTS['level'] * level_signal + WEIGHTS['change'] * change_signal
-                           + WEIGHTS['trade'] * trade_signal)
+        dimensions = {}
+        if level_inputs:
+            dimensions['level'] = level_signal
+        if signals:
+            dimensions['change'] = change_signal
+        # Import volume alone cannot produce a demand index.
+        if dimensions and trade is not None:
+            dimensions['trade'] = trade_signal
+        total_weight = sum(WEIGHTS[key] for key in dimensions)
+        index = (50 + 50 * sum(WEIGHTS[key] * value for key, value in dimensions.items()) / total_weight
+                 if total_weight else None)
         by_product[pid].append({
-            'country': country, 'index': index,
+            'country': country, 'index': index, 'dimensions': dimensions,
             'level': level_inputs,
             'change': [{'source_id': item['source_id'], 'metric': item['metric'], 'period': item['period'],
                         'value': item['value'], 'direction': item['change'], 'signal': signal}
@@ -123,7 +142,11 @@ def market_index(facts, countries, as_of):
                       and all(item['level'] for item in markets)
                       else 'средняя' if covered and not contradicts
                       and all(item['measured'] for item in markets) else 'ограниченная')
-        score = sum(item['index'] for item in markets) / len(markets)
-        results[pid] = {'demand_percent': round(max(0, min(100, score)), 1), 'confidence': confidence,
+        quantified = [item['index'] for item in markets if item['index'] is not None]
+        score = sum(quantified) / len(quantified) if quantified else None
+        if len(quantified) != len(markets):
+            confidence = 'ограниченная'
+        results[pid] = {'demand_percent': round(max(0, min(100, score)), 1) if score is not None else None,
+                        'confidence': confidence,
                         'index_inputs': markets, 'index_version': INDEX_VERSION}
     return results

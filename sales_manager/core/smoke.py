@@ -296,7 +296,7 @@ def market_smoke(arguments):
         ok = bool(result['regions_selected'] and result['started_by_button'] and status_ok
                   and result['overlay_closed'] and diagnostic
                   and all(result['log_events'].values()) and all(0 <= value <= 100 for value in values)
-                  and values == sorted(values, reverse=True) and len(rows) <= 10
+                  and values == sorted(values, reverse=True) and 0 < len(rows) <= 10
                   and (not rows or result['product_workspace']))
         if ok and options.company_url:
             timer.stop()

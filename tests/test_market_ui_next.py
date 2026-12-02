@@ -94,6 +94,8 @@ def test_bottom_status_bar_stays_hidden_and_legacy_progress_bar_is_removed(windo
 ])
 def test_restored_market_summary_is_short_and_uses_real_saved_source_count(window, monkeypatch, qtbot, status, count, pending, prefix):
     run_id = saved_market(window, monkeypatch, status, count, pending)
+    window._market_started_scope = tuple(window.countries)
+    window._market_run_id = run_id
     window.refresh_market()
     qtbot.waitUntil(lambda: not window.workers)
     text = window.market_research_notice.text()
@@ -118,7 +120,7 @@ def test_research_done_uses_database_summary_over_raw_error_message(window, monk
     assert window.statusBar().isHidden()
 
 
-def test_market_summary_survives_another_application_instance(window, monkeypatch, qtbot):
+def test_market_history_does_not_populate_a_reopened_window(window, monkeypatch, qtbot):
     saved_market(window, monkeypatch, 'paused', 4, pending=True)
     window.store.set_setting('research.countries', window.countries)
     window.restore_research_notices()
@@ -128,7 +130,8 @@ def test_market_summary_survives_another_application_instance(window, monkeypatc
     reopened.startup_mail_timer.stop()
     reopened.refresh_timer.stop()
     qtbot.addWidget(reopened)
-    assert reopened.market_research_notice.text() == expected
+    assert reopened.market_research_notice.text() == expected == ''
+    assert reopened.market_table.rowCount() == 0
     assert reopened.statusBar().isHidden()
 
 
@@ -193,3 +196,16 @@ def test_market_progress_does_not_expose_transport_messages(window, monkeypatch,
         finish.set()
         qtbot.waitUntil(lambda: not window.workers, timeout=5000)
 
+
+
+def test_cancelled_company_search_can_be_started_again(window, monkeypatch):
+    product = window.store.ensure_product('Кофе')
+    window.open_product(product['id'])
+    run_id = window.store.execute(
+        'INSERT INTO job_runs(kind,product_id,status,reason,countries,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+        ('companies', product['id'], 'interrupted', 'user', json.dumps(window.countries, ensure_ascii=False), now(), now()))
+    calls = []
+    monkeypatch.setattr(window, 'start_research', lambda *args, **kwargs: calls.append((args, kwargs)))
+    window.start_companies()
+    assert calls == [(('companies',), {'run_id': None, 'manual_resume': False})]
+    assert window.store.one('SELECT reason FROM job_runs WHERE id=?', (run_id,))['reason'] == 'user'

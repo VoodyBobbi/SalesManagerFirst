@@ -6,7 +6,7 @@ from .geography import COUNTRY_NAMES, canonical_countries
 from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_EQUIPMENT,
                             PRODUCTS, clean_text, mentions_product, normalize_product, product_phrase)
 
-RULE_VERSION = 'activity-fit-v9'
+RULE_VERSION = 'activity-fit-v10'
 
 # A label is recorded only with a matching saved passage or a structured OSM tag.
 ACTIVITIES = (
@@ -18,6 +18,8 @@ ACTIVITIES = (
     ('cleaning', 'профессиональная уборка', r'клинингов\w*\s+(?:компани|услуг|организац)\w*|профессиональн\w*\s+уборк\w*|услуг\w*\s+(?:по\s+)?уборк\w*|уборк\w*\s+(?:офис|помещен)\w*'),
     ('hospitality', 'гостиничные услуги', r'гостиниц\w*|отел\w*|\bhotel\b'),
     ('food_service', 'общественное питание', r'\bкафе\b|кофейн\w*|ресторан\w*|общественн\w*\s+питан\w*|\bcafe\b|\brestaurant\b'),
+    ('bakery', 'производство хлебобулочной продукции', r'хлебозавод\w*|пекарн\w*|хлебопекарн\w*|\bbakery\b'),
+    ('confectionery', 'производство и продажа кондитерских изделий', r'кондитерск\w*\s+(?:фабрик|производств|цех|магазин)\w*|\bconfectionery\b'),
     ('food_retail', 'продажа продуктов питания', r'продуктов\w*\s+магазин\w*|магазин\w*\s+продукт\w*|продаж\w*\s+продукт\w*\s+питан\w*'),
     ('office_beverages', 'обеспечение сотрудников напитками',
      r'(?:обеспеч\w*|снабж\w*|предоставля\w*|разда\w*).{0,40}(?:сотрудник|персонал|работник)\w*.{0,40}'
@@ -43,6 +45,8 @@ ACTIVITIES = (
 )
 
 OSM_ACTIVITIES = {
+    ('shop', 'bakery'): 'bakery', ('craft', 'bakery'): 'bakery',
+    ('shop', 'confectionery'): 'confectionery', ('shop', 'supermarket'): 'food_retail',
     ('shop', 'furniture'): 'furniture', ('shop', 'car_parts'): 'autoparts',
     ('shop', 'car_repair'): 'car_service', ('shop', 'electronics'): 'electronics',
     ('shop', 'computer'): 'electronics', ('shop', 'mobile_phone'): 'electronics',
@@ -280,6 +284,9 @@ def evaluate_fit(product_name, pages, metadata, country):
         # Coffee/tea rules stay product-specific: menu, purchase, staff drinks or food service.
         strong = {'food_service', 'food_retail', 'hospitality', 'office_beverages'}
         relationship = 'напиток подтверждён меню, закупкой или обеспечением сотрудников'
+    elif product in ('мука', 'сахар', 'дрожжи'):
+        strong = {'bakery', 'confectionery', 'food_service', 'food_retail'}
+        relationship = 'пищевое сырьё может использоваться для производства, приготовления или продажи продуктов'
     elif product in CATEGORIES['продукты питания'] or product in CATEGORIES['общественное питание']:
         strong = {'food_service', 'food_retail', 'hospitality'}
         relationship = 'товар соответствует приготовлению и продаже продуктов питания'

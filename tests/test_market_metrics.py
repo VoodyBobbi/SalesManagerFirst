@@ -237,7 +237,8 @@ def test_ranking_uses_comparable_demand_and_ignores_storage_time(service):
     before = service.market_ranking(['Россия'])['rows']
     index = {row['name']: row['demand_percent'] for row in before}
     assert index['ноутбук'] > index['смартфон']
-    assert index['кофе'] == index['пылесос']
+    assert 'кофе' not in index and 'пылесос' not in index
+    assert {row['name'] for row in service.market_ranking(['Россия'])['unscored_groups']} >= {'кофе', 'пылесос'}
     assert index['ноутбук'] > 50 > index['смартфон']
     service.store.execute('UPDATE market_observations SET created_at=CASE WHEN product_id=? THEN ? ELSE ? END',
                           (before[-1]['id'], (current - timedelta(days=1)).isoformat(),
@@ -246,12 +247,13 @@ def test_ranking_uses_comparable_demand_and_ignores_storage_time(service):
     assert [(r['name'], r['demand_percent']) for r in after] == [(r['name'], r['demand_percent']) for r in before]
 
 
-def test_incompatible_measures_stay_neutral_without_a_cohort(service):
+def test_incompatible_measures_are_unscored_without_a_cohort(service):
     ingest(service, 'В России за 2026 год продажи кофе составили 100 штук.', 'https://source.example/coffee')
     ingest(service, 'В России за 2026 год поисковая частотность смартфонов составила 10 000 запросов.', 'https://source.example/phone')
-    rows = service.market_ranking(['Россия'])['rows']
-    assert [(r['name'], r['demand_percent']) for r in rows] == [('кофе', 50), ('смартфон', 50)]
-    assert all(not row['index_inputs'][0]['level'] for row in rows)
+    ranking = service.market_ranking(['Россия'])
+    assert ranking['rows'] == []
+    assert {r['name'] for r in ranking['unscored_groups']} == {'кофе', 'смартфон'}
+    assert all(not row['index_inputs'][0]['level'] for row in ranking['unscored_groups'])
 
 
 def test_brand_mentions_share_one_type_and_empty_is_not_artificial_top(service):
@@ -259,7 +261,9 @@ def test_brand_mentions_share_one_type_and_empty_is_not_artificial_top(service):
     for name in ('iPhone', 'Samsung Galaxy', 'Xiaomi'):
         ingest(service, f'В России в 2026 году растёт спрос на {name}: продажи увеличились.', f'https://source.example/{name.split()[0]}')
     assert service.store.one('SELECT COUNT(*) n FROM products')['n'] == 1
-    assert len(service.market_ranking(['Россия'])['rows']) == 1
+    ranking = service.market_ranking(['Россия'])
+    assert not ranking['rows']
+    assert len(ranking['unscored_groups']) == 1
 
 
 def test_structured_official_import_keeps_actual_measure_no_page_fetch(service):

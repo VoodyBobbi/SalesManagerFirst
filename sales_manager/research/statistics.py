@@ -13,7 +13,6 @@ from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile, ZipFile
 
 import openpyxl
-import xlrd
 from bs4 import BeautifulSoup
 from defusedxml.common import DefusedXmlException
 from pypdf import PdfReader
@@ -341,11 +340,20 @@ def _xlsx(content, unpacked_limit=16_000_000):
 
 def _cells(content):
     if content.startswith(_OLE_SIGNATURE):
-        workbook = xlrd.open_workbook(file_contents=content, on_demand=True)
+        try:
+            import xlrd
+        except ImportError as exc:
+            raise FetchError('Для чтения старых таблиц XLS требуется библиотека xlrd.') from exc
+        try:
+            workbook = xlrd.open_workbook(file_contents=content, on_demand=True)
+        except xlrd.XLRDError as exc:
+            raise FetchError('Не удалось открыть статистическую таблицу XLS.') from exc
         try:
             for index in range(min(workbook.nsheets, _MAX_SHEETS)):
                 sheet = workbook.sheet_by_index(index)
                 yield [sheet.row_values(row, end_colx=_MAX_COLUMNS) for row in range(min(sheet.nrows, _MAX_ROWS))]
+        except xlrd.XLRDError as exc:
+            raise FetchError('Не удалось прочитать статистическую таблицу XLS.') from exc
         finally:
             workbook.release_resources()
         return
@@ -421,7 +429,7 @@ def retail_table_facts(content, table, as_of):
                     facts[product] = [fact]
             if facts:
                 return facts
-    except (BadZipFile, xlrd.XLRDError, DefusedXmlException, ParseError, ValueError, KeyError, IndexError,
+    except (BadZipFile, DefusedXmlException, ParseError, ValueError, KeyError, IndexError,
             OverflowError, OSError) as exc:
         raise FetchError('Не удалось прочитать статистическую таблицу.') from exc
     raise FetchError('В статистической таблице нет подтверждённых продаж товаров за актуальный период.')

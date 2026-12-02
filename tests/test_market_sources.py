@@ -138,7 +138,8 @@ def test_rss_category_reads_actual_goods_and_deduplicates_feed_items():
     assert len(result) == 1
     assert result[0].url == 'https://www.retail.ru/news/phones'
     assert result[0].metadata['source_type'] == 'industry_publication'
-    assert fetch.call_count == len(RSSProvider.DEFAULT_URLS)
+    assert fetch.call_count == (len(RSSProvider.DEFAULT_URLS)
+                                + len(RSSProvider.MARKET_INDEXES.get('Россия', ())))
 
 
 def feed_item(url, title='Рынок товаров России', description='Данные исследования'):
@@ -206,3 +207,31 @@ def test_feed_list_is_bounded_at_sixteen_unique_addresses():
     provider = RSSProvider(read, urls)
     assert provider.discover('Россия') == []
     assert read.call_count == provider.last_attempted == 16
+
+
+def test_company_discovery_reads_existing_regional_indexes(monkeypatch):
+    url = 'https://regional.example/news/'
+    monkeypatch.setattr(RSSProvider, 'MARKET_INDEXES', {'Кыргызстан': ((url, r'/article/\d+'),)})
+    monkeypatch.setattr(RSSProvider, 'MARKET_FEEDS', {})
+    monkeypatch.setattr(RSSProvider, 'REGIONAL_DISCOVERY', {})
+    def fetch(address):
+        return {'url': address, 'text': ('<a href="/article/123">Пекарня закупает муку для производства</a>'
+            if address == url else '<rss><channel/></rss>')}
+    provider = RSSProvider(Mock(side_effect=fetch))
+    result = provider.search('мука', 'Кыргызстан')
+    assert any(row.url == 'https://regional.example/article/123' for row in result)
+    assert all(row.country == 'Кыргызстан' for row in result)
+    assert provider.fetch.call_count == len(RSSProvider.DEFAULT_URLS) + 1
+    provider.search('мука', 'Кыргызстан')
+    assert provider.fetch.call_count == len(RSSProvider.DEFAULT_URLS) + 1
+
+
+@pytest.mark.parametrize('product,code', [('пшеничная мука', '1101'), ('сахар', '1701')])
+def test_additional_hs_headings_use_exact_commodity_code(product, code):
+    request = Mock(return_value={'data': []})
+    assert ComtradeProvider(request, year=2025).search(product, 'Россия') == []
+    assert request.call_args.kwargs['params']['cmdCode'] == code
+
+
+def test_generic_flour_is_not_silently_reported_as_wheat_flour():
+    assert ComtradeProvider.commodity('мука') is None

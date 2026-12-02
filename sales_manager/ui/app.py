@@ -135,6 +135,8 @@ class Window(QMainWindow):
         self.research_kind = None
         self.market_rows = []
         self._market_request = 0
+        self._market_started_scope = None
+        self._market_run_id = None
         self._market_loaded_countries = None
         self._market_loading = False
         self.mail_busy = False
@@ -386,8 +388,9 @@ class Window(QMainWindow):
             self._scope_generation += 1
             self._scoped_view = True
             self.countries = selected
-            self.market_rows = []
-            self.market_table.setRowCount(0)
+            self._market_started_scope = None
+            self._market_run_id = None
+            self._clear_market_view()
             self.company_rows = []
             self.company_table.setRowCount(0)
             if self.research_cancel is not None:
@@ -400,8 +403,24 @@ class Window(QMainWindow):
             self.refresh_companies()
             self.restore_research_notices()
 
+    def _clear_market_view(self):
+        self._market_request += 1
+        self._market_loaded_countries = None
+        self.market_rows = []
+        self.market_table.clearSelection()
+        self.market_table.setRowCount(0)
+        self._market_notice_countries = None
+        self.market_research_notice.clear()
+        self.market_research_notice.hide()
+        self.market_hint.setText('Нажмите «Найти товары».')
+        self.market_hint.setToolTip('')
+        self.onboarding.show()
+
     def refresh_market(self):
         if self._closing:
+            return
+        if self._market_started_scope != tuple(self.countries):
+            self._clear_market_view()
             return
         if self._market_loaded_countries != tuple(self.countries):
             self._market_loaded_countries = None
@@ -417,17 +436,21 @@ class Window(QMainWindow):
         request = self._market_request
         countries = tuple(self.countries)
         options = {'scoped': True} if self._scoped_view else {}
+        if self._market_started_scope != countries:
+            return
         self._market_loading = True
 
         def loaded(ranking):
-            if request == self._market_request and countries == tuple(self.countries):
+            if (request == self._market_request and countries == tuple(self.countries)
+                    and self._market_started_scope == countries):
                 self._market_loaded_countries = countries
                 self._show_market(ranking)
                 self.restore_research_notices()
 
         def finished():
             self._market_loading = False
-            if not self._closing and request != self._market_request:
+            if (not self._closing and request != self._market_request
+                    and self._market_started_scope == tuple(self.countries)):
                 self._load_market()
 
         self.submit(lambda emit: market_ranking(self.store, list(countries), **options), loaded, finished=finished)
@@ -482,12 +505,14 @@ class Window(QMainWindow):
         countries = list(self.countries)
         review = next((row.get('trend') for row in self.market_rows if row['id'] == product_id), None)
         generation = self._scope_generation
+        request = self._market_request
         options = {'scoped': True} if self._scoped_view else {}
         if review:
             options['review'] = review
         self.submit(lambda emit: market_evidence(self.store, product_id, countries, **options),
                     lambda sources: SourcesDialog(sources, self).exec()
-                    if generation == self._scope_generation and countries == self.countries else None)
+                    if (generation == self._scope_generation and countries == self.countries
+                        and request == self._market_request) else None)
 
     def show_import_statistics(self):
         sources = import_statistics(self.store, self.countries)
@@ -746,7 +771,7 @@ class Window(QMainWindow):
     def start_companies(self):
         if self.product_id:
             signature = json.dumps(self.countries, ensure_ascii=False)
-            run = self.store.one("SELECT id,kind FROM job_runs WHERE product_id=? AND countries=? AND kind='companies' AND status IN ('paused','failed','running','interrupted','complete_partial') ORDER BY id DESC LIMIT 1", (self.product_id, signature))
+            run = self.store.one("SELECT id,kind FROM job_runs WHERE product_id=? AND countries=? AND kind='companies' AND status IN ('paused','failed','running','interrupted','complete_partial') AND reason!='user' ORDER BY id DESC LIMIT 1", (self.product_id, signature))
             self.start_research('companies', run_id=run['id'] if run else None,
                                 manual_resume=bool(run and run['kind'].startswith('manual:')))
         else:
@@ -774,7 +799,7 @@ class Window(QMainWindow):
             FROM job_queue q WHERE q.run_id=r.id AND json_extract(q.payload,'$.manual')=1
             ORDER BY q.id LIMIT 1) AS url FROM job_runs r
             WHERE r.product_id=? AND r.countries=? AND r.kind LIKE 'manual:%'
-            AND r.status IN ('paused','failed','running','interrupted','complete_partial')
+            AND r.status IN ('paused','failed','running','interrupted','complete_partial') AND r.reason!='user'
             AND EXISTS (SELECT 1 FROM job_queue q WHERE q.run_id=r.id AND q.status!='done')
             ORDER BY r.id DESC""", (self.product_id, json.dumps(self.countries, ensure_ascii=False)))
 
@@ -815,6 +840,13 @@ class Window(QMainWindow):
         visible_scope = countries == self.countries and (kind == 'market' or product_id == self.product_id)
         self.clear_guide()
         if kind == 'market' and visible_scope:
+            if not recovery:
+                self._clear_market_view()
+                self._market_started_scope = tuple(countries)
+                self._market_run_id = None
+                self._market_notice_countries = None
+                self._scoped_view = True
+                self.store.set_setting('research.scoped_view', True)
             self._market_run_snapshot = False
             self.clear_guide()
             self.market_research_notice.setText('Идёт исследование рынка…')
@@ -876,6 +908,7 @@ class Window(QMainWindow):
     def research_done(self, result):
         if isinstance(result, dict):
             if self.research_kind == 'market':
+                self._market_run_id = result.get('run_id', self._market_run_id)
                 self._market_notice_countries = json.dumps(self.countries, ensure_ascii=False)
                 self.clear_guide()
                 message = result.get('message')
@@ -919,8 +952,6 @@ class Window(QMainWindow):
             check.setEnabled(True)
         self.market_start.show()
         self.company_start.show()
-        if refresh and kind == 'market' and not getattr(self, '_market_run_snapshot', False):
-            self.refresh_market()
         if refresh:
             self.refresh_companies()
         self.update_resume_labels()
@@ -954,6 +985,10 @@ class Window(QMainWindow):
         signature = json.dumps(self.countries, ensure_ascii=False)
         for kind, product_id, widget in (('market', None, self.market_research_notice),
                                          ('companies', self.product_id, self.company_research_notice)):
+            if kind == 'market' and self._market_started_scope != tuple(self.countries):
+                widget.clear()
+                widget.hide()
+                continue
             if kind == 'companies':
                 row = self.store.one("""SELECT kind,status,message FROM job_runs WHERE
                     (kind='companies' OR kind LIKE 'manual:%') AND product_id IS ? AND countries=?
@@ -961,10 +996,11 @@ class Window(QMainWindow):
                                      (product_id, signature))
             else:
                 row = self.store.one('SELECT status,message FROM job_runs WHERE kind=? AND product_id IS ? AND countries=? ORDER BY id DESC LIMIT 1', (kind, product_id, signature))
-            if kind == 'market' and row:
-                latest = self.store.one("SELECT id FROM job_runs WHERE kind='market' AND product_id IS NULL AND countries=? ORDER BY id DESC LIMIT 1", (signature,))
-                text = market_summary(self.store, latest['id'], self.countries, count=len(self.market_rows))['message']
-            elif kind == 'market' and getattr(self, '_market_notice_countries', None) == signature:
+            if kind == 'market' and self._market_run_id is not None:
+                text = market_summary(self.store, self._market_run_id, self.countries, count=len(self.market_rows))['message']
+            elif kind == 'market':
+                # No run id has been delivered for the active request yet.
+                # Never read an older run's notice or assume it is a company.
                 text = widget.text()
             else:
                 if row and (row['status'] == 'complete_partial' or (
@@ -1000,6 +1036,9 @@ class Window(QMainWindow):
             GROUP BY r.id ORDER BY ready_at,r.id""")
         for run in runs:
             if run['id'] in self._recovery_attempted:
+                continue
+            if run['kind'] == 'market' and (
+                    run['id'] != self._market_run_id or self._market_started_scope != tuple(self.countries)):
                 continue
             if run['reason'] == 'ai_pending' and (
                     not self.store.get_setting('ai.auto_assess', True) or not self.secrets.get('gigachat_key')):
@@ -1208,9 +1247,16 @@ class Window(QMainWindow):
         search_layout.addWidget(self.source_list)
         self.source_enabled = {}
         self.source_keys = {}
+        self._source_key_generations = {}
         self.source_status = {}
         self.source_usage = {}
         self.source_checks = {}
+        # Source selection belongs to the research engine, not the user.
+        # Keep the legacy settings keys for compatibility and test isolation.
+        automatic = {f'search.{name}_enabled': True
+                     for name in (*KEYLESS_SOURCES, 'firecrawl', 'tavily')}
+        if not self.store.get_setting('search.automatic_sources_v1', False):
+            apply_settings(self.store, self.secrets, {**automatic, 'search.automatic_sources_v1': True}, {})
         for name, title in {**KEYLESS_SOURCES, **KEYED_SOURCES}.items():
             keyed = name in KEYED_SOURCES
             card = QGroupBox(title)
@@ -1218,10 +1264,11 @@ class Window(QMainWindow):
             card_grid = QGridLayout(card)
             card_grid.setColumnStretch(1, 1)
             enabled = QCheckBox('Использовать')
-            enabled.setChecked(self.store.get_setting('search.' + name + '_enabled', (not keyed and name not in ('catalog', 'procurement')) or name in ('firecrawl', 'tavily')))
+            enabled.setChecked(self.store.get_setting('search.' + name + '_enabled', not keyed or name in ('firecrawl', 'tavily')))
             enabled.setToolTip('Firecrawl может работать без ключа в доступной бесплатной квоте.' if name == 'firecrawl' else 'Включить источник для поиска')
             self.source_enabled[name] = enabled
-            card_grid.addWidget(enabled, 0, 0)
+            enabled.setParent(card)
+            enabled.hide()
             if keyed:
                 key_input = field('Необязательный ключ' if name == 'firecrawl' else 'API-ключ', True)
                 key_input.setText(self.secrets.get(name + '_key'))
@@ -1301,12 +1348,17 @@ class Window(QMainWindow):
         self.search_usage_timer.setSingleShot(True)
         self.search_usage_timer.setInterval(250)
         self.search_usage_timer.timeout.connect(self.update_search_usage)
-        for key_input in self.source_keys.values():
-            key_input.textChanged.connect(lambda *_: self.search_usage_timer.start())
+        for name, key_input in self.source_keys.items():
+            self._source_key_generations[name] = 0
+            key_input.textChanged.connect(lambda _, source=name: self._source_key_changed(source))
         for enabled in self.source_enabled.values():
             enabled.toggled.connect(lambda *_: self.search_usage_timer.start())
         self.update_ai_status()
         self.update_search_usage()
+
+    def _source_key_changed(self, name):
+        self._source_key_generations[name] += 1
+        self.search_usage_timer.start()
 
     def mail_provider_changed(self, *_):
         self.mail_advanced.hide()
@@ -1523,10 +1575,11 @@ class Window(QMainWindow):
             usable = (enabled and name not in UNVERIFIABLE_KEYS
                       and not (name == 'firecrawl' and keys.get(name))
                       and (name not in KEYED_SOURCES or name == 'firecrawl' or keys.get(name)))
-            text = 'Работает' if usable and state.get('status') in ('Работает', 'Нет результатов') and state.get('checked_at') else 'Неактивен'
+            text = 'Работает' if usable and state.get('status') == 'Работает' and state.get('checked_at') else 'Неактивен'
             if name == self._checking_source:
                 text = 'Проверяется…'
             widget.setText(text)
+            widget.setStyleSheet('color: ' + COLORS['success' if text == 'Работает' else 'muted'] + ';')
             widget.setToolTip(state.get('message', 'Нажмите «Проверить» для проверки источника.')
                               if enabled else 'Источник отключён.')
             self.source_checks[name].setEnabled(name not in UNVERIFIABLE_KEYS and not self.search_check_busy
@@ -1591,7 +1644,9 @@ class Window(QMainWindow):
             return
         enabled = self.source_enabled[name].isChecked()
         key_widget = self.source_keys.get(name)
-        credentials = {name + '_key': key_widget.text().strip()} if key_widget is not None else {}
+        checked_key = key_widget.text().strip() if key_widget is not None else None
+        key_generation = self._source_key_generations.get(name)
+        credentials = {name + '_key': checked_key} if key_widget is not None else {}
         try:
             apply_settings(self.store, self.secrets, {f'search.{name}_enabled': enabled}, credentials)
         except Exception as exc:
@@ -1603,6 +1658,10 @@ class Window(QMainWindow):
         token = self._settings_cancel = threading.Event()
         self.update_search_usage()
         def done(result):
+            if key_widget is not None and (key_widget.text().strip() != checked_key
+                    or self._source_key_generations.get(name) != key_generation
+                    or self.secrets.get(name + '_key') != checked_key):
+                return
             if isinstance(result, dict):
                 apply_settings(self.store, self.secrets, result['settings'], {})
                 self.guide(result['message'], settings=True, tone='error' if result.get('failed') else 'info')

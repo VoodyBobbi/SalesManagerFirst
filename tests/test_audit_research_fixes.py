@@ -269,12 +269,15 @@ def test_account_verification_error_is_not_hidden_by_missing_billing_proof(servi
     assert status['status'] == error.status and status['retry_until'] > 0
 
 
-def test_tavily_connection_test_uses_one_usage_request_and_no_search_credit(service):
+def test_tavily_connection_test_verifies_free_quota_and_reserves_one_search(service):
     service.secrets.get = Mock(side_effect=lambda name, *_: 'key' if name == 'tavily_key' else '')
     service.store.set_setting('search.tavily_enabled', True)
     response = {'account': {'current_plan': 'Researcher', 'plan_limit': 1000, 'plan_usage': 120,
                             'paygo_limit': 0, 'paygo_usage': 0}, 'key': {'limit': None, 'usage': 10}}
-    with patch('sales_manager.research.service.json_http', return_value=response) as request:
+    results = {'results': [{'url': 'https://example.org/market', 'title': 'Рынок кофе', 'content': 'Результат теста'}]}
+    with patch('sales_manager.research.service.json_http', side_effect=[response, results]) as request:
         assert 'Соединение проверено' in service.test_provider('tavily')
-    request.assert_called_once_with('GET', 'https://api.tavily.com/usage', headers={'Authorization': 'Bearer key'})
-    assert service.provider_status('tavily')['quota'] == 880
+    assert [call.args[:2] for call in request.call_args_list] == [
+        ('GET', 'https://api.tavily.com/usage'), ('POST', 'https://api.tavily.com/search')]
+    assert service.provider_status('tavily')['quota'] == 879
+    assert service.provider_status('tavily')['status'] == 'Работает'

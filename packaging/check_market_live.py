@@ -1,4 +1,4 @@
-"""Opt-in real RSS market check, isolated from user data, accounts and credentials."""
+"""Opt-in real market check, isolated from user data, accounts and credentials."""
 import argparse
 import hashlib
 import json
@@ -23,17 +23,24 @@ class EmptySecrets:
         return default
 
 
-def check(directory, request_limit=90, timeout=240, replay_from=None, countries=None, feeds_only=False):
+def check(directory, request_limit=90, timeout=1200, replay_from=None, countries=None, feeds_only=False):
     from sales_manager.core.diagnostics import configure_diagnostics
     countries = countries or ['Россия']
     destination = Path(directory).resolve()
     destination.mkdir(parents=True, exist_ok=True)
+    if (destination / 'research.sqlite3').exists():
+        raise ValueError('Для независимой проверки укажите новый каталог без предыдущей базы.')
     snapshots = destination / 'responses'
     snapshots.mkdir(exist_ok=True)
     configure_diagnostics(destination)
     store = Store(destination / 'research.sqlite3')
+    # Replay captures only fetched documents; do not make JSON API requests
+    # during replay. Live runs exercise all available open market adapters.
+    from sales_manager.research.registry import market_source_names
+    providers = {'rss'} if replay_from or feeds_only else (
+        set(market_source_names()) & set(KEYLESS_PROVIDERS) | {'firecrawl'})
     for name in {*KEYED_PROVIDERS, *KEYLESS_PROVIDERS}:
-        store.set_setting('search.' + name + '_enabled', name == 'rss')
+        store.set_setting('search.' + name + '_enabled', name in providers)
     store.set_setting('search.rss_urls', RSSProvider.DEFAULT_URLS)
     store.set_setting('search.free_confirmed', False)
     store.set_setting('search.request_limit', request_limit)
@@ -99,6 +106,12 @@ def check(directory, request_limit=90, timeout=240, replay_from=None, countries=
 
     try:
         result = service.research_market(countries, emit, cancel)
+        while result['status'] == 'paused' and not cancel.is_set():
+            row = store.one("""SELECT MIN(COALESCE(json_extract(payload,'$.ready_at'),0)) ready
+                FROM job_queue WHERE run_id=? AND status IN ('pending','deferred')""", (result['run_id'],))
+            if cancel.wait(max(0.1, (row['ready'] or 0) - time.time())):
+                break
+            result = service.resume_market(result['run_id'], countries, emit, cancel)
     except Exception as exc:
         result = {'status': 'error', 'error': type(exc).__name__ + ': ' + str(exc)}
         emit(result['error'])
@@ -111,7 +124,7 @@ def check(directory, request_limit=90, timeout=240, replay_from=None, countries=
             checked_at=datetime.now(timezone.utc).isoformat(),
             seconds=round(time.monotonic() - started, 3),
             cpu_seconds=round(time.process_time() - cpu_started, 3),
-            countries=countries, providers=['rss'], feed_urls=RSSProvider.DEFAULT_URLS,
+            countries=countries, providers=sorted(providers), feed_urls=RSSProvider.DEFAULT_URLS,
             mode='reprocessed_saved_responses' if replay_root else 'live_network',
             replay_source=str(replay_root) if replay_root else None,
             network_attempts=0 if replay_root else len(requests),
@@ -128,6 +141,17 @@ def check(directory, request_limit=90, timeout=240, replay_from=None, countries=
             queue=store.query('SELECT status,COUNT(*) n FROM job_queue GROUP BY status'),
             transport=requests, progress=progress,
         )
+        selected = set(service._countries(countries))
+        rows = ranking.get('rows', [])
+        result['positive_control_passed'] = bool(
+            result.get('status') == 'complete' and rows and not cancel.is_set()
+            and not any(item['status'] in ('pending', 'running', 'deferred') for item in result['queue'])
+            and all(type(row.get('demand_percent')) in (int, float)
+                    and 0 <= row['demand_percent'] <= 100
+                    and row.get('index_inputs')
+                    and all(market.get('country') in selected for market in row['index_inputs'])
+                    and result['facts'].get(row['name']) for row in rows)
+            and result['ai_usage'] == 0)
         (destination / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
         print(json.dumps({key: result[key] for key in ('status', 'seconds', 'new_usage_records', 'ai_usage')}, ensure_ascii=False), flush=True)
         print(json.dumps([{'name': row['name'], 'basis': row['basis'], 'sources': row['count']}
@@ -141,10 +165,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--directory', default='build/live-market-v13')
     parser.add_argument('--request-limit', type=int, default=90)
-    parser.add_argument('--timeout', type=int, default=240)
+    parser.add_argument('--timeout', type=int, default=1200)
     parser.add_argument('--replay-from', help='Reprocess captured responses without any network requests')
     parser.add_argument('--countries', nargs='+')
     parser.add_argument('--feeds-only', action='store_true', help='Use only the common default feeds in paired comparisons')
     arguments = parser.parse_args()
-    check(arguments.directory, arguments.request_limit, arguments.timeout, arguments.replay_from,
-          arguments.countries, arguments.feeds_only)
+    result = check(arguments.directory, arguments.request_limit, arguments.timeout, arguments.replay_from,
+                   arguments.countries, arguments.feeds_only)
+    raise SystemExit(0 if result['positive_control_passed'] else 1)
