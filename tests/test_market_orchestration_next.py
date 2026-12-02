@@ -92,7 +92,8 @@ def assert_short_summary(result):
 
 def test_registry_counts_market_capabilities_and_new_adapter_automatically(market_case, monkeypatch):
     store, research = market_case
-    assert set(market_source_names()) == {'tavily', 'serper', 'exa', 'firecrawl', 'jina', 'gdelt', 'rss', 'procurement', 'comtrade'}
+    assert set(market_source_names()) == {
+        'tavily', 'serper', 'exa', 'firecrawl', 'jina', 'gdelt', 'rss', 'procurement', 'comtrade', 'eurostat'}
 
     class AddedAdapter:
         def __init__(self, request):
@@ -150,6 +151,35 @@ def test_gdelt_failure_does_not_block_rss_or_erase_results(market_case, monkeypa
     assert result['status'] == 'paused' and result['pending'] == 0
     assert result['deferred'] > 0
     assert_short_summary(result)
+
+
+def test_long_limit_publishes_verified_results_and_retains_source_tasks(market_case, monkeypatch):
+    store, research = market_case
+    texts = {}
+    feed = Feed(goods_results(['смартфон', 'ноутбук'], texts))
+    delay = 3600
+    limited = Answering([RateLimitError('HTTP 429', retry_after=delay)])
+    monkeypatch.setattr(research, '_providers', lambda: {'rss': feed, 'exa': limited})
+    monkeypatch.setattr(research, '_page', saved_page_loader(store, texts))
+    earliest = time.time() + delay - 1
+
+    result = research.research_market(['Россия'])
+    assert result['status'] == 'complete_partial' and result['reason'] == 'source_cooldown'
+    assert result['count'] == 2 and result['deferred'] > 0 and result['pending'] == 0
+    assert_short_summary(result)
+    delayed = store.query("""SELECT json_extract(payload,'$.ready_at') ready_at
+        FROM job_queue WHERE run_id=? AND status='deferred'""", (result['run_id'],))
+    assert min(task['ready_at'] for task in delayed) >= earliest
+    assert len(limited.calls) == 1
+    assert market_summary(store, result['run_id'], ['Россия'], count=2)['message'].startswith('Результаты доступны.')
+
+    clock = type('Clock', (), {'time': staticmethod(lambda: time.time() + delay + 5),
+                               'monotonic': staticmethod(time.monotonic)})
+    monkeypatch.setattr(module, 'time', clock)
+    resumed = research.resume_market(result['run_id'], ['Россия'])
+    assert resumed['run_id'] == result['run_id'] and resumed['status'] == 'complete'
+    assert resumed['count'] == 2 and resumed['deferred'] == 0
+    assert len(limited.calls) > 1 and feed.calls == 1
 
 
 def test_four_goods_do_not_stop_remaining_categories(market_case, monkeypatch):
@@ -278,13 +308,19 @@ def test_unknown_billing_key_is_never_sent_to_a_search_endpoint(market_case, mon
         store.set_setting(f'search.{name}_enabled', True)
         research.secrets.values[name + '_key'] = 'synthetic-key'
     monkeypatch.setattr(research, '_access_request', Mock(return_value={}))
-    search = Mock(return_value={'data': {'web': []}})
+    def public_only(method, url, **kwargs):
+        assert method == 'POST'
+        assert not {'Authorization', 'x-api-key'} & kwargs.get('headers', {}).keys()
+        if url == 'https://mcp.exa.ai/mcp':
+            return {'result': {'content': []}}
+        assert url == 'https://api.firecrawl.dev/v2/search'
+        return {'data': {'web': []}}
+    search = Mock(side_effect=public_only)
     monkeypatch.setattr(research, '_json', search)
     result = research.research_market(['Россия'])
     assert result['sources_used'] == 0 and result['successful_sources'] == []
-    assert search.called
-    assert all(call.args[:2] == ('POST', 'https://api.firecrawl.dev/v2/search')
-               and not call.kwargs.get('headers') for call in search.call_args_list)
+    assert {call.args[1] for call in search.call_args_list} == {
+        'https://api.firecrawl.dev/v2/search', 'https://mcp.exa.ai/mcp'}
 
 
 def test_expired_verified_access_can_be_refreshed_before_background_search(market_case, monkeypatch):

@@ -30,12 +30,14 @@ def test_measured_neutral_is_not_the_same_as_missing():
     assert result[1]['index_inputs'][0]['dimensions'] == {'change': 0}
 
 
-def test_comparable_sales_order_and_missing_country_no_penalty():
+def test_comparable_sales_order_and_partial_country_coverage():
     facts = [fact(1, value=100), fact(2, value=200)]
     alone = market_index(facts, ['Россия'], DAY)
     together = market_index(facts, ['Россия', 'Казахстан'], DAY)
     assert alone[2]['demand_percent'] > alone[1]['demand_percent']
-    assert all(alone[pid]['demand_percent'] == together[pid]['demand_percent'] for pid in alone)
+    assert all(0 < together[pid]['demand_percent'] < alone[pid]['demand_percent'] for pid in alone)
+    assert all(together[pid]['country_coverage'] == .5 for pid in alone)
+    assert together[2]['demand_percent'] > together[1]['demand_percent']
     assert market_index(facts, ['Казахстан'], DAY) == {}
 
 

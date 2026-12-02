@@ -8,8 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from sales_manager.research.providers import ProviderError, QuotaError, SearchResult
-from sales_manager.research.service import Paused, ResearchService
+from sales_manager.research.providers import ProviderError, QuotaError, RateLimitError, SearchResult, TransientProviderError
+from sales_manager.research.service import ADAPTER_MAX_FAILURES, Paused, ResearchService
 from sales_manager.research.safe_http import FetchError, FetchResult, SafeFetcher
 from sales_manager.storage import Store
 
@@ -36,6 +36,45 @@ def test_failed_source_is_attempted_once_while_healthy_plan_drains(research):
     assert broken.search.call_count == 1 and healthy.search.call_count == 3
     assert result['count'] == 0 and result['reason'] == 'sources_exhausted'
     assert research.store.one('PRAGMA integrity_check')['integrity_check'] == 'ok'
+
+
+def test_adapter_failure_limit_survives_restarts_without_dropping_healthy_work(tmp_path, monkeypatch):
+    monkeypatch.setattr('sales_manager.research.service.MARKET_RETRY_GRACE', 0)
+    passed_seconds = 0
+    clock = SimpleNamespace(time=lambda: time.time() + passed_seconds, monotonic=time.monotonic)
+    monkeypatch.setattr('sales_manager.research.service.time', clock)
+    errors = [TransientProviderError('Timeout', retry_after=60), RateLimitError('Slow down', retry_after=60)]
+    broken = Mock(search=Mock(side_effect=errors * ADAPTER_MAX_FAILURES))
+    healthy = Mock(search=Mock(return_value=[]))
+    providers = {'unstable': broken, 'stable': healthy}
+    tasks = [query(source, f'товар {number}') for number in range(8) for source in providers]
+    path = tmp_path / 'recover.sqlite3'
+    saved_run = None
+    recovered = False
+    for _ in range(ADAPTER_MAX_FAILURES + 2):
+        store = Store(path)
+        try:
+            result = ResearchService(store, SimpleNamespace(get=lambda name: ''))._run(
+                'market', None, ['Россия'], tasks, providers, lambda _: None, None, run_id=saved_run)
+            if saved_run is not None:
+                assert result['run_id'] == saved_run
+                recovered = True
+            saved_run = result['run_id']
+            if result['status'] == 'complete':
+                assert result['pending'] == 0 and result['deferred'] == 0
+                assert store.one("SELECT COUNT(*) n FROM job_queue WHERE status='skipped'")['n'] > 0
+                break
+            assert result['status'] == 'paused'
+            ready = store.one("""SELECT MIN(ready) ready FROM (
+                SELECT MAX(COALESCE(json_extract(payload,'$.ready_at'),0),
+                           COALESCE(json_extract(payload,'$.lane_ready_at'),0)) ready
+                FROM job_queue WHERE status='deferred')""")['ready']
+        finally:
+            store.close()
+        passed_seconds += max(0, ready - clock.time()) + 1
+    assert recovered and result['status'] == 'complete'
+    assert broken.search.call_count == ADAPTER_MAX_FAILURES
+    assert healthy.search.call_count == 8
 
 
 def test_cached_response_replayed_after_crash_before_task_commit(research, monkeypatch):

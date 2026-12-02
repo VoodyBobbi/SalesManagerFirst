@@ -6,7 +6,7 @@ import re
 import ssl
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from dataclasses import asdict, dataclass, field
 from urllib.parse import quote, urlencode, urljoin, urlsplit
@@ -16,18 +16,20 @@ import httpx
 from .normalization import COUNTRY_CODES, COUNTRY_QIDS, osm_filters
 from .geography import COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, REGIONS, canonical_countries
 from .safe_http import USER_AGENT, FetchError
-from .statistics import STATISTICS_SOURCES
+from .statistics import EUROSTAT_SERIES, STATISTICS_SOURCES
 from .public_sources import source_urls
 from .trade_reference import reporter_codes, commodity_code
 from .localized_market import local_product_name
 
 KEYED_PROVIDERS = {'tavily': 'Tavily', 'serper': 'Serper', 'exa': 'Exa',
                    'firecrawl': 'Firecrawl', 'jina': 'Jina Search'}
+ANONYMOUS_KEYED_PROVIDERS = frozenset({'exa', 'firecrawl'})
+EXA_PUBLIC_SEARCH = 'https://mcp.exa.ai/mcp'
 KEYLESS_PROVIDERS = {'overpass': 'OpenStreetMap / Overpass', 'gdelt': 'GDELT',
                      'wikidata': 'Wikidata', 'mediawiki': 'Wikipedia / MediaWiki', 'rss': 'RSS',
                      'catalog': 'Публичные каталоги', 'procurement': 'Публикации закупок',
                      'ted': 'TED — закупки ЕС',
-                     'comtrade': 'UN Comtrade — импорт товаров'}
+                     'comtrade': 'UN Comtrade — импорт товаров', 'eurostat': 'Eurostat — расходы домохозяйств'}
 NO_SOURCES_MESSAGE = 'Сейчас нет доступных источников поиска.'
 OVERPASS_URL = 'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
 OVERPASS_ENDPOINTS = (OVERPASS_URL, 'https://overpass-api.de/api/interpreter',
@@ -124,51 +126,68 @@ class SearchResult:
         return asdict(self)
 
 _http_client = None
+_public_http_client = None
 _http_client_lock = threading.Lock()
 
 
-def _provider_client():
-    global _http_client
+def _provider_client(*, public_search=False):
+    global _http_client, _public_http_client
     with _http_client_lock:
-        if _http_client is not None:
-            return _http_client
+        existing = _public_http_client if public_search else _http_client
+        if existing is not None:
+            return existing
         try:
             import truststore
             context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         except ImportError:
             context = ssl.create_default_context()
-        _http_client = httpx.Client(timeout=httpx.Timeout(30, connect=10, pool=5),
-                                   limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
-                                   follow_redirects=False, verify=context, trust_env=False,
-                                   headers={'User-Agent': USER_AGENT})
-        return _http_client
+        client = httpx.Client(timeout=httpx.Timeout(30, connect=10, pool=5),
+                              limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
+                              follow_redirects=False, verify=context, trust_env=public_search,
+                              headers={'User-Agent': USER_AGENT})
+        if public_search:
+            _public_http_client = client
+        else:
+            _http_client = client
+        return client
 
 
 @atexit.register
 def close_provider_http():
-    global _http_client
-    with _http_client_lock:
-        if _http_client is not None:
-            _http_client.close()
-            _http_client = None
+    cancel_provider_http()
 
 
 def cancel_provider_http():
     """Interrupt the active provider connection when the user cancels research."""
-    global _http_client
+    global _http_client, _public_http_client
     with _http_client_lock:
-        client, _http_client = _http_client, None
-    if client is not None:
+        clients = _http_client, _public_http_client
+        _http_client = _public_http_client = None
+    for client in (item for item in clients if item is not None):
         try:
             client.close()
         except Exception:
             pass
 
 
+def _event_stream_response(data, response_id):
+    for event in re.split(r'\r?\n\r?\n', data.decode('utf-8')):
+        fields = [line[5:].lstrip() for line in event.splitlines() if line.startswith('data:')]
+        if fields:
+            message = json.loads('\n'.join(fields))
+            if isinstance(message, dict) and message.get('id') == response_id:
+                return message
+    return None
+
+
 def json_http(method, url, **kwargs):
     """Only fixed provider endpoints are passed here; page URLs use SafeFetcher."""
     try:
-        with _provider_client().stream(method, url, **kwargs) as response:
+        # Use the configured network route for the credential-free public
+        # Exa service. Protected provider calls retain the dedicated client.
+        public_search = url == EXA_PUBLIC_SEARCH
+        client = _provider_client(public_search=True) if public_search else _provider_client()
+        with client.stream(method, url, **kwargs) as response:
             if (response.status_code in (401, 403) and url.startswith('https://api.firecrawl.dev/')
                     and not kwargs.get('headers', {}).get('Authorization')):
                 raise MissingKeyError('Firecrawl не разрешает поиск без ключа с этого IP. Используйте другие открытые источники.')
@@ -178,11 +197,14 @@ def json_http(method, url, **kwargs):
                 if len(data) > 6_000_000:
                     raise ProviderError('Ответ источника превышает допустимый размер.')
             try:
-                value = json.loads(data)
+                if public_search and response.headers.get('content-type', '').startswith('text/event-stream'):
+                    value = _event_stream_response(data, kwargs.get('json', {}).get('id'))
+                else:
+                    value = json.loads(data)
             except (ValueError, UnicodeError) as exc:
                 check_response(response.status_code, {}, response.headers)
                 raise InvalidResponseError('Источник вернул некорректный JSON; данные не добавлены.') from exc
-            check_response(response.status_code, value, response.headers)
+            check_response(response.status_code, {} if public_search else value, response.headers)
             if not isinstance(value, dict):
                 raise InvalidResponseError('Неожиданный формат ответа источника.')
             return value
@@ -206,7 +228,7 @@ class ExaProvider:
 
     def search(self, query, country, limit=10):
         if not self.key:
-            raise MissingKeyError('Ключ Exa не задан. Добавьте его в настройках.')
+            return self._public_search(query, country, limit)
         data = self.request('POST', 'https://api.exa.ai/search',
                             headers={'x-api-key': self.key},
                             json={'query': query, 'type': 'lite', 'numResults': min(limit, 10),
@@ -215,6 +237,45 @@ class ExaProvider:
         return [SearchResult(r['url'], r.get('title', ''), r.get('text', '')[:5000], country,
                              r.get('publishedDate', ''), {'provider': self.name})
                 for r in rows(data, 'results') if isinstance(r, dict) and r.get('url')]
+
+    def _public_search(self, query, country, limit):
+        # Exa's hosted web search has a separate anonymous quota. Keep
+        # credentials, paid tools, and metered API endpoints out of this call.
+        limit = max(1, min(limit, 5))
+        data = self.request('POST', EXA_PUBLIC_SEARCH, headers={'Accept': 'application/json, text/event-stream'},
+                            json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                                  'params': {'name': 'web_search_exa',
+                                             'arguments': {'query': query, 'numResults': limit}}})
+        result = data.get('result')
+        content = result.get('content') if isinstance(result, dict) else None
+        if not isinstance(content, list) or result.get('isError'):
+            error = data.get('error')
+            message = ' '.join(item.get('text', '') for item in (content if isinstance(content, list) else ())
+                               if isinstance(item, dict) and isinstance(item.get('text'), str))
+            if isinstance(error, dict):
+                message += ' ' + str(error.get('message', ''))
+            if re.search(r'\brate\s+limit|\b429\b|\bquota\b', message, re.I):
+                raise RateLimitError('Бесплатный лимит Exa временно исчерпан.', retry_after=60)
+            raise InvalidResponseError('Бесплатный поиск Exa не вернул поисковую выдачу.')
+        found = []
+        seen = set()
+        for item in content:
+            if not isinstance(item, dict) or item.get('type') != 'text' or not isinstance(item.get('text'), str):
+                continue
+            for block in re.split(r'\n\s*---\s*\n(?=\s*Title:\s)', item['text'].strip()):
+                match = re.match(r'^Title:[ \t]*(?P<title>[^\r\n]*)\r?\nURL:[ \t]*(?P<url>https?://\S+)'
+                                 r'(?:\r?\nPublished:[ \t]*(?P<date>[^\r\n]*))?', block)
+                if not match or match['url'] in seen:
+                    continue
+                seen.add(match['url'])
+                date = match['date'] or ''
+                snippet = block.partition('Highlights:')[2].strip()
+                found.append(SearchResult(match['url'], match['title'].strip(), snippet[:5000], country,
+                                          date if re.match(r'^20\d\d-\d\d-\d\d', date) else '',
+                                          {'provider': self.name}))
+                if len(found) == limit:
+                    return found
+        return found
 
 class FirecrawlProvider:
     name = 'firecrawl'
@@ -727,12 +788,18 @@ class RSSProvider:
     REGIONAL_DISCOVERY = {'Казахстан': ('https://www.inform.kz/',),
                           'Беларусь': ('https://interfax.by/',)}
     MARKET_FEEDS = {
+        canonical_countries(('DE',))[0]: (
+            'https://www.destatis.de/SiteGlobals/Functions/RSSFeed/DE/RSSNewsfeed/Aktuell.xml?nn=241288',
+        ),
         'Молдова': ('https://www.moldpres.md/config/rss.php?lang=rus', 'https://agroexpert.md/rus/feed/'),
         'Таджикистан': ('https://www.stat.tj/ru/feed/',),
     }
     # Public editorial indexes with article URLs on the same site. These sites
     # publish fresh material but do not advertise a usable Russian RSS feed.
     MARKET_INDEXES = {
+        canonical_countries(('DE',))[0]: (
+            ('https://www.ziv-zweirad.de/marktdaten-archiv/', r'/20\d{2}/\d{2}/\d{2}/[^/]+/?'),
+        ),
         'Россия': (
             ('https://mvideoeldorado.ru/ru/press-center/press-releases',
              r'/ru/press-centr/press-relizy/detail/\d+/?'),
@@ -1168,8 +1235,18 @@ class ComtradeProvider:
         return output[:limit]
 
 
+class EurostatProvider:
+    name = 'eurostat'
+
+    def __init__(self, request=json_http):
+        self.request = request
+
+    def household_expenditure(self, country):
+        return self.request('GET', EUROSTAT_SERIES[country].url, headers={'Accept': 'application/json'})
+
+
 class TEDProvider:
-    """Public EU procurement notices, queried by buyer country and title."""
+    """Public EU calls for supplies, linked to the published buyer details."""
     name = 'ted'
     COUNTRIES = dict(zip(
         'AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE'.split(),
@@ -1178,6 +1255,29 @@ class TEDProvider:
 
     def __init__(self, request=json_http):
         self.request = request
+
+    @staticmethod
+    def notice_cutoff():
+        return (datetime.now(timezone.utc).date() - timedelta(days=450)).isoformat()
+
+    @staticmethod
+    def matches_title(term, title):
+        from .normalization import clean_text, product_phrase
+        term = clean_text(' '.join(re.findall(r'[^\W_]+', term)))
+        if term.casefold() == 'café':
+            title = re.sub(r'\bCAF\b', '', title)
+        if not term:
+            return False
+        title = clean_text(title)
+        plural = term + 's' if term.isalpha() and not term.endswith('s') else term
+        for form in dict.fromkeys((term, plural)):
+            for match in product_phrase(form).finditer(title):
+                qualifier = title[max(0, match.start() - 70):match.start()]
+                if not re.search(r'\b(?:accessories|cases?|covers?|machines?|zubehör|hüllen|'
+                                 r'accessoires|housses?|аксессуар\w*|чехл\w*|машин\w*)\s+'
+                                 r'(?:(?:des|les|the|для|for|für|de|pour|à|fuer)\s+){1,2}$', qualifier, re.I):
+                    return True
+        return False
 
     @staticmethod
     def _texts(value):
@@ -1190,7 +1290,6 @@ class TEDProvider:
         return []
 
     def search(self, query, country, limit=10):
-        from .normalization import matches_product
         selected = canonical_countries((country,))
         if not selected:
             return []
@@ -1199,28 +1298,53 @@ class TEDProvider:
         term = ' '.join(re.findall(r'[^\W_]+', query))[:150]
         if not code or not term:
             return []
+        cutoff = self.notice_cutoff()
+        today = datetime.now(timezone.utc).date().isoformat()
+        since = cutoff.replace('-', '')
+        by_country = f'buyer-country = {code} AND notice-title ~ "{term}"'
         data = self.request('POST', 'https://api.ted.europa.eu/v3/notices/search', json={
-            'query': f'buyer-country = {code} AND notice-title ~ "{term}"',
-            'fields': ['publication-number', 'notice-title', 'buyer-name', 'buyer-country', 'buyer-internet-address'],
-            'scope': 'ACTIVE', 'limit': max(1, min(limit, 10)), 'page': 1,
+            'query': (f'{by_country} AND form-type = competition AND contract-nature-main-proc = supplies '
+                      f'AND publication-date = (>={since}) SORT BY publication-date DESC'),
+            'fields': ['publication-number', 'notice-title', 'buyer-name', 'buyer-country',
+                       'buyer-internet-address', 'buyer-city', 'publication-date', 'contract-nature-main-proc', 'form-type'],
+            'scope': 'ALL', 'limit': max(5, min(limit * 2, 20)), 'page': 1,
         })
         results = []
+        seen = set()
         for item in rows(data, 'notices'):
             if not isinstance(item, dict) or set(self._texts(item.get('buyer-country'))) != {code}:
+                continue
+            if (item.get('contract-nature-main-proc') != 'supplies' or item.get('form-type') != 'competition'):
+                continue
+            published = str(item.get('publication-date', ''))[:10]
+            try:
+                date.fromisoformat(published)
+            except ValueError:
+                continue
+            if not cutoff <= published <= today:
                 continue
             number = item.get('publication-number')
             if not isinstance(number, str) or not re.fullmatch(r'\d{1,8}-\d{4}', number):
                 continue
-            title = next((title for title in self._texts(item.get('notice-title'))
-                          if matches_product(query, title) or matches_product(term, title)), '')
+            titles = [title.split(' – ', 2)[-1] for title in self._texts(item.get('notice-title'))]
+            title = next((title for title in titles if self.matches_title(term, title)), '')
             names = list(dict.fromkeys(self._texts(item.get('buyer-name'))))
             if not title or len(names) != 1:
                 continue
+            cities = self._texts(item.get('buyer-city'))
+            region = cities[0] if cities else ''
+            identity = (names[0].casefold(), region.casefold())
+            if identity in seen:
+                continue
+            seen.add(identity)
             links = [url for url in self._texts(item.get('buyer-internet-address'))
                      if url.startswith(('http://', 'https://'))]
             results.append(SearchResult(f'https://ted.europa.eu/en/notice/-/detail/{number}',
-                title, country=country, metadata={'provider': self.name, 'buyer_name': names[0],
-                                                 'discovery_urls': links[:1]}))
+                title, country=country, published_at=published,
+                metadata={'provider': self.name, 'buyer_name': names[0], 'buyer_city': region,
+                          'ted_supply_notice': True, 'discovery_urls': links[:1]}))
+            if len(results) >= limit:
+                break
         return results
 
 

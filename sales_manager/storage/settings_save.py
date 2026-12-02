@@ -1,7 +1,7 @@
-"""Validated settings save with SQLite rollback and best-effort WinVault recovery.
+"""Validated settings save with SQLite rollback and best-effort credential recovery.
 
-SQLite and Windows Credential Manager have no shared transaction manager. All
-fields are validated before writing either store. On any failure, the SQLite
+SQLite and protected storage have no shared transaction manager. All fields
+are validated before writing either store. On any failure, the SQLite
 transaction rolls back and written secrets are restored to their old values.
 """
 import json

@@ -10,11 +10,40 @@ from openpyxl import Workbook
 from sales_manager.research.safe_http import DnsFetchError, FetchError, FetchResult, SafeFetcher
 from sales_manager.research.service import ResearchService
 from sales_manager.research.statistics import (
-    RETAIL_TABLES, STATISTICS_SOURCES, ContractRegister, ExchangeRegister, RetailIndexReport, PublishedSalesReport,
+    EUROSTAT_SERIES, RETAIL_TABLES, STATISTICS_SOURCES, ContractRegister, ExchangeRegister, RetailIndexReport, PublishedSalesReport,
+    household_expenditure_facts,
     _retail_index_rows, exchange_trades, retail_index_snapshot_facts, retail_table_facts, statistics_facts,
     TradeWorkbookRegister, trade_workbook_facts, validate_retail_excerpt,
 )
 from sales_manager.storage import Store
+from sales_manager.research.geography import canonical_countries
+
+
+def test_eurostat_run_scores_only_verified_domestic_goods(tmp_path, monkeypatch):
+    germany = canonical_countries(('DE',))[0]
+    series = EUROSTAT_SERIES[germany]
+    year = str(datetime.now(timezone.utc).year - 1)
+    axes = {'freq': {'A': 0}, 'unit': {'CP_MEUR': 0}, 'coicop18': {'CP011': 0, 'CP012': 1, 'CP053': 2},
+            'geo': {'DE': 0}, 'time': {year: 0}}
+    data = {'class': 'dataset', 'id': list(axes), 'size': [1, 1, 3, 1, 1],
+            'dimension': {axis: {'category': {'index': values}} for axis, values in axes.items()},
+            'value': {'0': 20, '1': 40, '2': 5000}, 'status': {'1': 'p'}}
+    assert 'бытовая техника' not in household_expenditure_facts(data, series, date(int(year) + 1, 12, 1))
+    wrong_market = {**data, 'dimension': {**data['dimension'], 'geo': {'category': {'index': {'FR': 0}}}}}
+    assert not household_expenditure_facts(wrong_market, series, date(int(year) + 1, 12, 1))
+    with closing(Store(tmp_path / 'eurostat.sqlite3')) as store:
+        service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+        provider = service._providers()['eurostat']
+        monkeypatch.setattr(provider, 'request', lambda method, url, **_: data if url == series.url else {})
+        monkeypatch.setattr(service, '_research_providers', lambda: {'eurostat': provider})
+        result = service.research_market([germany, 'Россия'])
+        assert result['status'] == 'complete' and result['count'] == 2
+        assert result['live_sources'] == ['eurostat']
+        highest, lowest = result['ranking']['rows']
+        assert [highest['name'], lowest['name']] == ['безалкогольный напиток', 'продукт питания']
+        assert highest['country_coverage'] == .5
+        assert highest['measurements'][0]['metric'] == 'household_expenditure'
+        assert 'предварительно' in highest['measurements'][0]['excerpt']
 
 
 def _workbook(year, *, heading='Structure of retail trade turnover, by types of goods',
@@ -149,6 +178,7 @@ def test_exchange_stores_reconciled_domestic_turnover_over_complete_sessions(tmp
         monkeypatch.setattr(service.fetcher, 'fetch_public_json', fetch)
         countries = [source.country]
         provider = service._providers()['rss']
+        monkeypatch.setattr(provider, 'market_expansion_inputs', lambda _countries: [])
         task = service._market_feed_task(source.url, 'retail_table', source.country, countries)
         result = service._run('market', None, countries, [task], {'rss': provider}, lambda _message: None, None)
         assert result['count'] == 2

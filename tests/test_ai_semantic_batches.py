@@ -31,6 +31,23 @@ def answer(results):
     return {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'results': results})}}]}
 
 
+def test_automatic_research_cannot_consume_tokens_without_credential_bound_consent(ai, monkeypatch):
+    from sales_manager.research.service import ResearchService
+    requests = []
+    monkeypatch.setattr(ai, '_request', lambda *args, **kwargs: requests.append(args))
+    researcher = ResearchService(ai.store, ai.secrets)
+    with researcher._research_ai_transport(ai):
+        with pytest.raises(GigaChatBudgetLimit):
+            ai._complete_locked('GigaChat-2', '', '', {}, 'market_review')
+    assert not requests
+    assert ai.store.token_usage() == 0
+    ai.store.set_setting('ai.scope', 'GIGACHAT_API_B2B')
+    ai.store.set_setting('ai.token_limit', 1000)
+    ai.store.set_setting('ai.research_authorization', {
+        'key_hash': hashlib.sha256(b'other-key').hexdigest(), 'scope': 'GIGACHAT_API_B2B'})
+    assert not ai.research_completions_allowed()
+
+
 @pytest.mark.parametrize('legacy', [False, True])
 def test_product_name_cache_preserves_literal_quote_after_canonicalization(ai, monkeypatch, legacy):
     name = 'офисные кресла для сотрудников'

@@ -76,9 +76,10 @@ def test_equipment_bundle_budget_is_not_server_purchase_volume(service):
     rows = extract_observations('сервер', text)
     assert rows and all(not row['measured'] for row in rows)
     ingest(service, text)
-    row = next(row for row in service.market_ranking(['Россия'])['rows'] if row['name'] == 'сервер')
-    assert row['basis'].startswith('Закупка комплекта оборудования')
-    assert '4 400' not in row['basis'] and not row['measurements']
+    ranking = service.market_ranking(['Россия'])
+    assert not ranking['rows']
+    assert any(row['name'] == 'сервер' for row in ranking['unscored_groups'])
+    assert service.store.query('SELECT value FROM market_observations WHERE measured=1') == []
 
 
 @pytest.mark.parametrize('text', [
@@ -162,10 +163,10 @@ def test_actual_cdek_growth_factor_keeps_exact_public_fact_without_sales_quantit
     text = ('В России за ноябрь 2026 года заказы на распродаже увеличились. '
             'Наибольший рост по сравнению с прошлогодней распродажей показали посуда и кухонные принадлежности — в 3,1 раза.')
     ingest(service, text)
-    rows = service.market_ranking(['Россия'])['rows']
-    row = next(item for item in rows if item['name'] == 'посуда')
-    assert not row['measured'] and '3,1 раза' in row['basis']
-    assert all(not item['measured'] for item in rows)
+    ranking = service.market_ranking(['Россия'])
+    row = next(item for item in ranking['unscored_groups'] if item['name'] == 'посуда')
+    assert '3,1 раза' in market_evidence(service.store, row['id'], ['Россия'])[0]['fact']
+    assert not ranking['rows']
 
 
 def test_country_context_not_search_country_controls_measured_market():
@@ -183,7 +184,7 @@ def test_missing_reporting_period_keeps_public_signal_not_measurement(service):
 
 
 def test_same_event_reprinted_does_not_increase_event_or_position(service):
-    text = 'В России за 2026 год продажи смартфонов составили 500 штук.'
+    text = 'В России за октябрь 2026 года продажи смартфонов выросли на 15%.'
     ingest(service, text, 'https://source.example/one')
     first = service.market_ranking(['Россия'])
     ingest(service, text, 'https://other.example/reprint')
@@ -199,8 +200,8 @@ def test_search_counts_and_sales_are_never_summed(service):
     ingest(service, 'В России за 2026 год продажи смартфонов составили 500 штук.', 'https://source.example/sales')
     ingest(service, 'В России за 2026 год поисковая частотность смартфонов составила 10 000 запросов.', 'https://source.example/search')
     result = service.market_ranking(['Россия'])
-    assert len(result['rows']) == 1
-    measures = result['rows'][0]['measurements']
+    assert not result['rows'] and len(result['unscored_groups']) == 1
+    measures = service.store.query('SELECT metric,value,unit FROM market_observations WHERE measured=1')
     assert {(row['metric'], row['value'], row['unit']) for row in measures} == {
         ('sales', 500, 'units'), ('searches', 10000, 'queries')}
     assert all(row['value'] != 10500 for row in measures)
@@ -335,8 +336,10 @@ def test_rss_article_body_supplies_measurement_without_navigation_products(servi
     service._market_evidence(result, lambda message: None)
     service._page.assert_called_once()
     assert [row['name'] for row in service.store.query('SELECT name FROM products')] == ['кофе']
-    row = service.market_ranking(['Россия'])['rows'][0]
-    assert 'Теги' not in row['basis'] and row['measurements'][0]['value'] == 500
+    ranking = service.market_ranking(['Россия'])
+    assert not ranking['rows'] and len(ranking['unscored_groups']) == 1
+    fact = service.store.one('SELECT excerpt,value FROM market_observations WHERE measured=1')
+    assert 'Теги' not in fact['excerpt'] and fact['value'] == 500
 
 
 def test_article_body_excludes_navigation_and_footer_products():
@@ -382,7 +385,8 @@ def test_legacy_null_description_uses_saved_evidence(service):
     service.store.execute('INSERT INTO market_signals(product_id,source_id,country,created_at) VALUES(?,?,?,?)',
                          (product['id'], source, 'Россия', now()))
     ranking = service.market_ranking(['Россия'])
-    assert 'В России в 2026 году спрос на кофе растёт.' in ranking['rows'][0]['basis']
+    assert not ranking['rows']
+    assert [row['id'] for row in ranking['unscored_groups']] == [product['id']]
     assert market_evidence(service.store, product['id'], ['Россия'])[0]['fact'] == 'В России в 2026 году спрос на кофе растёт.'
 
 
@@ -435,7 +439,7 @@ def test_multi_year_measurement_respects_year_of_publication_or_evaluation(
 
 
 def test_query_country_does_not_assign_public_demand_to_wrong_market(service):
-    ingest(service, 'В Казахстане в 2026 году спрос на кофе растёт.', country='Россия')
+    ingest(service, 'В Казахстане за октябрь 2026 года продажи кофе выросли на 15%.', country='Россия')
     assert service.store.one('SELECT country FROM market_observations')['country'] == 'Казахстан'
     assert service.market_ranking(['Россия'])['rows'] == []
     row = service.market_ranking(['Казахстан'])['rows'][0]
@@ -451,12 +455,12 @@ def test_missing_country_and_plain_product_launch_do_not_become_public_demand():
 
 
 def test_sources_table_uses_same_filters_and_duplicate_events_as_ranking(service):
-    ingest(service, 'В России за октябрь 2026 года продажи кофе составили 500 штук.', published=now())
+    ingest(service, 'В России за октябрь 2026 года продажи кофе выросли на 15%.', published=now())
     observation = service.store.one('SELECT * FROM market_observations')
     for url, excerpt, date in [
-        ('https://other.example/good', 'В России за октябрь 2026 года продажи кофе составили 500 штук.', now()),
-        ('https://other.example/wrong-market', 'В Казахстане за октябрь 2026 года продажи кофе составили 500 штук.', now()),
-        ('https://other.example/old', 'В России за октябрь 2026 года продажи кофе составили 500 штук.', '2020-01-01'),
+        ('https://other.example/good', 'В России за октябрь 2026 года продажи кофе выросли на 15%.', now()),
+        ('https://other.example/wrong-market', 'В Казахстане за октябрь 2026 года продажи кофе выросли на 15%.', now()),
+        ('https://other.example/old', 'В России за октябрь 2026 года продажи кофе выросли на 15%.', '2020-01-01'),
     ]:
         source = service.store.put_source(url, text=excerpt, published_at=date)
         service.store.execute('INSERT INTO market_observation_sources(observation_id,source_id,excerpt,published_at) VALUES(?,?,?,?)',

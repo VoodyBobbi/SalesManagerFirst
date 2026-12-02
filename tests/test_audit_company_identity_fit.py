@@ -86,6 +86,50 @@ def test_changed_website_name_keeps_company_and_saved_offer(research):
     assert store.one('SELECT body FROM offers WHERE company_id=?', (company_id,))['body'] == 'Ручная правка'
 
 
+def test_two_pages_of_an_official_site_keep_one_head_company(research, monkeypatch):
+    root = 'https://company.ru/'
+    site = {root: '<title>АО «Заря»</title><p>Наш хлебозавод выпускает нарезные батоны и булочки.</p>',
+            root + 'about': '<title>История предприятия</title><p>Хлебозавод выпекает булочки и хлеб.</p>',
+            root + 'suppliers': '<title>Поставщикам</title><p>Закупаем муку для хлебозавода.</p>'}
+    product = research.store.ensure_product('мука')
+    research.store.set_setting('search.page_limit', 2)
+
+    def page(url, country):
+        parsed = parse_page(site[url], url, country)
+        return {**parsed, 'source_id': research.store.put_source(url, parsed['title'], parsed['text'])}
+
+    monkeypatch.setattr(research, '_page', page)
+    for path in ('about', 'suppliers'):
+        research._company(product['id'], SearchResult(root + path, country='Россия'), False, lambda _: None)
+    assert research.store.query('SELECT name,url FROM companies') == [{'name': 'АО «Заря»', 'url': root}]
+    assert research.store.one('SELECT status FROM company_fit')['status'] == 'FIT'
+
+
+def test_article_with_no_published_metadata_is_discovery_only():
+    page = parse_page('<title>Статья</title><article>Мы печатаем книги.</article>',
+                      'https://company.ru/news/?ELEMENT_ID=123')
+    assert page['publication']
+
+
+def test_deep_legacy_markup_preserves_inline_text_and_contact_roles(monkeypatch):
+    from bs4 import Tag
+    from sales_manager.research.extraction import EVIDENCE_BLOCKS, LISTS, TEXT_BLOCKS
+    find_parent = Tag.find_parent
+
+    def bounded_ancestors(node, *args, **kwargs):
+        assert not args or args[0] not in (EVIDENCE_BLOCKS, LISTS, TEXT_BLOCKS)
+        return find_parent(node, *args, **kwargs)
+
+    monkeypatch.setattr(Tag, 'find_parent', bounded_ancestors)
+    html = ('<title>Заря</title>' + '<div>' * 600 + '<p>Наш хлебозавод выпекает <strong>хлеб</strong>.</p>'
+            '<footer><p>Почта компании office@buyer.org</p><p>Разработка сайта team@agency.net</p></footer>'
+            + '</div>' * 600)
+    page = parse_page(html, 'https://buyer.org/', 'Россия')
+    assert 'Наш хлебозавод выпекает хлеб .' in page['text']
+    assert page['emails'] == ['office@buyer.org']
+    assert 'team@agency.net' in page['excluded_emails']
+
+
 @pytest.mark.parametrize('ai_key', ['', 'accepted-ai'])
 def test_recrawl_rechecks_previously_accepted_automatic_activity(research, ai_key):
     store = research.store
@@ -124,6 +168,46 @@ def test_site_without_branch_evidence_does_not_merge_into_mapped_branch(research
     assert research.store.query('SELECT status FROM company_fit ORDER BY company_id') == [
         {'status': 'FIT'}, {'status': 'INSUFFICIENT_EVIDENCE'},
     ]
+
+
+def test_map_list_collapses_brand_duplicates_and_keeps_identifiable_branches(research):
+    pid = research.store.ensure_product('кофе')['id']
+    root = 'https://chain.ru/'
+    html = '<title>Альфа — городская сеть</title><p>Наше кафе готовит завтраки.</p>'
+    crawl(research, pid, html, SearchResult(root, country='Россия'))
+    for number, address, website in [(1, '', root), (2, '', ''), (3, '10', root),
+                                     (4, '20', root), (5, '20', root), (6, '', root), (7, '', root)]:
+        source = f'https://www.openstreetmap.org/node/{number}'
+        tags = {'amenity': 'cafe'}
+        if address:
+            tags.update({'addr:city': 'Москва', 'addr:street': 'Лесная улица', 'addr:housenumber': address})
+        result = SearchResult(website or source, 'Альфа', 'amenity: cafe', 'Россия', metadata={
+            'provider': 'overpass', 'source_url': source, 'tags': tags,
+            'phones': {6: ['+74951111111'], 7: ['+78002222222']}.get(number, []),
+        })
+        website_html = html if number == 7 else '<title>Альфа</title><p>Наше кафе готовит завтраки.</p>'
+        crawl(research, pid, website_html, result)
+    rows = visible_companies(research.store, pid, ready_only=True)
+    assert {row['address'] for row in rows} == {'', 'Москва, Лесная улица, 10', 'Москва, Лесная улица, 20'}
+    assert len(rows) == 4
+    assert len(research.store.query('SELECT id FROM companies')) == 8
+    assert sum(row['phone'] == '+74951111111' for row in rows) == 1
+    for row in research.store.query('SELECT id FROM companies WHERE address=?', ('Москва, Лесная улица, 20',)):
+        research.store.set_company_fit_manual(pid, row['id'], 'FIT', 'Проверено пользователем')
+    assert len(visible_companies(research.store, pid, ready_only=True)) == 5
+
+
+def test_map_electronics_tag_needs_a_product_specific_category_or_site_evidence():
+    source = 'https://www.openstreetmap.org/node/1'
+    metadata = {'provider': 'overpass', 'source_url': source, 'structured_source_id': 1,
+                'structured_text': 'shop: electronics', 'tags': {'shop': 'electronics'}}
+    for product in ('смартфон', 'ноутбук'):
+        assert evaluate_fit(product, [], metadata, 'Россия')['status'] == 'INSUFFICIENT_EVIDENCE'
+    metadata['tags']['shop'] = 'mobile_phone'
+    assert evaluate_fit('смартфон', [], metadata, 'Россия')['status'] == 'FIT'
+    assert evaluate_fit('ноутбук', [], metadata, 'Россия')['status'] == 'INSUFFICIENT_EVIDENCE'
+    own_assortment = [{'text': 'Мы продаём ноутбуки.', 'source_id': 2, 'url': 'https://buyer.ru/'}]
+    assert evaluate_fit('ноутбук', own_assortment, metadata, 'Россия')['status'] == 'FIT'
 
 
 def test_payment_operator_inn_does_not_merge_two_websites(research):

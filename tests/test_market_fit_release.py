@@ -126,8 +126,8 @@ def ranked(service):
 
 
 def test_independent_publication_count_does_not_raise_index(market_service):
-    add_report(market_service, 'В России в 2026 году спрос на кофе растёт.', 'https://coffee.example/a')
-    add_report(market_service, 'В России в 2026 году спрос на смартфоны растёт.', 'https://mobile.example/a')
+    add_report(market_service, 'В России за октябрь 2026 года продажи кофе выросли на 15%.', 'https://coffee.example/a')
+    add_report(market_service, 'В России за октябрь 2026 года продажи смартфонов выросли на 15%.', 'https://mobile.example/a')
     add_report(market_service, 'В России в 2026 году зафиксирован рост спроса на смартфоны.', 'https://analyst.example/b')
     result = ranked(market_service)
     assert [row['name'] for row in result['rows']] == ['кофе', 'смартфон']
@@ -136,17 +136,19 @@ def test_independent_publication_count_does_not_raise_index(market_service):
 
 
 def test_reprints_and_same_publisher_cannot_inflate_independent_publications(market_service):
-    phone = 'В России в 2026 году спрос на смартфоны растёт.'
+    phone = 'В России за октябрь 2026 года продажи смартфонов выросли на 15%.'
     add_report(market_service, phone, 'https://mobile.example/a')
     for number in range(5):
         add_report(market_service, phone, f'https://reprint{number}.example/a')
     add_report(market_service, 'В России в 2026 году зафиксирован рост спроса на смартфоны.', 'https://mobile.example/b')
-    add_report(market_service, 'В России в 2026 году спрос на кофе растёт.', 'https://coffee.example/a')
+    add_report(market_service, 'В России за октябрь 2026 года продажи кофе выросли на 15%.', 'https://coffee.example/a')
     add_report(market_service, 'В России в 2026 году зафиксирован рост спроса на кофе.', 'https://analyst.example/b')
     assert [row['name'] for row in ranked(market_service)['rows']] == ['кофе', 'смартфон']
 
 
-def test_publication_freshness_breaks_equal_independent_publisher_count(market_service):
-    add_report(market_service, 'В России в 2026 году спрос на кофе растёт.', 'https://coffee.example/a', '2026-11-10T12:00:00+00:00')
-    add_report(market_service, 'В России в 2026 году спрос на смартфоны растёт.', 'https://mobile.example/a', '2026-11-16T12:00:00+00:00')
+def test_current_reporting_period_ranks_above_older_equal_growth(market_service):
+    add_report(market_service, 'В России за август 2026 года продажи кофе выросли на 15%.',
+               'https://coffee.example/a', '2026-11-10T12:00:00+00:00')
+    add_report(market_service, 'В России за октябрь 2026 года продажи смартфонов выросли на 15%.',
+               'https://mobile.example/a', '2026-11-16T12:00:00+00:00')
     assert [row['name'] for row in ranked(market_service)['rows']] == ['смартфон', 'кофе']

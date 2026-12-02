@@ -1,12 +1,12 @@
 """Reproducible index of observed demand on the selected markets."""
 from collections import defaultdict
-from math import exp, log, isfinite
+from math import exp, log, isfinite, sqrt
 from statistics import median
 
 
-INDEX_VERSION = 'demand-index-v2'
+INDEX_VERSION = 'demand-index-v4'
 WEIGHTS = {'level': .65, 'change': .25, 'trade': .10}
-LEVEL_METRICS = frozenset({'sales', 'purchases', 'orders', 'searches'})
+LEVEL_METRICS = frozenset({'sales', 'purchases', 'orders', 'household_expenditure', 'searches'})
 CHANGE_SCALE = 25
 HALF_LIFE_DAYS = 180
 
@@ -83,13 +83,13 @@ def market_index(facts, countries, as_of):
             else:
                 level.setdefault(comparison['metric'], comparison)
         # Search interest is an indirect measure. Prefer actual transactions.
-        realized = [level[metric] for metric in ('sales', 'purchases', 'orders') if metric in level]
+        realized = [level[metric] for metric in ('sales', 'purchases', 'orders', 'household_expenditure') if metric in level]
         level_inputs = realized or list(level.values())
         level_signal = median(item['signal'] for item in level_inputs) if level_inputs else 0
-        changes = [item for item in items if item['change'] is not None
-                   and item['measured'] and type(item['value']) in (int, float)
-                   and isfinite(item['value']) and isfinite(item['change'])
-                   and item['metric'] != 'public_signal']
+        changes = [item for item in items if item['change'] is not None and isfinite(item['change'])
+                   and ((item['measured'] and type(item['value']) in (int, float)
+                         and isfinite(item['value']) and item['metric'] != 'public_signal')
+                        or (level_inputs and item['metric'] == 'demand_decline'))]
         if changes:
             # Allow older publications about the same reporting interval, but
             # do not mix a historical shift into the current direction.
@@ -143,10 +143,13 @@ def market_index(facts, countries, as_of):
                       else 'средняя' if covered and not contradicts
                       and all(item['measured'] for item in markets) else 'ограниченная')
         quantified = [item['index'] for item in markets if item['index'] is not None]
-        score = sum(quantified) / len(quantified) if quantified else None
+        coverage = len(quantified) / len(selected_countries)
+        coverage_factor = sqrt(coverage)
+        score = sum(quantified) / len(quantified) * coverage_factor if quantified else None
         if len(quantified) != len(markets):
             confidence = 'ограниченная'
         results[pid] = {'demand_percent': round(max(0, min(100, score)), 1) if score is not None else None,
                         'confidence': confidence,
-                        'index_inputs': markets, 'index_version': INDEX_VERSION}
+                        'index_inputs': markets, 'index_version': INDEX_VERSION,
+                        'country_coverage': coverage, 'coverage_factor': coverage_factor}
     return results

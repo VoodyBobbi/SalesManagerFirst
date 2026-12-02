@@ -6,6 +6,7 @@ import pytest
 
 from test_ui_workflow import window, company, offer
 from sales_manager.ui.dialogs import OfferDialog
+from sales_manager.ui import app
 from sales_manager.storage import now
 
 
@@ -58,6 +59,7 @@ def test_market_loads_off_thread_and_coalesces_country_changes(window, monkeypat
 
     monkeypatch.setattr(app, 'market_ranking', ranking)
     window.countries = ['Россия']
+    window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: not window.workers)
     assert window.market_table.item(0, 0).text() == 'Россия'
@@ -77,18 +79,16 @@ def test_market_loads_off_thread_and_coalesces_country_changes(window, monkeypat
         window.research_cancel = None
         release.set()
         qtbot.waitUntil(lambda: not window.workers)
-    assert [countries for _, countries in calls] == [['Россия'], ['Россия'], ['Казахстан']]
+    assert [countries for _, countries in calls] == [['Россия'], ['Россия']]
     assert all(ident != gui for ident, _ in calls)
-    assert window.market_table.item(0, 0).text() == 'Казахстан'
+    assert window.market_table.rowCount() == 0
 
 
 def test_budget_and_autorun_controls_are_persisted(window):
     window.ai_limit.setValue(35000)
-    window.ai_auto_assess.setChecked(False)
-    window.auto_recovery.setChecked(False)
     assert window.save_settings()
-    assert window.store.get_setting('ai.auto_assess') is False
-    assert window.auto_recovery.isHidden()
+    assert window.store.get_setting('ai.token_limit') == 35000
+    assert not hasattr(window, 'auto_recovery')
     assert window._auto_recovery_enabled
     assert not window.recovery_timer.isActive()
     assert '35000 из 35000' in window.ai_budget_status.text()
@@ -177,17 +177,18 @@ def test_missing_saved_recipient_requires_explicit_replacement(window, qtbot):
 
 
 def test_keyed_controls_explain_unavailability_without_activation_checkbox(window, monkeypatch, qtbot):
-    assert window.free_confirmed.isHidden()
+    assert not hasattr(window, 'free_confirmed')
     calls = []
-    monkeypatch.setattr(window.research, 'test_provider', lambda name: calls.append(name) or 'Бесплатный режим не подтверждён.', raising=False)
+    monkeypatch.setattr(app.ResearchService, 'test_provider', lambda self, name, **_: calls.append(name)
+                        or 'Бесплатный режим не подтверждён.', raising=False)
     for name in ('serper', 'exa', 'jina'):
-        assert not window.source_enabled[name].isEnabled()
-        assert not window.source_checks[name].isEnabled()
-        assert window.source_keys[name].isReadOnly()
+        assert window.source_checks[name].isEnabled()
+        assert not window.source_keys[name].isReadOnly()
         window.source_keys[name].setText('synthetic-key')
-        window.free_confirmed.setChecked(True)
         window.test_search(name)
-    assert not calls
+        qtbot.waitUntil(lambda: not window.workers)
+        assert window.source_status[name].text() == 'Неактивен'
+    assert calls == ['serper', 'exa', 'jina']
 
 
 def test_firecrawl_remains_available_without_key_and_blocked_with_one(window):

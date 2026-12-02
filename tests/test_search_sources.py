@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 
-from sales_manager.research.providers import (KEYED_PROVIDERS, KEYLESS_PROVIDERS, ExaProvider, OverpassProvider, WikidataProvider,
+from sales_manager.research.providers import (EXA_PUBLIC_SEARCH, KEYED_PROVIDERS, KEYLESS_PROVIDERS, ExaProvider, OverpassProvider, WikidataProvider,
     TavilyProvider, SerperProvider, JinaProvider, MediaWikiProvider, RSSProvider, SearchResult,
     ProviderError, NoSourcesError, QuotaError, RateLimitError, InvalidKeyError, MissingKeyError,
     InvalidResponseError, FirecrawlProvider, check_response, json_http)
@@ -13,6 +13,30 @@ from sales_manager.research.extraction import parse_feed, sitemap_links
 from sales_manager.research.safe_http import FetchError, FetchResult, SafeFetcher
 from sales_manager.research.service import ResearchService
 from sales_manager.storage.store import Store
+
+
+def test_exa_anonymous_search_parses_sse_without_using_an_api_key(monkeypatch):
+    from sales_manager.research import providers
+    body = {'jsonrpc': '2.0', 'id': 1, 'result': {'content': [{'type': 'text', 'text':
+        'Title: A report\nURL: https://news.example/first\nPublished: 2026-11-18T00:00:00Z\n'
+        'Author: N/A\nHighlights:\nMeasurements\n\n---\n\nTitle: Another report\n'
+        'URL: https://news.example/second\nPublished: N/A\nAuthor: N/A\nHighlights:\nSource excerpt'}]}}
+
+    def handle(request):
+        assert str(request.url) == EXA_PUBLIC_SEARCH and request.method == 'POST'
+        assert not request.headers.get('authorization') and not request.headers.get('x-api-key')
+        params = json.loads(request.content)['params']
+        assert params == {'name': 'web_search_exa', 'arguments': {'query': 'coffee Germany', 'numResults': 2}}
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'},
+                              content=': heartbeat\n\nevent: message\ndata: ' + json.dumps(body) + '\n\n')
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(providers, '_provider_client', lambda **_: client)
+        results = ExaProvider('').search('coffee Germany', 'Germany', limit=2)
+    assert [(result.url, result.snippet, result.published_at) for result in results] == [
+        ('https://news.example/first', 'Measurements', '2026-11-18T00:00:00Z'),
+        ('https://news.example/second', 'Source excerpt', ''),
+    ]
 
 
 def test_overpass_falls_back_once_and_respects_primary_cooldown():
@@ -70,7 +94,8 @@ def test_parallel_provider_credits_follow_the_request_row(service):
 def test_keyless_default_is_real_adapters_no_ai(service):
     sources = service._providers()
     assert set(KEYLESS_PROVIDERS) <= set(sources)
-    assert not {'tavily', 'serper', 'exa', 'jina'} & set(sources)
+    assert not {'tavily', 'serper', 'jina'} & set(sources)
+    assert isinstance(sources['exa'], ExaProvider) and not sources['exa'].key
     assert service.search_mode() == 'Режим поиска: базовый — без API-ключей'
     product = service.store.ensure_product('кофе')
     available = {'overpass': Mock(search=Mock(return_value=[SearchResult(
@@ -115,7 +140,8 @@ def test_recent_tavily_billing_proof_is_reused_for_new_search(service):
 def test_rss_connection_check_can_read_all_eleven_feeds(service):
     html = '<rss><channel><item><title>Новости рынка кофе</title><link>https://feed.example/story</link></item></channel></rss>'
     service.fetcher.fetch_document = Mock(side_effect=lambda url: FetchResult(
-        url, 200, html.encode('utf-8'), 'application/rss+xml'))
+        url, 200, (html if url == RSSProvider.DEFAULT_URLS[-1] else '<rss><channel/></rss>').encode('utf-8'),
+        'application/rss+xml'))
     provider = RSSProvider(service._document)
     with patch.object(service, '_providers', return_value={'rss': provider}):
         result = service.test_provider('rss')
@@ -204,6 +230,31 @@ def test_anonymous_firecrawl_cannot_send_account_credentials(service):
     provider.request = request
     assert provider.search('кофе', 'Россия') == []
     assert 'headers' not in request.call_args.kwargs
+
+
+def test_exa_check_uses_public_search_with_saved_key_and_observes_cooldown(service):
+    from threading import Event
+    from sales_manager.research.providers import EXA_PUBLIC_SEARCH
+
+    service.test_keys['exa_key'] = 'unmetered-mode-not-proven'
+    service._json = Mock(return_value={'result': {'content': [
+        {'type': 'text', 'text': 'Title: Coffee data\nURL: https://trade.example/report\nHighlights: Retail prices'},
+    ]}})
+    checked = service.test_provider('exa', cancel=Event())
+    assert not checked.get('failed')
+    assert checked['settings']['search.exa_free_access']['allowed'] is False
+    service._json.assert_called_once()
+    assert service._json.call_args.args[1] == EXA_PUBLIC_SEARCH
+    assert 'unmetered-mode-not-proven' not in str(service._json.call_args)
+    for key, value in checked['settings'].items():
+        service.store.set_setting(key, value)
+    assert service.provider_status('exa')['status'] == 'Работает'
+
+    service._record_status('exa', RateLimitError('Public quota cooldown', retry_after=300), search_key='')
+    delayed = service.test_provider('exa', cancel=Event())
+    assert delayed['failed'] and delayed['message'] == 'Public quota cooldown'
+    service._json.assert_called_once()
+    assert 'search.exa_anonymous_status' not in delayed['settings']
 
 
 def test_tavily_basic_has_no_answer_raw_content_or_auto_upgrade():

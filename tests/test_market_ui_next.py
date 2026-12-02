@@ -135,6 +135,40 @@ def test_market_history_does_not_populate_a_reopened_window(window, monkeypatch,
     assert reopened.statusBar().isHidden()
 
 
+def test_long_source_recovery_refreshes_current_ranking_without_blocking_navigation(window, monkeypatch, qtbot):
+    run_id = saved_market(window, monkeypatch, 'complete_partial', 4)
+    window.store.execute("UPDATE job_runs SET reason='source_cooldown' WHERE id=?", (run_id,))
+    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,'{}','deferred')",
+                         (run_id, 'later_query'))
+    window.store.set_setting('research.countries', window.countries)
+    window._market_started_scope = tuple(window.countries)
+    window._market_run_id = run_id
+    window.refresh_market()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert window.market_table.rowCount() == 4
+    assert window.market_research_notice.text().startswith('Результаты доступны.')
+    assert window._recovery_run()[0]['id'] == run_id
+    entered, finish = threading.Event(), threading.Event()
+
+    def resume(saved, countries, emit, cancel):
+        assert saved == run_id and countries == ['Россия']
+        entered.set()
+        assert finish.wait(3)
+        return {'run_id': run_id, 'status': 'complete', 'message': 'Поиск завершён.',
+                'ranking': app.market_ranking(window.store, countries)}
+
+    monkeypatch.setattr(window.research, 'resume_market', resume, raising=False)
+    window.start_research('market', run_id=run_id, recovery=True, saved_scope=(window.countries, None))
+    try:
+        qtbot.waitUntil(entered.is_set)
+        assert not window.busy_overlay.isVisible()
+        assert window.country_button.isEnabled() and window.market_table.rowCount() == 4
+    finally:
+        finish.set()
+        qtbot.waitUntil(lambda: not window.workers)
+        window.recovery_timer.stop()
+
+
 def test_paused_manual_url_does_not_intercept_regular_company_search(window, monkeypatch):
     product = window.store.ensure_product('Кофе')
     window.open_product(product['id'])
@@ -162,15 +196,12 @@ def test_regular_company_search_resumes_its_own_run_even_with_newer_manual_pause
 
 @pytest.mark.parametrize('name', ['tavily', 'serper', 'exa', 'firecrawl', 'jina'])
 def test_keyed_provider_controls_match_billing_policy(window, name):
-    window.secrets.set(name + '_key', 'unverified-test-key')
+    window.source_keys[name].setText('unverified-test-key')
     window.update_search_usage()
-    if name in ('serper', 'exa', 'jina'):
-        assert not window.source_checks[name].isEnabled()
-        assert window.source_keys[name].isReadOnly()
-        assert window.source_status[name].text() == 'Неактивен'
-    else:
-        assert window.source_checks[name].isEnabled()
-        assert 'бесплатного' in window.source_checks[name].toolTip()
+    assert window.source_checks[name].isEnabled()
+    assert not window.source_keys[name].isReadOnly()
+    assert window.source_status[name].text() == 'Неактивен'
+    assert 'бесплатного' in window.source_checks[name].toolTip()
 
 
 def test_market_progress_does_not_expose_transport_messages(window, monkeypatch, qtbot):

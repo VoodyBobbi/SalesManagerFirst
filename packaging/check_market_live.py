@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sales_manager.research import ResearchService
 from sales_manager.research.market import market_evidence
-from sales_manager.research.providers import KEYED_PROVIDERS, KEYLESS_PROVIDERS, RSSProvider
+from sales_manager.research.providers import ANONYMOUS_KEYED_PROVIDERS, KEYED_PROVIDERS, KEYLESS_PROVIDERS, RSSProvider
 from sales_manager.research.safe_http import FetchError, FetchResult
 from sales_manager.storage import Store
 
@@ -38,7 +38,7 @@ def check(directory, request_limit=90, timeout=1200, replay_from=None, countries
     # during replay. Live runs exercise all available open market adapters.
     from sales_manager.research.registry import market_source_names
     providers = {'rss'} if replay_from or feeds_only else (
-        set(market_source_names()) & set(KEYLESS_PROVIDERS) | {'firecrawl'})
+        set(market_source_names()) & (set(KEYLESS_PROVIDERS) | ANONYMOUS_KEYED_PROVIDERS))
     for name in {*KEYED_PROVIDERS, *KEYLESS_PROVIDERS}:
         store.set_setting('search.' + name + '_enabled', name in providers)
     store.set_setting('search.rss_urls', RSSProvider.DEFAULT_URLS)
@@ -143,6 +143,9 @@ def check(directory, request_limit=90, timeout=1200, replay_from=None, countries
         )
         selected = set(service._countries(countries))
         rows = ranking.get('rows', [])
+        represented = {market['country'] for row in rows for market in row.get('index_inputs', ())
+                       if market.get('index') is not None}
+        result['countries_with_ranked_evidence'] = sorted(represented)
         result['positive_control_passed'] = bool(
             result.get('status') == 'complete' and rows and not cancel.is_set()
             and not any(item['status'] in ('pending', 'running', 'deferred') for item in result['queue'])
@@ -151,7 +154,9 @@ def check(directory, request_limit=90, timeout=1200, replay_from=None, countries
                     and row.get('index_inputs')
                     and all(market.get('country') in selected for market in row['index_inputs'])
                     and result['facts'].get(row['name']) for row in rows)
-            and result['ai_usage'] == 0)
+            and result['ai_usage'] == 0
+            and (replay_root or feeds_only or len(result.get('live_sources', ())) >= 2)
+            and (len(selected) == 1 or len(represented) >= 2))
         (destination / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
         print(json.dumps({key: result[key] for key in ('status', 'seconds', 'new_usage_records', 'ai_usage')}, ensure_ascii=False), flush=True)
         print(json.dumps([{'name': row['name'], 'basis': row['basis'], 'sources': row['count']}

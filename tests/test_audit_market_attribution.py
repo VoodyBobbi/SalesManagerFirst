@@ -36,8 +36,8 @@ def test_two_metric_types_never_create_a_shared_scale(market, connector):
     }
     by_name = {row['name']: row for row in rows}
     assert {name: row['measurements'][0]['value'] for name, row in by_name.items()} == {'кофе': 8, 'чай': 60}
-    assert all(not row['index_inputs'][0]['level'] and 50 < row['demand_percent'] < 65
-               for row in rows)
+    assert all(not row['index_inputs'][0]['level'] for row in rows)
+    assert 0 < by_name['кофе']['demand_percent'] < by_name['чай']['demand_percent'] <= 100
     assert all(r['percent_basis'] for r in rows)
 
 
@@ -205,8 +205,8 @@ def test_individual_phone_count_survives_counted_unlisted_goods():
 @pytest.mark.parametrize('legacy_key', [False, True])
 def test_reprinted_body_with_new_headline_keeps_one_independent_report(market, legacy_key):
     stamp = datetime.now(timezone.utc)
-    tea = 'В России заметно вырос спрос на чай.'
-    coffee = 'В России заметно вырос спрос на кофе.'
+    tea = f'В России за {stamp:%Y-%m} продажи чая выросли на 15%.'
+    coffee = f'В России за {stamp:%Y-%m} продажи кофе выросли на 15%.'
     first = SearchResult('https://one.example/tea', 'Первый заголовок', tea, 'Россия', stamp.isoformat())
     copy = SearchResult('https://two.example/tea', 'Другой заголовок', tea, 'Россия', stamp.isoformat())
     independent = SearchResult('https://three.example/coffee', 'Спрос на кофе', coffee, 'Россия', stamp.isoformat())

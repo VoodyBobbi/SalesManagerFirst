@@ -66,12 +66,15 @@ def test_semantic_annotation_and_publisher_count_do_not_set_the_index(tmp_path):
     service = ResearchService(store, SimpleNamespace(get=lambda *args: ''))
     stamp = datetime(2026, 11, 22, tzinfo=timezone.utc)
     try:
+        service._market_evidence(SearchResult('https://trade.example/coffee', '',
+            'В России за октябрь 2026 года продажи кофе выросли на 32%.',
+            'Россия', '2026-11-10', {'official_statistics': True}), lambda _: None)
         for i in range(8):
             service._market_evidence(SearchResult(f'https://publisher{i}.example/report',
                 '', f'В России спрос на кофе растёт. Отчёт отраслевого объединения номер {i}.',
                 'Россия', '2026-11-20', {'official_statistics': True}), lambda _: None)
         service._market_evidence(SearchResult('https://specialist.example/report', '',
-            'В России спрос на промышленные осушители воздуха растёт.',
+            'В России за октябрь 2026 года продажи промышленных осушителей воздуха выросли на 15%.',
             'Россия', '2026-11-01', {'official_statistics': True}), lambda _: None)
         before = market_ranking(store, ['Россия'], as_of=stamp)
         facts = market_assessment_facts(store, ['Россия'], as_of=stamp)
@@ -110,7 +113,7 @@ def test_market_uses_saved_annotation_without_live_completion(tmp_path, monkeypa
     monkeypatch.setattr(ai, '_completion', complete)
     try:
         service._market_evidence(SearchResult('https://news.example/coffee', '',
-            'В России спрос на кофе растёт.', 'Россия', '2026-11-01',
+            'В России за октябрь 2026 года продажи кофе выросли на 12%.', 'Россия', '2026-11-01',
             {'official_statistics': True}), lambda _: None)
         original = service.market_ranking(['Россия'])['rows'][0]
         assert ai.review_market(market_assessment_facts(store, ['Россия']))
@@ -153,7 +156,7 @@ def test_no_market_generation_when_evidence_has_no_cached_annotation(tmp_path, m
     monkeypatch.setattr(ai, '_completion', refused)
     try:
         service._market_evidence(SearchResult('https://news.example/coffee', '',
-            'В России спрос на кофе растёт.', 'Россия', '2026-11-01',
+            'В России за октябрь 2026 года продажи кофе выросли на 12%.', 'Россия', '2026-11-01',
             {'official_statistics': True}), lambda _: None)
         service._review_market(['Россия'], lambda _: None)
         assert service._cache(market_assessment_key(['Россия'])) is None

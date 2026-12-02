@@ -57,11 +57,15 @@ try {
         $process.WaitForExit()
         if($process.ExitCode -ne 0){throw ('EXE diagnostic exit code: '+$process.ExitCode)}
         $report=Get-Content -LiteralPath (Join-Path $results 'result.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-        if(-not $report.ok -or -not $report.frozen -or -not $report.application_icon){throw 'Standalone diagnostic failed.'}
+        if(-not $report.ok -or -not $report.frozen -or -not $report.application_icon -or -not $report.credential_storage){throw 'Standalone diagnostic failed.'}
         if($report.application_version -ne $expectedVersion){throw 'EXE is older than the source application version.'}
         if($report.source_manifest_sha256 -ne $expectedManifestHash){throw 'EXE packaged source does not match the current source tree. Rebuild the application.'}
         if($launch -eq 1 -and $report.previous_launch_persistence){throw 'Diagnostics did not start with isolated fresh data.'}
         if($launch -eq 2 -and -not $report.previous_launch_persistence){throw 'Data did not survive process restart.'}
+        if($launch -eq 1 -and $report.previous_credential_persistence){throw 'Diagnostics did not start with isolated credentials.'}
+        if($launch -eq 2 -and (-not $report.previous_credential_persistence -or -not $report.credential_cleanup)){
+            throw 'The packaged application did not retain and remove its isolated synthetic credentials.'
+        }
     }
     $report | Add-Member -NotePropertyName verified_source_manifest_sha256 -NotePropertyValue $expectedManifestHash -PassThru |
         Add-Member -NotePropertyName authenticode_status -NotePropertyValue ([string](Get-AuthenticodeSignature -FilePath $Exe).Status) -PassThru |

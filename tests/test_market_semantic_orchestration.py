@@ -155,7 +155,7 @@ def test_provider_retry_is_bounded_and_does_not_block_other_sources(tmp_path, er
     research = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
     failing = Mock(search=Mock(side_effect=[error, []]))
     healthy = Mock(search=Mock(return_value=[SearchResult('https://publisher.test/market', '',
-        'В Казахстане спрос на кондиционеры вырос.', published_at=now(),
+        f'В Казахстане за {now()[:7]} продажи кондиционеров выросли на 15%.', published_at=now(),
         metadata={'official_statistics': True})]))
     tasks = [{'phase': 'search', 'provider': name, 'query': 'кондиционеры', 'country': 'Казахстан',
               'market': True, 'selected_countries': ['Казахстан']} for name in ('broken', 'healthy')]
@@ -173,8 +173,8 @@ def test_provider_retry_is_bounded_and_does_not_block_other_sources(tmp_path, er
 def test_same_publication_is_extracted_once_across_market_scopes(tmp_path, monkeypatch):
     store = Store(tmp_path / 'scopes.sqlite3')
     research = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
-    text = ('В Казахстане спрос на кондиционеры вырос. '
-            'В Молдове за ноябрь 2026 года продали 120 холодильников.')
+    text = (f'В Казахстане за {now()[:7]} продажи кондиционеров выросли на 15%. '
+            f'В Молдове за {now()[:7]} продажи холодильников выросли на 20%.')
     provider = Mock(search=Mock(side_effect=lambda *args, **kwargs: [
         SearchResult('https://publisher.test/report', 'Анализ торговли', text, published_at=now(),
                      metadata={'official_statistics': True})]))

@@ -4,6 +4,7 @@ import json
 import pytest
 
 from sales_manager.storage import Store, now
+from sales_manager.storage.store import _RELATIONSHIP_REVIEW
 
 
 @pytest.mark.parametrize('text,rule,manual,ai,expected', [
@@ -31,7 +32,7 @@ def test_upgrade_preserves_manual_decisions_and_history(tmp_path, text, rule, ma
                   (pid, cid, 'Тема', 'Правка пользователя', 1, now(), now()))
     store.execute('INSERT INTO mail_messages(product_id,company_id,message_id,direction,body) VALUES(?,?,?,?,?)',
                   (pid, cid, '<legacy@buyer.example>', 'incoming', 'Переписка'))
-    store.execute('DELETE FROM settings WHERE key=?', ('fit.relationship_reviewed_v5',))
+    store.execute('DELETE FROM settings WHERE key=?', (_RELATIONSHIP_REVIEW,))
     store.close()
 
     for _ in range(2):
@@ -50,23 +51,51 @@ def test_upgrade_preserves_manual_decisions_and_history(tmp_path, text, rule, ma
             store.close()
 
 
-def test_upgrade_retains_linked_structured_osm_evidence(tmp_path):
+@pytest.mark.parametrize('category,expected', [('mobile_phone', 'FIT'), ('electronics', 'INSUFFICIENT_EVIDENCE')])
+def test_upgrade_rechecks_linked_structured_osm_evidence(tmp_path, category, expected):
     path = tmp_path / 'osm.sqlite3'
     store = Store(path)
     pid = store.ensure_product('Смартфон')['id']
     cid = store.execute('INSERT INTO companies(name,created_at) VALUES(?,?)', ('Сервисный центр', now()))
     text = 'Наш сервисный центр работает в Москве.'
     site = store.put_source('https://buyer.example/', text=text)
-    osm = store.put_source('https://www.openstreetmap.org/node/123', text='name: Центр; shop: electronics')
+    osm = store.put_source('https://www.openstreetmap.org/node/123', text='name: Центр; shop: ' + category)
     profile = {'rule': 'activity:electronics', 'rule_version': 'activity-fit-v2',
                'activities': [{'code': 'electronics', 'quote': text, 'source_id': site}]}
     store.execute('INSERT INTO company_fit(product_id,company_id,status,reason,source_ids,activity_profile) VALUES(?,?,?,?,?,?)',
                   (pid, cid, 'FIT', 'Факт: электроника', json.dumps([site, osm]), json.dumps(profile)))
-    store.execute('DELETE FROM settings WHERE key=?', ('fit.relationship_reviewed_v5',))
+    store.execute('DELETE FROM settings WHERE key=?', (_RELATIONSHIP_REVIEW,))
     store.close()
     store = Store(path)
     try:
-        assert store.one('SELECT status FROM company_fit')['status'] == 'FIT'
-        assert store.query("SELECT * FROM audit_events WHERE event='legacy_relationship_review'") == []
+        assert store.one('SELECT status FROM company_fit')['status'] == expected
+        assert len(store.query("SELECT * FROM audit_events WHERE event='legacy_relationship_review'")) == int(expected != 'FIT')
+    finally:
+        store.close()
+
+
+def test_upgrade_rechecks_old_buyer_relationship_against_the_owners_activity(tmp_path):
+    path = tmp_path / 'food-buyers.sqlite3'
+    store = Store(path)
+    product = store.ensure_product('мука')
+    for domain, company, text in [
+        ('machinery.test', 'Поставщик оборудования',
+         'Разрабатываем системы взвешивания муки для кондитерского производства.'),
+        ('factory.test', 'Кондитерская фабрика', 'Кондитерская фабрика выпускает печенье и торты.'),
+    ]:
+        company_id = store.execute('INSERT INTO companies(name,created_at) VALUES(?,?)', (company, now()))
+        directory = store.put_source('https://directory.test/' + domain, text='Список пекарен и фабрик.')
+        website = store.put_source('https://' + domain, title=company, text=text)
+        profile = {'rule': 'activity:confectionery', 'rule_version': 'activity-fit-v16',
+                   'activities': [{'code': 'confectionery', 'quote': text, 'source_id': website}]}
+        store.execute("""INSERT INTO company_fit(product_id,company_id,status,reason,source_ids,activity_profile)
+                         VALUES(?,?,'FIT',?,?,?)""",
+                      (product['id'], company_id, text, json.dumps([directory, website]), json.dumps(profile)))
+    store.execute('DELETE FROM settings WHERE key=?', (_RELATIONSHIP_REVIEW,))
+    store.close()
+    store = Store(path)
+    try:
+        assert store.query('SELECT status FROM company_fit ORDER BY company_id') == [
+            {'status': 'INSUFFICIENT_EVIDENCE'}, {'status': 'FIT'}]
     finally:
         store.close()

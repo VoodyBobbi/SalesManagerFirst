@@ -24,6 +24,43 @@ def test_negated_assortment_is_not_a_fit():
     assert evaluate_fit('смартфон', [page], {}, '')['status'] == 'INSUFFICIENT_EVIDENCE'
 
 
+@pytest.mark.parametrize(('title', 'passage'), [
+    ('Международная выставка продуктов питания',
+     'Для предприятий общественного питания: найти поставщиков для столовых, кафе и ресторанов.'),
+    ('Оборудование', 'Оборудование для хлебопекарных предприятий. Производим промышленные печи.'),
+    ('Учебный центр', 'Научно-исследовательские работы по применению сырья в производстве хлебобулочных изделий.'),
+    ('Кафе', 'Наше кафе готовит завтраки для посетителей. У нас есть веганское меню.'),
+    ('Хлебопекарное оборудование', 'Новые устройства для расстойки упрощают работу в пекарне.'),
+    ('Партнер-М', 'Благодарственное письмо ООО Хлебокомбинат № 1'),
+    ('Машиностроительный завод', 'Проектирование, изготовление и запуск под ключ технологических линий, включая выпечку хлебобулочных изделий.'),
+    ('Системы дозирования', 'Компания разрабатывает и изготавливает системы автоматического дозирования и взвешивания муки и других компонентов кондитерского производства.'),
+    ('Промышленные технологии', 'Наши решения для предприятий. Среди проектов — кондитерская фабрика.'),
+    ('Инженерный завод', 'Каталог: оборудование для линий хранения, транспортировки и дозирования муки.'),
+    ('Хлебопродукт', 'О нашей деятельности: производственная база содержит хлебоприемные предприятия и мельницы.'),
+])
+def test_flour_requires_a_relevant_activity_of_the_company_itself(title, passage):
+    decision = evaluate_fit('мука', [{'title': title, 'text': passage, 'source_id': 1}], {}, 'Россия')
+    assert decision['status'] == 'INSUFFICIENT_EVIDENCE'
+    assert not decision['potential']
+
+
+def test_bakery_is_a_potential_flour_buyer_without_an_explicit_purchase():
+    page = {'text': 'Наш хлебозавод выпускает нарезные батоны и булочки с маком.', 'source_id': 1}
+    decision = evaluate_fit('мука', [page], {}, 'Россия')
+    assert decision['status'] == 'FIT'
+    assert decision['profile']['rule'] == 'activity:bakery'
+    assert 'изготовлении выпечки' in decision['reason']
+
+
+def test_catalogue_page_cannot_substitute_a_client_identity_for_the_site_owner():
+    pages = [
+        {'title': 'Поставщик оборудования', 'text': 'Устанавливаем системы дозирования.', 'source_id': 1},
+        {'title': 'Кондитерская фабрика', 'text': 'Кондитерская фабрика выпускает конфеты и печенье.', 'source_id': 2},
+    ]
+    assert evaluate_fit('мука', pages, {}, 'Россия')['status'] == 'INSUFFICIENT_EVIDENCE'
+    assert evaluate_fit('мука', pages[1:], {}, 'Россия')['status'] == 'FIT'
+
+
 @pytest.mark.parametrize('url,allowed', [
     ('https://example.org/private/a', False),
     ('https://example.org/private/public/a', True),

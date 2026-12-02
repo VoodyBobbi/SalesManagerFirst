@@ -4,9 +4,9 @@ import re
 from .extraction import domain_of
 from .geography import COUNTRY_NAMES, canonical_countries
 from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_EQUIPMENT,
-                            PRODUCTS, clean_text, mentions_product, normalize_product, product_phrase)
+                            PRODUCTS, clean_text, mentions_product, normalize_product, osm_filters, product_phrase)
 
-RULE_VERSION = 'activity-fit-v10'
+RULE_VERSION = 'activity-fit-v19'
 
 # A label is recorded only with a matching saved passage or a structured OSM tag.
 ACTIVITIES = (
@@ -18,8 +18,13 @@ ACTIVITIES = (
     ('cleaning', 'профессиональная уборка', r'клинингов\w*\s+(?:компани|услуг|организац)\w*|профессиональн\w*\s+уборк\w*|услуг\w*\s+(?:по\s+)?уборк\w*|уборк\w*\s+(?:офис|помещен)\w*'),
     ('hospitality', 'гостиничные услуги', r'гостиниц\w*|отел\w*|\bhotel\b'),
     ('food_service', 'общественное питание', r'\bкафе\b|кофейн\w*|ресторан\w*|общественн\w*\s+питан\w*|\bcafe\b|\brestaurant\b'),
-    ('bakery', 'производство хлебобулочной продукции', r'хлебозавод\w*|пекарн\w*|хлебопекарн\w*|\bbakery\b'),
-    ('confectionery', 'производство и продажа кондитерских изделий', r'кондитерск\w*\s+(?:фабрик|производств|цех|магазин)\w*|\bconfectionery\b'),
+    ('bakery', 'производство хлебобулочной продукции',
+     r'хлебозавод\w*|хлебокомбинат\w*|\b(?:пекарн\w*|bakery)\b|'
+     r'хлебопекарн\w*\s+(?:предприяти|комбинат|завод|производств)\w*|'
+     r'(?:производ\w*|выпуска\w*|выпечк\w*)[^.!?;\n]{0,40}(?:хлеб\w*|булочн\w*)|'
+     r'хлебобулочн\w*[^.!?;\n]{0,30}производств\w*'),
+    ('confectionery', 'производство и продажа кондитерских изделий',
+     r'кондитерск\w*\s+(?:фабрик|производств|цех|магазин)\w*|\bconfectionery\b'),
     ('food_retail', 'продажа продуктов питания', r'продуктов\w*\s+магазин\w*|магазин\w*\s+продукт\w*|продаж\w*\s+продукт\w*\s+питан\w*'),
     ('office_beverages', 'обеспечение сотрудников напитками',
      r'(?:обеспеч\w*|снабж\w*|предоставля\w*|разда\w*).{0,40}(?:сотрудник|персонал|работник)\w*.{0,40}'
@@ -29,7 +34,7 @@ ACTIVITIES = (
     ('packaging', 'поставки упаковки', r'(?:постав\w*|производ\w*|каталог\w*|продаж\w*).{0,65}упаков\w*|упаковочн\w*\s+материал\w*'),
     ('shipping', 'комплектация и отправка товаров', r'отправ\w*\s+заказ\w*|упаков\w*\s+(?:сво\w*\s+)?продукци\w*|фулфилмент\w*|комплектаци\w*\s+заказ\w*'),
     ('manufacturer', 'производство продукции', r'(?:производител\w*|производим|производств\w*).{0,65}(?:продукц|товар|издел|мебел|одежд|продукт)\w*|(?:наш\w*|собственн\w*)\s+(?:завод|фабрик)\w*'),
-    ('electronics', 'электроника', r'магазин\w*\s+электроник\w*|дистрибьютор\w*\s+электроник\w*|(?:продаж\w*|прода[её](?:т|м|ют)).{0,35}(?:электроник|компьютер)\w*|сервисн\w*\s+центр\w*[^.!?;\n]{0,65}(?:электроник|компьютер|ноутбук|смартфон|телефон|планшет)\w*'),
+    ('electronics', 'электроника', r'магазин\w*\s+(?:(?:бытов\w*\s+)?техник\w*\s+и\s+)?электроник\w*|дистрибьютор\w*\s+электроник\w*|(?:продаж\w*|прода[её](?:т|м|ют)).{0,35}(?:электроник|компьютер)\w*|сервисн\w*\s+центр\w*[^.!?;\n]{0,65}(?:электроник|компьютер|ноутбук|смартфон|телефон|планшет)\w*'),
     ('it_supply', 'поставки IT-оборудования',
      r'(?:поставщик|дистрибьютор|интегратор)\w*.{0,40}(?:IT|ИТ|сервер|сетев)\w*|'
      r'(?:продаж\w*|поставля\w*|каталог\w*).{0,40}(?:серверн\w*\s+оборудован|систем\w*\s+хранени|сетев\w*\s+коммутатор)\w*'),
@@ -74,6 +79,52 @@ NEARBY_PLACE = (r'рядом(?:\s+с(?:\s+нами)?)?|поблизости|по
 LOCATION_VERB = r'(?:наход|располож|работа|откр|действу|видн)\w*|есть'
 OWN_SUBJECT = (r'(?:наш\w*|собственн\w*|у\s+нас|'
                r'мы\s*(?:[—–-]|являемся|владеем|открыли|открываем|управляем))')
+AUDIENCE = re.compile(
+    r'\bдля\s+(?:(?:предприяти|организаци|представител|посетител|участник|владельц)\w*\s+)?$'
+    r'|\b(?:участник\w*|экспонент\w*|посетител\w*)\s+(?:выставк\w*|мероприяти\w*|форум\w*)\b'
+    r'|\b(?:for|pour les|für)\s+(?:the\s+)?(?:owners of\s+|operators of\s+)?$',
+    re.I,
+)
+REPORTED_ACTIVITY = re.compile(
+    r'\b(?:рассказал\w*|сообщил\w*|заявил\w*|в интервью|по данным|по словам|'
+    r'переподготовк\w*|повышени\w*\s+квалификаци\w*|слушател\w*|'
+    r'делов\w*\s+программ\w*|отраслев\w*\s+аналитик\w*)\b', re.I)
+THIRD_PARTY_INDUSTRY = re.compile(
+    r'\b(?:оборудован\w*|инвентар\w*|ингредиент\w*|добавк\w*|решени\w*|услуг\w*|'
+    r'курс\w*|обучен\w*|семинар\w*)\s+(?:[^\n.;:]{0,45}\s+)?для\s+'
+    r'|\b(?:исследован\w*|научно[- ]исследовательск\w*)[^.!?;\n]{0,80}\b(?:применени|производств)\w*'
+    r'|\b(?:организатор\w*|экспонент\w*|участник\w*|посетител\w*)\s+'
+    r'(?:международн\w*\s+)?(?:выставк\w*|форум\w*|конференци\w*)\b'
+    r'|\b(?:благодарственн\w*\s+письм\w*|купить\s+\w+\s+оборудован\w*|'
+    r'проектирован\w*[^.!?;]{0,80}(?:технологическ\w*\s+лини\w*|под ключ)|'
+    r'устройств\w*\s+для\s+расстойк\w*|автоматизац\w*\s+работ\w*\s+в\s+пекарн\w*)\b', re.I)
+EVENT_PAGE = re.compile(r'\b(?:выставк[аиу]|форум|конференция|exhibition|trade\s+fair)\b', re.I)
+BAKERY_ROLE = re.compile(
+    r'\b(?:хлебозавод\w*|хлебокомбинат\w*|пекарн\w*|bakery|bäckerei\w*|boulangerie\w*|'
+    r'panader[ií]a\w*|panifici\w*|bakkerij\w*|padaria\w*)\b', re.I)
+CONFECTIONERY_ROLE = re.compile(r'\b(?:кондитерск\w*\s+(?:фабрик|цех|магазин)\w*|confectionery)\b', re.I)
+BAKERY_PRODUCTION = re.compile(
+    r'\b(?:производ\w*|выпуска\w*|выпека\w*|изготавлив\w*|выпечк\w*)[^.!?;\n]{0,45}'
+    r'\b(?:хлеб(?:а|ом|ов|ы|обулочн\w*)?|булоч\w*|выпечк\w*|кондитерск\w*\s+издели\w*)\b|'
+    r'\b(?:we bake bread|wir backen brot|nous fabriquons du pain|elaboramos pan)\b', re.I)
+CONFECTIONERY_PRODUCTION = re.compile(
+    r'\b(?:производ\w*|выпуска\w*|изготавлив\w*|выпека\w*|прода[её]\w*)\s+'
+    r'(?:сво\w*\s+|собственн\w*\s+)?(?:кондитерск\w*\s+(?:издели|продукци)\w*|'
+    r'торт\w*|конфет\w*|печень\w*|пирожн\w*)\b', re.I)
+BAKERY_THIRD_PARTY = re.compile(
+    r'\b(?:проектирован\w*|машиностроительн\w*|научно[- ]исследовательск\w*|'
+    r'оборудован\w*|выставк\w*|machinery|equipment|techniqu\w*|engineering)\b', re.I)
+BAKERY_CONTEXT = re.compile(
+    r'\b(?:на|для)\s+(?:предприяти|фабрик|завод)\w*\s+(?:по\s+)?производств\w*'
+    r'|\b(?:проектир\w*|дозир\w*|взвешив\w*)[^.!?;\n]{0,160}\b(?:хлебопекарн|кондитерск)\w*', re.I)
+INDIRECT_MATERIAL = re.compile(
+    r'\b(?:дозир\w*|взвешив\w*|измельчен\w*|фасов\w*|транспортиров\w*)'
+    r'(?:\s*[,и]\s+\w+){0,3}\s*$', re.I)
+BAKED_FOOD_EVIDENCE = {
+    'bakery': (BAKERY_ROLE, BAKERY_PRODUCTION),
+    'confectionery': (CONFECTIONERY_ROLE, CONFECTIONERY_PRODUCTION),
+}
+FOOD_ACTIVITIES = frozenset({'bakery', 'confectionery', 'food_service', 'food_retail'})
 COMMERCE_VERB = r'(?:закупаем|покупаем|используем|прода[её]м|поставля[её]м|принимаем)'
 COMMERCE_CLAUSE = (rf',\s*(?=(?:а(?!\s+также\b)|но(?!\s+(?:и|также)\b)|зато|однако)\b|'
                    rf'(?:(?:и|мы)\s+)*(?:не\s+)?{COMMERCE_VERB}\b)'
@@ -147,6 +198,21 @@ def _own_activity(text, start, end, code=''):
         return False
     if _landmark_activity(before, matched, after):
         return False
+    before_clean = clean_text(before)
+    if AUDIENCE.search(before_clean) or REPORTED_ACTIVITY.search(fragment):
+        return False
+    if code in FOOD_ACTIVITIES:
+        if THIRD_PARTY_INDUSTRY.search(_sentence_quote(text, start, end)) or re.search(
+                r'\bдля\s+(?:предприяти|организаци|посетител|участник|столов)\w*[^.;!?]{0,150}$',
+                before_clean, re.I):
+            return False
+        if re.search(r'\b(?:оборудован|технологи|отрасл|промышленност|подотрасл)\w*\b', fragment, re.I):
+            if not re.search(r'\b(?:наш[аи]\s+|мы\s+|выпека\w*\s+|производим\s+)', fragment, re.I):
+                return False
+    if (re.search(r'\bдля\s+(?:предприяти|организаци|посетител|участник)\w*[^:;]{0,55}:', before_clean)
+            or re.match(r'\s*(?:[,и]\s+)*(?:оборудовани|инвентар|техник|семинар|ассоциаци)\w*',
+                        after, re.I) and code in ('bakery', 'confectionery', 'food_service')):
+        return False
     # Client lists are often separated from their heading by a line break.
     line_start = text.rfind('\n', 0, start) + 1
     preceding = text[:line_start].rstrip(' \t\r\n:—–-')
@@ -160,7 +226,6 @@ def _own_activity(text, start, end, code=''):
                  r'продвижени\w*\s+сайт|публикуем\s+новост|новости\s+рынка|обзор\s+рынка|'
                  r'новостн\w*\s+портал|обучени\w*\s+персонал|наши\s+клиенты\s*[—–:-]', fragment):
         return False
-    before_clean = clean_text(before)
     if (not re.search(r'\bне\s+только\s*$', before_clean, re.I)
             and re.search(r'\b(?:не|нет|без)(?:\s+(?:(?:являемся|является|занимаемся|предлагаем|оказываем|работаем\s+как)\s*)?(?:[а-яё]+\s*){0,2})?$', before_clean, re.I)):
         return False
@@ -186,7 +251,8 @@ def _sentence_quote(text, start, end):
     left = max(0, start - 260)
     for separator in SENTENCE_BREAK.finditer(text, left, start):
         left = separator.end()
-    right = min(len(text), left + 260)
+    left = max(left, end - 220)
+    right = min(len(text), left + 300)
     separator = SENTENCE_BREAK.search(text, end, right)
     return text[left:separator.start() if separator else right].strip()
 
@@ -222,7 +288,11 @@ def _company_country(pages, metadata, country):
 
 def activity_profile(pages, metadata, country):
     facts = []
+    owner_identity = ' '.join((pages[0].get(field) or '') for field in ('name', 'title')) if pages else ''
     for code, label, pattern in ACTIVITIES:
+        culinary_evidence = BAKED_FOOD_EVIDENCE.get(code)
+        best_fact = None
+        best_strength = 0
         for page in pages:
             text = page.get('text', '')
             # A page can mention a client's activity first and its own later.
@@ -230,12 +300,31 @@ def activity_profile(pages, metadata, country):
             for original in re.finditer(pattern, text.replace('ё', 'е'), re.I):
                 if not _own_activity(text, original.start(), original.end(), code):
                     continue
-                quote = text[max(0, original.start() - 65):original.end() + 100].strip()
-                facts.append({'code': code, 'label': label, 'quote': quote[:350],
-                              'source_id': page.get('source_id'), 'source_url': page.get('url', '')})
+                quote = _sentence_quote(text, original.start(), original.end())
+                fact = {'code': code, 'label': label, 'quote': quote[:350],
+                        'source_id': page.get('source_id'), 'source_url': page.get('url', '')}
+                if culinary_evidence:
+                    # Check the owner's identity before promoting descriptions
+                    # of an industry served by a supplier or integrator.
+                    role, production = culinary_evidence
+                    if (BAKERY_THIRD_PARTY.search(owner_identity) or BAKERY_THIRD_PARTY.search(quote)
+                            or BAKERY_CONTEXT.search(quote) or quote.endswith('?')):
+                        continue
+                    producer = production.search(quote)
+                    owner = role.search(owner_identity)
+                    current = not re.search(r'\b(?:18|19)\d{2}\b|\b(?:входило|образована|был основан)\b', quote, re.I)
+                    strength = 3 if producer and current else 2 if owner and current else 0
+                    if strength > best_strength:
+                        best_strength, best_fact = strength, fact
+                    if strength < 3:
+                        continue
+                else:
+                    facts.append(fact)
                 break
-            if facts and facts[-1]['code'] == code:
+            if best_strength == 3 or (facts and facts[-1]['code'] == code):
                 break
+        if best_fact:
+            facts.append(best_fact)
     labels = {**{code: label for code, label, _ in ACTIVITIES}, **OSM_LABELS}
     if metadata.get('provider') == 'overpass' and metadata.get('source_url'):
         for tag, value in sorted(metadata.get('tags', {}).items()):
@@ -251,6 +340,10 @@ def activity_profile(pages, metadata, country):
 
 def evaluate_fit(product_name, pages, metadata, country):
     product = normalize_product(product_name)
+    # Event programs describe exhibitors and visitors. They do not establish
+    # that the site owner runs their businesses or buys their supplies.
+    pages = [page for page in pages if not EVENT_PAGE.search(' '.join(
+        page.get(field, '') or '' for field in ('name', 'title')))]
     profile = activity_profile(pages, metadata, country)
     facts = profile['activities']
 
@@ -285,8 +378,8 @@ def evaluate_fit(product_name, pages, metadata, country):
         strong = {'food_service', 'food_retail', 'hospitality', 'office_beverages'}
         relationship = 'напиток подтверждён меню, закупкой или обеспечением сотрудников'
     elif product in ('мука', 'сахар', 'дрожжи'):
-        strong = {'bakery', 'confectionery', 'food_service', 'food_retail'}
-        relationship = 'пищевое сырьё может использоваться для производства, приготовления или продажи продуктов'
+        strong = ('bakery', 'confectionery')
+        relationship = 'пищевое сырьё может использоваться при изготовлении выпечки и кондитерских изделий'
     elif product in CATEGORIES['продукты питания'] or product in CATEGORIES['общественное питание']:
         strong = {'food_service', 'food_retail', 'hospitality'}
         relationship = 'товар соответствует приготовлению и продаже продуктов питания'
@@ -328,7 +421,8 @@ def evaluate_fit(product_name, pages, metadata, country):
         if (not usage or _denied_assortment(sentence) or not _own_activity(text, start, end)
                 or not mentions_product(product, sentence)):
             continue
-        if product not in PRODUCTS or product in CATEGORIES[IT_EQUIPMENT] or product in ('офисное кресло', 'кофе', 'чай'):
+        if (product not in PRODUCTS or product in CATEGORIES[IT_EQUIPMENT]
+                or product in ('офисное кресло', 'кофе', 'чай', 'мука', 'сахар', 'дрожжи')):
             profile.update(rule='documented_use', relationship='организация использует товар')
             profile['activities'].append({'code': 'documented_use', 'label': 'использование организацией',
                 'quote': sentence[:350], 'source_id': page.get('source_id'), 'source_url': page.get('url', '')})
@@ -336,7 +430,18 @@ def evaluate_fit(product_name, pages, metadata, country):
                     'reason': f'Факт: «{sentence[:300]}». Связь: организация использует товар. '
                               f'Гипотеза: возможно новое предложение товара «{product_name}».'}
 
-    matching = next((f for f in facts if f['code'] in strong), None)
+    relevant_facts = facts
+    if product in CATEGORIES[CONSUMER_ELECTRONICS] and metadata.get('provider') == 'overpass':
+        specialized = set(osm_filters(product)) - {('shop', 'electronics')}
+        if not specialized.intersection(metadata.get('tags', {}).items()):
+            mapped_url = metadata.get('source_url')
+            relevant_facts = [fact for fact in facts if fact['source_url'] != mapped_url]
+    if product in ('мука', 'сахар', 'дрожжи'):
+        priority = {code: order for order, code in enumerate(strong)}
+        matching = min((fact for fact in relevant_facts if fact['code'] in strong),
+                       key=lambda fact: priority[fact['code']], default=None)
+    else:
+        matching = next((fact for fact in relevant_facts if fact['code'] in strong), None)
     potential = next((f for f in facts if f['code'] in weak), None)
     if matching:
         profile.update(rule='activity:' + matching['code'], relationship=relationship)
@@ -354,6 +459,10 @@ def evaluate_fit(product_name, pages, metadata, country):
         # accidentally become a purchase of smartphones.
         direct_purchase = bool(purchase and re.search(
             OWN_PURCHASE + r'\s+' + product_phrase(product).pattern, sentence, re.I))
+        if assortment and not purchase:
+            terms = list(product_phrase(product).finditer(sentence))
+            if terms and all(INDIRECT_MATERIAL.search(sentence[:term.start()]) for term in terms):
+                continue
         if (not (purchase or assortment) or _denied_assortment(sentence) or not _own_activity(text, start, end)
                 or not (mentions_product(product, sentence) or direct_purchase)):
             continue

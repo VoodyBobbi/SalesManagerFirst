@@ -48,9 +48,9 @@ def test_old_model_workspace_remains_and_market_uses_generic_kind(service_for_ma
     text = f'В России за {stamp[:7]} продано 100 смартфонов.'
     service._market_evidence(SearchResult('https://example.org/report', 'Отчёт', text, 'Россия', stamp,
         {'official_statistics': True}), lambda _: None)
-    result = service.market_ranking(['Россия'])['rows']
-    assert len(result) == 1 and result[0]['name'] == 'смартфон'
-    assert result[0]['id'] != old['id']
+    result = service.market_ranking(['Россия'])
+    assert [row['name'] for row in result['unscored_groups']] == ['смартфон']
+    assert result['unscored_groups'][0]['id'] != old['id']
     assert service.store.one('SELECT name FROM products WHERE id=?', (old['id'],))['name'] == 'iPhone 15'
 
 
@@ -66,7 +66,7 @@ def test_sellers_in_preceding_article_context_are_distinct_but_reprints_merge(se
             {'official_statistics': True}), lambda _: None)
     assert len(service.store.query('SELECT * FROM market_observations')) == 2
     assert len(service.store.query('SELECT * FROM market_observation_sources')) == 3
-    assert len(service.market_ranking(['Россия'])['rows'][0]['measurements']) == 2
+    assert not service.market_ranking(['Россия'])['rows']
 
 
 import pytest

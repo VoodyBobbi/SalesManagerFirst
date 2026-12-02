@@ -12,14 +12,14 @@ def test_article_validation_does_not_inherit_unrelated_countries_from_navigation
     store = Store(tmp_path / 'article.sqlite3')
     research = ResearchService(store, Mock(get=lambda *a: ''))
     stamp = datetime.now(timezone.utc).isoformat()
-    article = f'В России за {stamp[:7]} продажи смартфонов составили 500 штук.'
+    article = f'В России за {stamp[:7]} продажи смартфонов выросли на 15%.'
     clutter = 'Новости США. Экономика Китая. ' + article
     sid = store.put_source('https://paper.test/story', text=clutter)
     research._page = lambda *a: dict(url='https://paper.test/story', source_id=sid, market_text=article)
     research._market_evidence(SearchResult('https://paper.test/story', 'Продажи смартфонов', '', 'Россия', stamp), lambda _: None)
     rows = research.market_ranking(['Россия'])['rows']
     assert len(rows) == 1 and rows[0]['name'] == 'смартфон'
-    assert rows[0]['measurements'][0]['value'] == 500
+    assert rows[0]['measurements'][0]['value'] == 15
     proof = store.one('SELECT text FROM sources WHERE id=?', (rows[0]['source_ids'][0],))['text']
     assert 'Китая' not in proof and 'США' not in proof
     assert store.one('SELECT text FROM sources WHERE id=?', (sid,))['text'] == clutter

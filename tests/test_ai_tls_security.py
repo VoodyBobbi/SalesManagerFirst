@@ -172,11 +172,12 @@ def test_search_api_errors_do_not_repeat_server_authentication_payload(status):
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows Credential Manager')
-def test_credentials_are_local_and_sqlite_copy_does_not_transfer_them(tmp_path):
+def test_credentials_are_local_and_sqlite_copy_does_not_transfer_them(tmp_path, monkeypatch):
     from win32ctypes.pywin32 import win32cred
     from sales_manager.storage import Secrets
     from sales_manager.storage.settings_save import apply_settings
 
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'profile'))
     namespace = 'Argon.SalesManagerFirst.Tests.' + uuid.uuid4().hex
     secrets = Secrets(service=namespace)
     other_computer = Secrets(service=namespace + '.isolated')
@@ -192,8 +193,12 @@ def test_credentials_are_local_and_sqlite_copy_does_not_transfer_them(tmp_path):
             assert secrets.get(name) == value
             assert other_computer.get(name) == ''
             assert value not in dump
-            saved = secrets.backend._resolve_credential(namespace, name)
-            assert saved['Persist'] == win32cred.CRED_PERSIST_LOCAL_MACHINE
+            protected_file, _ = secrets._local_entry(name)
+            if protected_file.exists():
+                assert value.encode('utf-8') not in protected_file.read_bytes()
+            else:
+                saved = secrets.backend._resolve_credential(namespace, name)
+                assert saved['Persist'] == win32cred.CRED_PERSIST_LOCAL_MACHINE
         store.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         store.close()
         import shutil
@@ -212,15 +217,22 @@ def test_credentials_are_local_and_sqlite_copy_does_not_transfer_them(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows Credential Manager')
-def test_existing_roaming_entries_become_local_without_losing_keys():
-    from keyring.backends.Windows import WinVaultKeyring, win32cred
+def test_existing_roaming_entries_become_local_without_losing_keys(tmp_path, monkeypatch):
+    from keyring.backends.Windows import WinVaultKeyring, pywintypes, win32cred
     from sales_manager.storage import Secrets
+    from sales_manager.storage.secrets import _VAULT_WRITE_UNAVAILABLE
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
     namespace = 'Argon.SalesManagerFirst.Tests.' + uuid.uuid4().hex
     legacy = WinVaultKeyring()
     values = {name: 'Проверка-' + uuid.uuid4().hex for name in Secrets.credential_names}
     try:
-        for name, value in values.items():
-            legacy.set_password(namespace, name, value)
+        try:
+            for name, value in values.items():
+                legacy.set_password(namespace, name, value)
+        except pywintypes.error as error:
+            if error.winerror not in _VAULT_WRITE_UNAVAILABLE:
+                raise
+            pytest.skip(f'Native Credential Manager cannot create legacy entries (WinError {error.winerror})')
         assert legacy._read_credential(namespace)['Persist'] == win32cred.CRED_PERSIST_ENTERPRISE
         upgraded = Secrets(service=namespace)
         for name, value in values.items():
@@ -239,26 +251,23 @@ def test_existing_roaming_entries_become_local_without_losing_keys():
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows Credential Manager')
-def test_persistence_update_failure_keeps_previous_credential(monkeypatch):
-    from keyring.backends.Windows import WinVaultKeyring, win32cred
+def test_persistence_update_failure_keeps_previous_credential(monkeypatch, tmp_path):
+    from keyring.backends.Windows import DecodingCredential, WinVaultKeyring, win32cred
     from sales_manager.storage import Secrets
     namespace = 'Argon.SalesManagerFirst.Tests.' + uuid.uuid4().hex
-    legacy = WinVaultKeyring()
     value = uuid.uuid4().hex
-    legacy.set_password(namespace, 'gigachat_key', value)
+    record = DecodingCredential({'UserName': 'gigachat_key', 'CredentialBlob': value.encode('utf-16-le'),
+                                 'Persist': win32cred.CRED_PERSIST_ENTERPRISE})
 
     def fail(*args):
         raise OSError('controlled update failure')
 
-    try:
-        with monkeypatch.context() as context:
-            context.setattr(win32cred, 'CredWrite', fail)
-            available = Secrets(service=namespace)
-            assert available.get('gigachat_key') == value
-            assert len(available.warnings) == 1
-            assert 'Ключи сохранены' in available.warnings[0]
-            assert value not in available.warnings[0]
-        assert legacy.get_password(namespace, 'gigachat_key') == value
-        assert legacy._read_credential(namespace)['Persist'] == win32cred.CRED_PERSIST_ENTERPRISE
-    finally:
-        legacy.delete_password(namespace, 'gigachat_key')
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    monkeypatch.setattr(WinVaultKeyring, '_read_credential', lambda self, target: record if target == namespace else None)
+    monkeypatch.setattr(win32cred, 'CredWrite', fail)
+    available = Secrets(service=namespace)
+    assert available.get('gigachat_key') == value
+    assert len(available.warnings) == 1
+    assert 'Ключи сохранены' in available.warnings[0]
+    assert value not in available.warnings[0]
+    assert record['Persist'] == win32cred.CRED_PERSIST_ENTERPRISE

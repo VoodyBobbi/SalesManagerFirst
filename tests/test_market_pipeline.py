@@ -6,6 +6,7 @@ import pytest
 
 from sales_manager.research.providers import ProviderError, QuotaError, RateLimitError, SearchResult
 from sales_manager.research.service import Paused, ResearchService
+from sales_manager.research.market import market_evidence
 from sales_manager.storage import Store
 
 
@@ -138,8 +139,9 @@ def test_rss_article_body_provides_measurement_and_second_source_is_preserved(se
     assert observations[0]['metric'] == 'sales' and observations[0]['value'] == 15000
     assert len(service.store.query('SELECT * FROM market_observation_sources')) == 2
     ranking = service.market_ranking(['Россия'])
-    assert ranking['rows'][0]['count'] == 1
-    assert len(ranking['rows'][0]['source_ids']) == 2
+    assert not ranking['rows']
+    product = ranking['unscored_groups'][0]
+    assert len(market_evidence(service.store, product['id'], ['Россия'])) == 2
     assert not service.store.query("SELECT * FROM usage_log WHERE provider='gigachat'")
 
 
@@ -184,9 +186,12 @@ def test_market_row_prefers_specific_saved_factor_to_generic_saved_intro(service
     stamp = datetime.now(timezone.utc).isoformat()
     service._market_evidence(SearchResult('https://report.example/retail', 'Отчёт о покупках', text,
         'Россия', stamp, {'official_statistics': True}), lambda _: None)
-    jewelry = next(row for row in service.market_ranking(['Россия'])['rows'] if row['name'] == 'ювелирные украшения')
-    assert '2,6 раза' in jewelry['basis']
-    assert 'косметические наборы' not in jewelry['basis']
+    ranking = service.market_ranking(['Россия'])
+    jewelry = next(row for row in ranking['unscored_groups'] if row['name'] == 'ювелирные украшения')
+    evidence = market_evidence(service.store, jewelry['id'], ['Россия'])[0]
+    assert any('2,6 раза' in excerpt and 'косметические наборы' not in excerpt
+               for excerpt in evidence['excerpts'])
+    assert not ranking['rows']
 
 
 @pytest.mark.parametrize('text', [
@@ -219,6 +224,8 @@ def test_actual_product_purchase_survives_corporate_transaction_filter(service):
     text = f'В России за {stamp[:7]} компания приобрела 500 ноутбуков для сотрудников.'
     service._market_evidence(SearchResult('https://report.example/purchase', 'Закупка ноутбуков', text,
         'Россия', stamp, {'official_statistics': True}), lambda _: None)
-    rows = service.market_ranking(['Россия'])['rows']
-    assert len(rows) == 1 and rows[0]['name'] == 'ноутбук'
-    assert rows[0]['measurements'][0]['value'] == 500
+    result = service.market_ranking(['Россия'])
+    assert not result['rows']
+    assert [row['name'] for row in result['unscored_groups']] == ['ноутбук']
+    assert service.store.query('SELECT metric,value FROM market_observations') == [
+        {'metric': 'purchases', 'value': 500}]

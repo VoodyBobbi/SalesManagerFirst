@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
 
-from bs4 import NavigableString
+from bs4 import NavigableString, Tag
 
 from .demand_index import INDEX_VERSION, market_index
 from .market_numbers import NUMBER, parse_number
@@ -21,7 +21,7 @@ from .geography import COUNTRY_NAMES, COUNTRY_PATTERNS, RESIDENT_NAMES, canonica
 from .normalization import (ALIASES, MARKET_ALIASES, clean_text, is_unnamed_model, market_product_candidates,
                             market_product_kind, normalize_product, product_candidates, product_phrase)
 from .extraction import domain_of
-from .statistics import STATISTICS_SOURCES, validate_retail_excerpt
+from .statistics import is_statistics_url, validate_retail_excerpt
 
 SENTENCE_BOUNDARY = (r'(?<!тыс\.)(?<!млн\.)(?<!млрд\.)(?<!руб\.)(?<!шт\.)'
                      r'(?<!\bг\.)(?<!\bгг\.)(?<!\bкв\.)(?<=[.!?])\s+|[\r\n]+')
@@ -30,6 +30,7 @@ CLAUSE_BOUNDARY = re.compile(r'[,;]\s*(?=[a-zа-яё])', re.I)
 
 METRICS = {
     'sales': 'Продажи', 'purchases': 'Закупки', 'orders': 'Заказы',
+    'household_expenditure': 'Расходы домохозяйств',
     'searches': 'Поисковые запросы', 'mentions': 'Упоминания', 'imports': 'Импорт',
     'sales_growth': 'Изменение продаж', 'purchases_growth': 'Изменение закупок',
     'orders_growth': 'Изменение заказов', 'searches_growth': 'Изменение поисковых запросов',
@@ -82,7 +83,7 @@ SEPARATE_BASELINE = re.compile(r'[.!?]\s+для\s+сравнения\s*:|'
 HYPOTHETICAL_PURCHASE = re.compile(r'\b(?:вместо\s+того\s+чтобы|в\s+случае\s+(?:покупки|приобретения))\b', re.I)
 MARKET_START = date(2025, 1, 1)
 MARKET_PERIOD_LABEL = f'с {MARKET_START.year} года по настоящее время'
-MARKET_RULES_VERSION = 'market-facts-v18'
+MARKET_RULES_VERSION = 'market-facts-v22'
 MARKET_ACTIVITY_DAYS = 400
 YEAR_RANGE = re.compile(r'\b(20\d{2})\s*(?:[-–—]|\s+(?:до|по)\s+)\s*(20\d{2})\b', re.I)
 SCALE_UNIT = re.compile(r'^\s*(?P<scale>тыс\.?|млн\.?|миллион\w*|млрд\.?|миллиард\w*|thousand\b|million\b|billion\b|tausend\b|millionen?\b|milliarden?\b|mille\b|millions?\b|milliards?\b|mil\b|millones?\b)?\s*'
@@ -151,9 +152,11 @@ EXPORT_TRADE = re.compile(r'\b(?:на\s+внешн\w*\s+рын(?:ок|к\w*)|н�
                           r'экспорт\w*|(?:зарубежн|иностранн)\w*\s+(?:покупател|предпринимател|бизнесмен)\w*|'
                           r'(?:покупател\w*|предпринимател\w*|бизнесмен\w*)\s+из|'
                           r'exports?|exported|(?:overseas|foreign)\s+(?:buyers?|markets?)|(?:buyers?|entrepreneurs?)\s+from)\b', re.I)
-TRADE_DESTINATION = re.compile(r'\b(?:экспорт\w*|постав\w*|продан\w*|продал\w*)[^;,!?]{0,65}'
+TRADE_DESTINATION = re.compile(r'\b(?:продан\w*|продал\w*)[^;,!?]{0,65}'
                                r'\b(?:в|во|на\s+рынок)\s+$|'
-                               r'\b(?:export\w*|sold|deliver\w*)[^;,!?]{0,65}\bto\s+$', re.I)
+                               r'\bsold[^;,!?]{0,65}\bto\s+$', re.I)
+TRADE_SHIPMENT = re.compile(r'\b(?:экспорт\w*|постав\w*|отгруз\w*|export\w*|deliver\w*|ship\w*)'
+                            r'[^;,!?]{0,65}\b(?:в|во|to)\s+$', re.I)
 BUYER_SUBJECT = re.compile(r'\b(?:покупател\w*|потребител\w*|жител\w*|buyers?|consumers?|residents?)'
                             r'\s+(?:(?:из|from|of)\s+)?$', re.I)
 PARTICIPANT_SUBJECT = re.compile(
@@ -419,6 +422,8 @@ def _fact_market_country(sentence):
     country = country_from(sentence)
     for mention in _country_mentions(sentence).get(country, ()):
         before, after = sentence[:mention.start()], sentence[mention.end():]
+        if TRADE_SHIPMENT.search(before):
+            continue
         if ((MARKET_LOCATION.search(before) and not TRADE_VENUE_LOCATION.search(before))
                 or MARKET_HEADING.fullmatch(sentence)
                 or BUYER_SUBJECT.search(before)
@@ -645,7 +650,8 @@ def article_body(soup):
     if main is None:
         main = soup.body or soup
     for node in main.select('script,style,noscript,nav,header,footer,aside,form,.tags,.tag-list,.article-tags,.article__tags,.breadcrumbs,.related,.recommended,.menu,.navigation,.sidebar,.cookie-banner'):
-        node.decompose()
+        if node.parent is not None:
+            node.decompose()
     for listing in main.find_all(('ul', 'ol')):
         lead = listing.find_previous_sibling()
         if lead and _POPULAR_PRODUCT_LIST.fullmatch(lead.get_text(' ', strip=True)):
@@ -653,18 +659,23 @@ def article_body(soup):
             if 2 <= len(items) <= 20 and all(0 < len(item) <= 60 for item in items):
                 lead.append(' ' + ', '.join(items) + '.')
                 listing.decompose()
-    # Inline links/spans must not break one fact into unrelated fragments.
-    # Preserve semantic block boundaries, flatten formatting within paragraphs.
-    for text_node in main.find_all(string=re.compile(r'[\r\n]')):
-        if type(text_node) is NavigableString:
-            text_node.replace_with(re.sub(r'\s+', ' ', text_node))
-    for node in main.select('br'):
-        node.replace_with('\n')
-    for node in main.select('p,li,h1,h2,h3,h4,blockquote,td,div,section'):
-        node.insert_before('\n')
-        node.insert_after('\n')
+    # Keep inline text together and preserve block boundaries even in malformed HTML.
+    blocks = {'p', 'li', 'h1', 'h2', 'h3', 'h4', 'blockquote', 'td', 'div', 'section'}
+    parents, fragments = [main], []
+    for node in main.descendants:
+        while parents[-1] is not node.parent:
+            if parents.pop().name in blocks:
+                fragments.append('\n')
+        if isinstance(node, Tag):
+            if node.name in blocks or node.name == 'br':
+                fragments.append('\n')
+            parents.append(node)
+        elif type(node) in main.MAIN_CONTENT_STRING_TYPES:
+            if type(node) is NavigableString and ('\r' in node or '\n' in node):
+                node = re.sub(r'\s+', ' ', node)
+            fragments.append(node)
     return '\n'.join(line for line in (' '.join(line.split())
-                     for line in main.get_text(' ').splitlines()) if line)[:100000]
+                     for line in ' '.join(fragments).splitlines()) if line)[:100000]
 
 
 def usable_market_excerpt(text):
@@ -1301,7 +1312,7 @@ def _parsed_declines(product, content, published_at, title):
 
 def _validated_excerpt(item, as_of, *, store=None):
     excerpt = item.get('excerpt') or ''
-    if item['url'] in STATISTICS_SOURCES and _current_fact(item, as_of):
+    if is_statistics_url(item['url']) and _current_fact(item, as_of):
         return validate_retail_excerpt(item)
     # Local-language claims use their own strict grammar, including a named
     # country; do not require Russian lexical matching for those excerpts.
@@ -1491,7 +1502,7 @@ def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
                     output.append({**item, 'excerpt': excerpt})
     # Re-evaluate legacy identities without deleting any source link.
     for item in output:
-        context = (item['excerpt'] if item['url'] in STATISTICS_SOURCES else
+        context = (item['excerpt'] if is_statistics_url(item['url']) else
                    _event_context(item.get('text') or '', item.get('title') or '', item['excerpt']))
         item['event_key'] = event_key(market_product_kind(item['name']), item['metric'], item['value'], item['unit'],
                                       item['period'], item['country'], item['excerpt'], context)
@@ -1534,14 +1545,14 @@ def _public_basis(item):
     return f"{kind} · {period} · {item['country']}"
 
 
-def market_evidence(store, product_id, countries, as_of=None, *, review=None, scoped=False):
+def market_evidence(store, product_id, countries, as_of=None, *, review=None, scoped=False, source_ids=None):
     """Only sources backing accepted facts for this product, geography and window."""
     as_of = as_of or datetime.now(timezone.utc)
     sources = {}
     accepted = (_accepted_facts(store, countries, as_of, product_id, scoped=True) if scoped
                 else _accepted_facts(store, countries, as_of, product_id))
     for item in accepted:
-        if item['product_id'] != product_id:
+        if item['product_id'] != product_id or (source_ids is not None and item['source_id'] not in source_ids):
             continue
         source = sources.setdefault(item['url'], {key: item[key] for key in
             ('url', 'title', 'text', 'published_at', 'fetched_at')})
@@ -1552,7 +1563,8 @@ def market_evidence(store, product_id, countries, as_of=None, *, review=None, sc
     if review:
         review_ids = set(review['source_ids'])
         for item in market_assessment_facts(store, countries, as_of=as_of):
-            if item['product_id'] != product_id or item['source_id'] not in review_ids:
+            if (item['product_id'] != product_id or item['source_id'] not in review_ids
+                    or (source_ids is not None and item['source_id'] not in source_ids)):
                 continue
             saved = store.one('SELECT id,url,title,text,fetched_at FROM sources WHERE id=?', (item['source_id'],))
             if saved:
@@ -1638,9 +1650,13 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, s
         for row in direct:
             originals.setdefault(row['event_key'], row['publisher'])
         scored = indices[pid]
-        market_labels = ', '.join(market['country'] for market in scored['index_inputs'])
-        rank_reason = (f'Рынки с данными — {market_labels}. Уверенность — {scored["confidence"]}. '
+        scored_markets = [market['country'] for market in scored['index_inputs'] if market['index'] is not None]
+        missing = [country for country in countries if country not in scored_markets]
+        rank_reason = (f'Сопоставимые данные — {", ".join(scored_markets)}. Уверенность — {scored["confidence"]}. '
                        'Уровень спроса, динамика и импорт учитываются по сопоставимым данным.')
+        if missing:
+            rank_reason += (f' Для {", ".join(missing)} данных для оценки недостаточно. '
+                            f'Коэффициент охвата — {scored["coverage_factor"]:.2f}.')
         row = {'id': pid, 'name': detail['name'], 'basis': basis, 'descriptions': basis, **scored,
                'measured': detail['measured'], 'measurements': list(measures.values()), 'rank_reason': rank_reason,
                'percent_basis': f'Индекс востребованности {scored["demand_percent"]:g}%\n{basis}',
@@ -1652,6 +1668,7 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, s
     caption = ('Индекс востребованности — сравнительная оценка по наблюдаемым рыночным данным. '
                '50% соответствует измеренной нейтральной динамике или середине сопоставимой выборки. '
                'При отсутствии измеримого основания индекс не рассчитывается. '
+               'Индекс учитывает долю рынков с сопоставимыми наблюдениями. '
                'Уверенность указана отдельно для каждой группы.')
     ranked_ids = {row['id'] for row in result}
     publication_days = (_stamp(item['published_at'] or '') for item in facts if item['product_id'] in ranked_ids)

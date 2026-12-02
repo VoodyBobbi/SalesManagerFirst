@@ -4,8 +4,9 @@ import pytest
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows Credential Manager')
-def test_credential_manager_round_trip():
+def test_protected_credentials_survive_restart_and_can_be_deleted(tmp_path, monkeypatch):
     from sales_manager.storage import Secrets
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
     secrets = Secrets(service='Argon.SalesManagerFirst.Tests.' + uuid.uuid4().hex)
     try:
         secrets.set('test', 'controlled-test-value')
@@ -18,6 +19,49 @@ def test_credential_manager_round_trip():
         assert secrets.get('test') == ''
     finally:
         secrets.delete('test')
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows DPAPI')
+def test_windows_dpapi_fallback_preserves_multiple_keys_and_overrides_a_legacy_value(tmp_path, monkeypatch):
+    from keyring.backends.Windows import WinVaultKeyring, pywintypes
+    from sales_manager.storage import Secrets
+
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    service = 'Argon.SalesManagerFirst.Tests.' + uuid.uuid4().hex
+    first, second = 'Тест-' + uuid.uuid4().hex, uuid.uuid4().hex
+    fallback_error = pywintypes.error(8, 'CredWrite', 'Test vault unavailable')
+
+    def fail(*args):
+        raise fallback_error
+
+    legacy = {key: value for key, value in [('tavily_key', 'legacy-value')]}
+    monkeypatch.setattr(WinVaultKeyring, '_set_password', fail)
+    monkeypatch.setattr(WinVaultKeyring, 'get_password', lambda self, namespace, key: legacy.get(key))
+    monkeypatch.setattr(WinVaultKeyring, 'delete_password', lambda self, namespace, key: legacy.pop(key, None))
+    keys = Secrets(service=service)
+    assert keys.get('tavily_key') == 'legacy-value'
+    keys.set('tavily_key', first)
+    keys.set('mail_password', second)
+    restarted = Secrets(service=service)
+    assert restarted.get('tavily_key') == first
+    assert restarted.get('mail_password') == second
+    files = list((tmp_path / 'Argon' / 'SalesManagerFirst' / 'credentials').glob('*.dpapi'))
+    assert len(files) == 2
+    assert all(value.encode(encoding) not in file.read_bytes() for file in files
+               for value in (first, second) for encoding in ('utf-8', 'utf-16-le'))
+    file_for_first, _ = keys._local_entry('tavily_key')
+    file_for_second, _ = keys._local_entry('mail_password')
+    original = file_for_first.read_bytes()
+    file_for_first.write_bytes(file_for_second.read_bytes())
+    with pytest.raises(RuntimeError, match='Не удалось прочитать'):
+        restarted.get('tavily_key')
+    file_for_first.write_bytes(original)
+    restarted.set('tavily_key', 'rotated-test-key')
+    assert keys.get('tavily_key') == 'rotated-test-key'
+    restarted.delete('tavily_key')
+    assert not keys.get('tavily_key')
+    assert not file_for_first.exists()
+    assert restarted.get('mail_password') == second
 
 
 def test_legacy_read_failure_does_not_prevent_later_credentials(monkeypatch):

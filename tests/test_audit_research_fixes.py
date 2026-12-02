@@ -140,7 +140,7 @@ def test_status_snapshot_uses_keys_without_credential_manager_reads(service):
     keys = {'tavily': 'unsaved-key', 'exa': '', 'firecrawl': '', 'serper': '', 'jina': ''}
     statuses = service.provider_statuses(['tavily', 'exa', 'rss'], keys=keys)
     assert set(statuses) == {'tavily', 'exa', 'rss'}
-    assert statuses['exa']['status'] == 'Отключён'
+    assert statuses['exa']['status'] == 'Не проверен'
     service.search_mode(keys=keys)
     service.billing_blocked_sources(keys=keys)
     service.secrets.get.assert_not_called()

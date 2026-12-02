@@ -78,7 +78,7 @@ def test_old_gigachat_response_cannot_restore_balance_after_change(window, qtbot
         assert window.save_settings()
     assert window.store.get_setting('ai.balance') is None
     assert window.store.get_setting('ai.checked_at') == ''
-    assert 'Не подключено' in window.ai_status.text()
+    assert 'Неактивен' in window.ai_status.text()
     release.set()
     qtbot.waitUntil(lambda: not window.workers, timeout=5000)
     assert window.store.get_setting('ai.balance') is None

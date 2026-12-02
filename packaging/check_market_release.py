@@ -52,9 +52,22 @@ def main():
     timer.start()
     try:
         result = service.research_market(args.countries, progress, cancel)
+        passes = 1
+        while result['status'] == 'paused' and not cancel.is_set():
+            row = store.one("""SELECT MIN(MAX(COALESCE(json_extract(payload,'$.ready_at'),0),
+                COALESCE(json_extract(payload,'$.lane_ready_at'),0))) ready
+                FROM job_queue WHERE run_id=? AND status IN ('pending','deferred')""", (result['run_id'],))
+            if cancel.wait(max(0.1, (row['ready'] or 0) - time.time())):
+                break
+            result = service.resume_market(result['run_id'], args.countries, progress, cancel)
+            passes += 1
         ranking = result.pop('ranking', None) or service.market_ranking(args.countries)
+        represented = {item['country'] for row in ranking['rows'] for item in row.get('index_inputs', ())}
         result.update(elapsed_seconds=round(time.monotonic() - started, 2),
                       scope='live public sources only', countries=args.countries, diagnostic_timeout=args.timeout,
+                      passes=passes, countries_with_ranked_evidence=sorted(represented),
+                      positive_control_passed=bool(result['status'] == 'complete' and ranking['rows']
+                          and len(represented) > 1 and len(result.get('live_sources', ())) > 1),
                       rows=ranking['rows'], caption=ranking['caption'],
                       pending_sources=store.query("SELECT json_extract(payload,'$.provider') provider,COUNT(*) tasks FROM job_queue WHERE run_id=? AND status!='done' GROUP BY provider", (result['run_id'],)),
                       source_statuses={name: {key: value for key, value in status.items() if key != 'key_hash'}
@@ -62,10 +75,11 @@ def main():
         (directory / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
         print(json.dumps({key: result[key] for key in ('status', 'count', 'sources_used', 'sources_total', 'requests', 'message', 'elapsed_seconds')}, ensure_ascii=False), flush=True)
         print(json.dumps([row['name'] for row in ranking['rows']], ensure_ascii=False), flush=True)
+        return result['positive_control_passed']
     finally:
         timer.cancel()
         store.close()
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(0 if main() else 1)

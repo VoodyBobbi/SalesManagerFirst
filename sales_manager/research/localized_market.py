@@ -2,13 +2,13 @@
 
 These grammars are an additional path, not translations inferred by a model.
 Only an entire claim with a named consumption market, product, period and
-observed percentage increase qualifies. Other syntax is left to existing rules.
+reported sales or change in sales qualifies.
 """
 import re
 import unicodedata
 from functools import lru_cache
 
-from .market_numbers import parse_number
+from .market_numbers import NUMBER, parse_number
 
 # Search hints are not observations. Keep exact singular/collective names in
 # language-specific groups, without guessing a product from a broad category.
@@ -73,6 +73,7 @@ _PRODUCTS_BY_LANGUAGE = {
 _COUNTRY = r'(?P<country>[^,;:.!?\d]{2,60}?)'
 _YEAR = r'(?P<year>20\d{2})'
 _NUMBER = r'(?P<amount>\d+(?:[.,]\d+)?)\s*%'
+_UNITS = r'(?P<amount>' + NUMBER.pattern + r')(?P<scale>\s+(?:mio\.|million(?:en|s|es|i)?|mill(?:ió|o)n(?:es)?|millones|mille|mil|thousand))?'
 # Require a past-tense change in completed sales; no forecasts, shares,
 # exports, currency values or truncated subordinate clauses.
 _GRAMMAR_TEMPLATES = {
@@ -84,43 +85,68 @@ _GRAMMAR_TEMPLATES = {
     'nl': r'in\s+<country>\s*,\s*de verkoop van\s+<product>\s+steeg met\s+<number>\s+in\s+<year>',
     'pt': r'em\s+<country>\s*,\s*as vendas de\s+<product>\s+aumentaram\s+(?:em\s+)?<number>\s+em\s+<year>',
 }
-_GRAMMARS = tuple((lang, re.compile(template.replace('<country>', _COUNTRY)
+_VOLUME_TEMPLATES = {
+    'de': r'in\s+<country>\s+wurden\s+(?:im jahr\s+)?<year>\s+<units>\s+<product>\s+verkauft',
+    'en': r'in\s+<country>,\s*<units>\s+<product>\s+were sold in\s+<year>',
+    'fr': r'en\s+<country>,\s*<units>\s+(?:de\s+)?<product>\s+ont été vendus? en\s+<year>',
+    'es': r'en\s+<country>,\s*se vendieron\s+<units>\s+(?:de\s+)?<product>\s+en\s+<year>',
+    'it': r'in\s+<country>,\s*sono stat[ie] vendut[ie]\s+<units>\s+(?:di\s+)?<product>\s+nel\s+<year>',
+    'nl': r'in\s+<country>\s+werden\s+in\s+<year>\s+<units>\s+<product>\s+verkocht',
+    'pt': r'em\s+<country>,\s*foram vendid[oa]s\s+<units>\s+(?:de\s+)?<product>\s+em\s+<year>',
+}
+_VOLUME_GERMAN_YEAR_FIRST = r'<year>\s+wurden\s+in\s+<country>\s+<units>\s+<product>\s+verkauft'
+_GRAMMARS = tuple((lang, metric, re.compile(template.replace('<country>', _COUNTRY)
     .replace('<product>', '(?P<product>' + '|'.join(re.escape(form) for form in sorted(
         _PRODUCTS_BY_LANGUAGE[lang], key=len, reverse=True)) + ')')
-    .replace('<year>', _YEAR).replace('<number>', _NUMBER), re.I))
-    for lang, template in _GRAMMAR_TEMPLATES.items())
+    .replace('<year>', _YEAR).replace('<number>', _NUMBER).replace('<units>', _UNITS), re.I))
+    for metric, templates in (('sales_growth', _GRAMMAR_TEMPLATES.items()),
+                              ('sales', (*_VOLUME_TEMPLATES.items(), ('de', _VOLUME_GERMAN_YEAR_FIRST))))
+    for lang, template in templates)
+
+
+def multilingual_market_hint(text):
+    return bool(re.search(r'\b(?:verkauf\w*|verkäuf\w*|absatz\w*|marktdaten\w*|marktdaten\s+der|umsatz\w*|'
+                          r'ventes|vendus?|ventas|vendieron|vendite|verkocht|vendas|sold)\b', text, re.I))
 
 @lru_cache(maxsize=256)
 def _claims(text):
     # Decimal punctuation never splits a sentence, and a clause with
     # additional qualifiers must not be mistaken for an exact observation.
     output = []
-    for sentence in re.split(r'(?<=[.!?])\s+|[\r\n]+', text):
+    for sentence in re.split(r'(?<!\b[Mm]io\.)(?<=[.!?])\s+|[\r\n]+', text):
         excerpt = sentence.strip()
         if not excerpt or excerpt.endswith('?') or len(excerpt) > 400:
             continue
         candidate = _key(excerpt.rstrip('.!'))
-        for language, grammar in _GRAMMARS:
+        for language, metric, grammar in _GRAMMARS:
             match = grammar.fullmatch(candidate)
             if not match:
                 continue
             value = parse_number(match['amount'], candidate)
-            if value is not None and 0 < value <= 10000:
-                output.append((_PRODUCTS_BY_LANGUAGE[language][match['product']], _key(match['country']), match['year'], value, excerpt))
+            if metric == 'sales' and value is not None:
+                scale = (match['scale'] or '').strip()
+                if scale:
+                    value *= 1000 if scale in ('mil', 'mille', 'thousand') else 1000000
+            if value is not None and 0 < value <= (10000 if metric == 'sales_growth' else 1e12):
+                output.append((_PRODUCTS_BY_LANGUAGE[language][match['product']], _key(match['country']),
+                               match['year'], value, metric, excerpt))
             break
     return tuple(output)
 
 
 def localized_claims(text, country_names, published_at=''):
     """Resolve geographic names exactly; conflicting aliases are not guessed."""
+    claims = _claims(text)
+    if not claims:
+        return
     names = {}
     for country, aliases in country_names.items():
         for alias in (country, *aliases):
             if alias:
                 names.setdefault(_key(alias), set()).add(country)
-    for product, alias, year, value, excerpt in _claims(text):
+    for product, alias, year, value, metric, excerpt in claims:
         matches = names.get(alias, set())
         if len(matches) == 1:
-            yield product, dict(metric='sales_growth', value=value, unit='percent', period=year,
+            yield product, dict(metric=metric, value=value, unit='percent' if metric == 'sales_growth' else 'units', period=year,
                                 country=next(iter(matches)), published_at=published_at,
                                 excerpt=excerpt, measured=True)

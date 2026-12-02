@@ -16,6 +16,8 @@ def now():
 
 from .migrations import migrate
 
+_RELATIONSHIP_REVIEW = 'fit.relationship_reviewed_v7'
+
 _PRUNE_SOURCES = """
 WITH protected(id) AS (
     SELECT source_id FROM market_signals
@@ -77,7 +79,7 @@ class Store:
 
     def legacy_review_pending(self):
         return not all(self.get_setting(key, False) for key in
-                       ('fit.legacy_ai_reviewed_v4', 'fit.relationship_reviewed_v5'))
+                       ('fit.legacy_ai_reviewed_v4', _RELATIONSHIP_REVIEW))
 
     def review_legacy_fit(self):
         self._revalidate_legacy_ai_fit()
@@ -85,12 +87,13 @@ class Store:
 
     def _revalidate_legacy_relationships(self):
         """Retire recognisable false automatic FITs without changing manual decisions."""
-        marker = 'fit.relationship_reviewed_v5'
-        if self.get_setting(marker, False):
+        if self.get_setting(_RELATIONSHIP_REVIEW, False):
             return
         from sales_manager.research.fit_rules import RULE_VERSION, evaluate_fit
         with self.db as db:
-            rows = db.execute("SELECT f.*,p.name AS product_name FROM company_fit f JOIN products p ON p.id=f.product_id WHERE f.status='FIT' AND f.manual=0").fetchall()
+            rows = db.execute("""SELECT f.*,p.name AS product_name,c.name AS company_name
+                FROM company_fit f JOIN products p ON p.id=f.product_id JOIN companies c ON c.id=f.company_id
+                WHERE f.status='FIT' AND f.manual=0""").fetchall()
             for row in rows:
                 if row['ai_checked_key'].startswith('semantic-v6:'):
                     continue
@@ -106,14 +109,21 @@ class Store:
                     activities = activities if isinstance(activities, list) else []
                     service_centre = any(isinstance(fact, dict) and re.search(r'сервисн\w*\s+центр', str(fact.get('quote', '')), re.I)
                                          for fact in activities)
-                    if not ai_quote and not (old_rule and (rule == 'documented_assortment' or
-                                                           (rule == 'activity:electronics' and service_centre))):
+                    baked_food = rule in ('activity:bakery', 'activity:confectionery')
+                    mapped_electronics = profile.get('location_evidence') == 'mapped_location'
+                    if not ai_quote and not (old_rule and (baked_food or rule == 'documented_assortment' or
+                            (rule == 'activity:electronics' and (service_centre or mapped_electronics)))):
                         continue
                     ids = json.loads(row['source_ids'] or '[]')
                     if not isinstance(ids, list):
                         continue
                     pages = [dict(source) for sid in ids if type(sid) is int
-                             if (source := db.execute('SELECT id AS source_id,url,text FROM sources WHERE id=?', (sid,)).fetchone())]
+                             if (source := db.execute('SELECT id AS source_id,url,title,text FROM sources WHERE id=?', (sid,)).fetchone())]
+                    if baked_food:
+                        supported = {fact.get('source_id') for fact in activities if isinstance(fact, dict) and
+                                     type(fact.get('source_id')) is int and f"activity:{fact.get('code')}" == rule}
+                        if supported:
+                            pages = [dict(page, name=row['company_name']) for page in pages if page['source_id'] in supported]
                     if ai_quote:
                         quote = ai_quote[1]
                         pages = [dict(page, text=quote) for page in pages if quote in page['text']]
@@ -126,10 +136,11 @@ class Store:
                         for page in pages:
                             if not re.fullmatch(r'https://www\.openstreetmap\.org/(?:node|way|relation)/\d+', page['url']):
                                 continue
-                            tag = re.search(r'(?:^|;\s*)shop:\s*(electronics|computer|mobile_phone)(?=;|$)', page['text'])
+                            tag = re.search(r'(?:^|;\s*)(shop|craft):\s*'
+                                            r'(electronics|computer|mobile_phone|bakery|confectionery)(?=;|$)', page['text'])
                             if tag:
                                 metadata = {'provider': 'overpass', 'source_url': page['url'],
-                                            'tags': {'shop': tag[1]}, 'structured_source_id': page['source_id'],
+                                            'tags': {tag[1]: tag[2]}, 'structured_source_id': page['source_id'],
                                             'structured_text': page['text']}
                                 break
                     confirmed = evaluate_fit(row['product_name'], pages, metadata, '')['status'] == 'FIT'
@@ -143,7 +154,8 @@ class Store:
                 db.execute('INSERT INTO audit_events(event,details,created_at) VALUES(?,?,?)',
                            ('legacy_relationship_review', json.dumps({'product_id': row['product_id'], 'company_id': row['company_id'],
                                                                     'previous_reason': reason}, ensure_ascii=False), now()))
-            db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (marker, 'true'))
+            db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                       (_RELATIONSHIP_REVIEW, 'true'))
 
     def _revalidate_legacy_ai_fit(self):
         """Recheck only recognisable old automatic AI decisions; retain original in audit."""

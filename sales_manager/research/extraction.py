@@ -4,7 +4,7 @@ import re
 from itertools import groupby
 from urllib.parse import unquote, urljoin, urlsplit
 
-from bs4 import BeautifulSoup, NavigableString
+from bs4 import BeautifulSoup, NavigableString, Tag
 from sales_manager.core.contacts import LOCAL_PART, ascii_domain, is_contact_email, normalize_email
 
 EMAIL_RE = re.compile(rf'(?<![\w.+\u0300-\u036f-]){LOCAL_PART}@(?:[^\W_][\w-]*\.)+[^\W_][\w-]*(?![\w-]|\.[\w-])', re.I)
@@ -44,14 +44,21 @@ AGGREGATOR_DOMAINS = {'wikipedia.org', 'wikidata.org', 'openstreetmap.org', '2gi
                       'ozon.ru', 'wildberries.ru', 'megamarket.ru', 'aliexpress.ru',
                       'kaspi.kz', 'satu.kz', 'prom.ua', 'deal.by', 'cnews.ru', 'retail.ru',
                       'vedomosti.ru', 'bfm.ru', 'interfax.ru', 'youtube.com', 'youtu.be', 'rutube.ru',
-                      't.me', 'telegram.me', 'vk.com', 'linkedin.com', 'facebook.com',
+                      't.me', 'telegram.me', 'vk.com', 'ok.ru', 'linkedin.com', 'facebook.com',
                       'instagram.com', 'bing.com', 'duckduckgo.com', 'clck.ru', 'apple.com',
-                      'rambler.ru', 'smi2.ru', 'liveinternet.ru', 'cnews-forum.ru'}
+                      'rambler.ru', 'smi2.ru', 'liveinternet.ru', 'cnews-forum.ru', 'manufacturers.ru',
+                      'ted.europa.eu', 'evergabe-online.de', 'deutsche-evergabe.de', 'marches-publics.gouv.fr'}
 MARKETPLACE_DOMAINS = {'ozon.ru', 'wildberries.ru', 'megamarket.ru', 'aliexpress.ru',
                        'kaspi.kz', 'satu.kz', 'prom.ua', 'deal.by'}
 SELLER_NAME = re.compile(
     r'(?:продавец|магазин|seller|store)\s*[:—–-]?\s*([«"]?)([^«»"\n|]{2,80})\1', re.I)
-_NAVIGATION_TITLE = re.compile(r'главная(?:\s+страница)?|о\s+(?:компании|нас)|home(?:\s?page)?|about\s+us', re.I)
+_NAVIGATION_TITLE = re.compile(
+    r'главная(?:\s+страница)?|о\s+(?:компании|нас)|партн[её]ры|(?:наша\s+)?продукция|контакты|'
+    r'home(?:\s?page)?|about\s+us|contacts?|partners?|kontakt|ооо|ао|пао|зао|оао', re.I)
+_LEGAL_NAME = re.compile(r'\b(?:ООО|АО|ПАО|ЗАО|ОАО)\s+[«“"]([^\n«»“”"]{3,90})[»”"]')
+_PUBLICATION_PATH = re.compile(
+    r'/(?:news|novosti|blog|articles?|press[-_]?(?:releases|center|centre)|publications?)(?:/|$)|'
+    r'/files/basic-html/page\d+\.html$', re.I)
 
 def domain_of(url):
     host = (urlsplit(url).hostname or '').casefold().rstrip('.')
@@ -256,28 +263,70 @@ def _evidence_text(parts):
     return ''.join(output)
 
 
-def _evidence_label(block, root):
+def _evidence_label(block, root, labels):
     current = block
+    visited = []
+    label = ''
     while current and current is not root and current.name not in HEADINGS:
+        identity = id(current)
+        if identity in labels:
+            label = labels[identity]
+            break
+        visited.append(identity)
         previous = current.previous_sibling
         while previous is not None:
             if isinstance(previous, NavigableString) and not previous.strip():
                 previous = previous.previous_sibling
                 continue
             if getattr(previous, 'name', None) in HEADINGS | {'div', 'dt', 'p'}:
-                label = previous.get_text(' ', strip=True)
-                if (len(label) <= 120 and not INN_RE.search(label) and not EMAIL_RE.search(label)
-                        and (LEGAL_PARTY_RE.search(label) or FOOTER_CONTACT_PARTY_RE.search(label))):
-                    return label
+                parts = []
+                remaining = 120
+                for part in previous.stripped_strings:
+                    remaining -= len(part) + bool(parts)
+                    if remaining < 0:
+                        break
+                    parts.append(part)
+                if remaining >= 0:
+                    plausible = ' '.join(parts)
+                    if (not INN_RE.search(plausible) and not EMAIL_RE.search(plausible)
+                            and (LEGAL_PARTY_RE.search(plausible) or FOOTER_CONTACT_PARTY_RE.search(plausible))):
+                        label = plausible
+            break
+        if label:
             break
         current = current.parent
-    return ''
+    labels.update(dict.fromkeys(visited, label))
+    return label
+
+
+def _html_contexts(root):
+    """Track enclosing blocks in one traversal, including malformed HTML."""
+    def context(tag, parent):
+        listing, paragraph, evidence, footer, scope = parent
+        return (tag if tag.name in LISTS else listing,
+                tag if tag.name in TEXT_BLOCKS else paragraph,
+                tag if tag.name in EVIDENCE_BLOCKS else evidence,
+                footer or tag.name == 'footer',
+                tag if tag.has_attr('itemscope') else scope)
+
+    start = (None, None, None, False, None)
+    for ancestor in reversed(list(root.parents)):
+        start = context(ancestor, start)
+    stack = [(root, context(root, start))]
+    for node in root.descendants:
+        while stack[-1][0] is not node.parent:
+            stack.pop()
+        enclosing = stack[-1][1]
+        if isinstance(node, Tag):
+            stack.append((node, context(node, enclosing)))
+        yield node, enclosing
 
 
 def _evidence_blocks(soup):
     """Keep contacts and identifiers with their enclosing HTML text, including link targets."""
     blocks = {}
-    for node in soup.descendants:
+    labels = {}
+    for node, (_, _, block, footer, scope) in _html_contexts(soup):
         kind, value = 'text', ''
         if type(node) is NavigableString:
             value = str(node)
@@ -291,40 +340,45 @@ def _evidence_blocks(soup):
                 kind, value = 'phone', href[4:]
         if not value and getattr(node, 'attrs', None):
             prop = str(node.get('itemprop') or node.get('property') or node.get('name') or '').casefold()
-            scope = node.find_parent(attrs={'itemscope': True})
-            permitted = not scope or re.search(r'(?:Organization|Business|Store|ContactPoint|Restaurant|Hotel)\b',
-                                                str(scope.get('itemtype', '')))
-            if permitted and prop in ('email', 'telephone', 'business:contact_data:email',
-                                      'business:contact_data:phone_number'):
+            if (prop in ('email', 'telephone', 'business:contact_data:email', 'business:contact_data:phone_number')
+                    and (not scope or re.search(r'(?:Organization|Business|Store|ContactPoint|Restaurant|Hotel)\b',
+                                                str(scope.get('itemtype', ''))))):
                 kind = 'email' if prop.endswith('email') else 'phone'
                 value = str(node.get('content') or node.get('href') or '').removeprefix('mailto:').removeprefix('tel:')
         if value:
-            block = node.find_parent(EVIDENCE_BLOCKS)
-            parts = blocks.setdefault(id(block), (block, []))[1]
+            inside_footer = block is not None and footer
+            parts = blocks.setdefault(id(block), (block, inside_footer, []))[2]
             if kind != 'text':
                 label = node.get_text(' ', strip=True)
                 if label:
                     parts.append(('text', label))
             parts.append((kind, value))
-    for block, parts in blocks.values():
-        label = _evidence_label(block, soup)
+    for block, footer, parts in blocks.values():
+        label = _evidence_label(block, soup, labels)
         if label:
             parts.insert(0, ('text', label + ' '))
-        yield block, parts
+        yield footer, parts
 
 
 def _visible_text(soup):
     parts, previous = [], None
-    for node in soup.strings:
+    length = 0
+    for node, (listing, paragraph, _, _, _) in _html_contexts(soup):
+        if type(node) not in soup.MAIN_CONTENT_STRING_TYPES:
+            continue
         value = node.strip()
         if not value:
             continue
         # Keep a list under its heading as one evidence unit. Inline formatting
         # within a paragraph or list must not break an ordinary product phrase.
-        block = node.find_parent(LISTS) or node.find_parent(TEXT_BLOCKS)
+        block = listing or paragraph
         if parts:
             parts.append(' ' if block is previous else '\n')
+            length += 1
         parts.append(value)
+        length += len(value)
+        if length >= 100000:
+            break
         previous = block
     return ''.join(parts)[:100000]
 
@@ -344,14 +398,13 @@ def legal_id_roles(text):
 
 def _page_contacts_and_legal_ids(soup, country, site_domain, qualified_only=False):
     emails, phone_values, developer_emails, excluded_emails, own_ids, other_ids = (set() for _ in range(6))
-    for block, parts in _evidence_blocks(soup):
+    for footer, parts in _evidence_blocks(soup):
         context = ' '.join(value for kind, value in parts if kind == 'text')
         own, other = legal_id_roles(context)
         own_ids.update(own)
         other_ids.update(other)
         # Keep unrelated contacts outside the credit. A page can list both
         # its own mailbox and that of the developer in the same footer.
-        footer = block and (block.name == 'footer' or block.find_parent('footer'))
         contact_roles = FOOTER_CONTACT_PARTY_RE if footer else CONTACT_PARTY_RE
         role, snippets, own_tel = '', {key: [] for key in ('', 'own', 'developer', 'other')}, []
         for kind, group in groupby(parts, key=lambda item: item[0]):
@@ -716,9 +769,13 @@ def parse_page(html, url, country=''):
     published = soup.find('meta', attrs={'property': 'article:published_time'}) or soup.find(attrs={'itemprop': 'datePublished'})
     published_at = (published.get('content') or published.get('datetime') or published.get_text(strip=True)) if published else ''
     og_type = soup.find('meta', property='og:type')
+    parsed_url = urlsplit(url)
+    publication_path = bool(_PUBLICATION_PATH.search(parsed_url.path) and (
+        len(parsed_url.path.strip('/').split('/')) > 1 or parsed_url.query))
     publication = bool(published_at or (og_type and str(og_type.get('content', '')).casefold() in ('article', 'news'))
-                       or any({'NewsArticle', 'BlogPosting'}.intersection(_schema_types(entry)) for entry, _ in structured))
-    organization_name = (primary['name'] if primary else '') or page_name or site_domain
+                       or any({'NewsArticle', 'BlogPosting'}.intersection(_schema_types(entry)) for entry, _ in structured)
+                       or publication_path)
+    organization_name = (primary['name'] if primary else '') or page_name
     links = []
     for link in soup.find_all('a', href=True):
         href = str(link['href']).strip()
@@ -737,6 +794,9 @@ def parse_page(html, url, country=''):
     for tag in soup(['script', 'style', 'iframe', 'svg']):
         tag.decompose()
     text = _visible_text(soup)
+    if not organization_name or _NAVIGATION_TITLE.fullmatch(organization_name):
+        legal_names = {match[1].casefold(): match[0] for match in _LEGAL_NAME.finditer(text)}
+        organization_name = next(iter(legal_names.values())) if len(legal_names) == 1 and not publication else site_domain
     branches = _branch_blocks(soup, site_domain, country)
     emails, phones, phone_values, developer_emails, excluded_emails, legal_ids, external_legal_ids = (
         _page_contacts_and_legal_ids(soup, country, site_domain))

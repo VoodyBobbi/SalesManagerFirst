@@ -29,11 +29,12 @@ def test_forecasts_exports_missing_geography_and_other_metrics_do_not_qualify():
 
 
 def test_localized_claim_passes_actual_market_parser():
+    from sales_manager.research.geography import canonical_countries
     from sales_manager.research.market import extract_observations
     text = 'In Deutschland stiegen die Verkäufe von Fahrrädern 2026 um 15 %.'
     facts = extract_observations('велосипед', text, published_at='2026-11-30')
     assert any(item['metric'] == 'sales_growth' and item['value'] == 15 and
-               item['country'] == 'Германия' for item in facts)
+               item['country'] == canonical_countries(['DE'])[0] for item in facts)
 
 
 def test_additional_language_queries_and_claims():
@@ -58,3 +59,14 @@ def test_additional_language_queries_and_claims():
 
 def test_claim_does_not_borrow_product_from_another_language():
     assert not list(localized_claims('In Germany, sales of Tee increased by 15 % in 2026.', NAMES))
+
+
+def test_localized_sales_keep_the_observed_market_and_scale():
+    for text, value, market in (
+            ('2025 wurden in Deutschland 3,8 Mio. Fahrräder verkauft.', 3_800_000, 'Германия'),
+            ('In Germany, 1,250 bicycles were sold in 2025.', 1250, 'Германия'),
+            ('En France, 2 500 vélos ont été vendus en 2025.', 2500, 'Франция')):
+        (product, fact), = localized_claims(text, NAMES)
+        assert product == 'велосипед' and fact['metric'] == 'sales'
+        assert (fact['value'], fact['unit'], fact['period'], fact['country']) == (value, 'units', '2025', market)
+    assert not list(localized_claims('2025 sollen in Deutschland 3,8 Mio. Fahrräder verkauft werden.', NAMES))

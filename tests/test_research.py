@@ -243,13 +243,11 @@ def test_market_routes_web_once_and_sweeps_categories_before_next_country(servic
     with patch.object(service, '_research_providers', return_value={'exa': Mock(), 'firecrawl': Mock(), 'gdelt': Mock()}), patch.object(service, '_run', return_value={}) as run:
         service.research_market(['Россия', 'Казахстан'])
     tasks = run.call_args.args[3]
-    web_tasks = [task for task in tasks if task['provider'] == 'exa']
-    assert {task['country'] for task in web_tasks[:6]} == {'Россия', 'Казахстан'}
     assert all(task['country'] == '' for task in tasks if task['provider'] == 'gdelt')
-    assert all(task['country'] == '' and 'Казахстан' in task['query']
-               for task in tasks if task['provider'] == 'firecrawl')
+    assert all(task['country'] == '' and 'Казахстан' in task['query'] and 'Россия' in task['query']
+               for task in tasks if task['provider'] in ('exa', 'firecrawl'))
     assert {task['provider'] for task in tasks} == {'exa', 'firecrawl', 'gdelt'}
-    assert len(tasks) == len(CATEGORIES) * 4
+    assert len(tasks) == len(CATEGORIES) * 3
     assert len({(t['provider'],t['query'],t['country']) for t in tasks}) == len(tasks)
     assert not any(t['provider'] == 'web' for t in tasks)
 

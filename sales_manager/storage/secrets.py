@@ -1,5 +1,48 @@
-"""Windows Credential Manager only, with no plaintext fallback."""
+"""Windows credentials with local DPAPI protection if the vault cannot write."""
+import ctypes
+import hashlib
+import os
 import sys
+import tempfile
+from ctypes import wintypes
+
+from sales_manager.core.diagnostics import log_exception
+
+from .store import app_data_directory
+
+
+_VAULT_WRITE_UNAVAILABLE = {8, 14, 1312, 1450, 1455}
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [('size', wintypes.DWORD), ('data', ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def _protect(data, entropy, *, decrypt=False):
+    crypt32 = ctypes.WinDLL('crypt32', use_last_error=True)
+    operation = crypt32.CryptUnprotectData if decrypt else crypt32.CryptProtectData
+    pointer = ctypes.POINTER(_DataBlob)
+    operation.argtypes = [pointer, ctypes.c_void_p, pointer, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, pointer]
+    operation.restype = wintypes.BOOL
+    free = ctypes.WinDLL('kernel32').LocalFree
+    free.argtypes = [wintypes.HLOCAL]
+    free.restype = wintypes.HLOCAL
+    buffer = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    context = (ctypes.c_ubyte * len(entropy)).from_buffer_copy(entropy)
+    original, purpose, output = _DataBlob(len(data), buffer), _DataBlob(len(entropy), context), _DataBlob()
+    try:
+        # CRYPTPROTECT_UI_FORBIDDEN, with the current Windows user as owner.
+        if not operation(ctypes.byref(original), None, ctypes.byref(purpose), None, None, 1, ctypes.byref(output)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return ctypes.string_at(output.data, output.size)
+    finally:
+        if not decrypt:
+            ctypes.memset(buffer, 0, len(data))
+        if output.data:
+            if decrypt:
+                ctypes.memset(output.data, 0, output.size)
+            free(ctypes.cast(output.data, wintypes.HLOCAL))
+
 
 class Secrets:
     service = 'Argon.SalesManagerFirst'
@@ -16,6 +59,7 @@ class Secrets:
         # keyring defaults to enterprise persistence, which may roam with a
         # domain profile. Keep new/updated entries on this computer only.
         self.backend.persist = 'local machine'
+        self._directory = app_data_directory() / 'credentials'
         self.warnings = []
         self._restrict_existing_entries()
 
@@ -78,13 +122,57 @@ class Secrets:
                     self.warnings.append(message)
 
     def get(self, key, default=''):
-        return self.backend.get_password(self.service, key) or default
+        path, entropy = self._local_entry(key)
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return self.backend.get_password(self.service, key) or default
+        try:
+            return _protect(data, entropy, decrypt=True).decode('utf-8') or default
+        except (OSError, UnicodeError) as error:
+            raise RuntimeError('Не удалось прочитать локальный ключ Windows. Проверьте учётную запись Windows.') from error
+
+    def _local_entry(self, key):
+        entropy = hashlib.sha256(f'{self.service}\0{key}'.encode('utf-8')).digest()
+        return self._directory / (entropy.hex() + '.dpapi'), entropy
+
+    def _save_local(self, path, entropy, value):
+        temporary = None
+        try:
+            protected = _protect(value.encode('utf-8'), entropy)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+                temporary = file.name
+                file.write(protected)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, path)
+        except OSError as error:
+            raise RuntimeError('Не удалось сохранить ключ в защищённом хранилище Windows.') from error
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
 
     def set(self, key, value):
-        if value:
-            self.backend.set_password(self.service, key, value)
-        else:
+        if not value:
             self.delete(key)
+            return
+        path, entropy = self._local_entry(key)
+        # Once present, this entry is authoritative. Updating it atomically
+        # avoids reviving an older vault copy after a restart or rollback.
+        if not path.exists():
+            from keyring.backends.Windows import pywintypes
+            try:
+                main = self.backend._read_credential(self.service)
+                target = (self.service if main and main['UserName'] == key else
+                          self.backend._compound_name(key, self.service))
+                self.backend._set_password(target, key, value)
+                return
+            except (OSError, pywintypes.error) as error:
+                if getattr(error, 'winerror', None) not in _VAULT_WRITE_UNAVAILABLE:
+                    raise
+                log_exception('Запись службой Windows Credential Manager', error)
+        self._save_local(path, entropy, value)
 
     def delete(self, key):
         import keyring.errors
@@ -92,3 +180,4 @@ class Secrets:
             self.backend.delete_password(self.service, key)
         except keyring.errors.PasswordDeleteError:
             pass
+        self._local_entry(key)[0].unlink(missing_ok=True)

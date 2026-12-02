@@ -537,7 +537,7 @@ def test_market_country_filter_and_stale_evidence(window, qtbot):
     for country, name, date in [('Россия', 'Картон', now()), ('Казахстан', 'Древесина', now()), ('Россия', 'Старая тенденция', '2020-01-01T00:00:00+00:00')]:
         product_id = window.store.ensure_product(name)['id']
         month = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'][int(date[5:7]) - 1]
-        text = f'{name}: продажи в {country} за {month} {date[:4]} года составили 100 шт.'
+        text = f'{name}: продажи в {country} за {month} {date[:4]} года выросли на 15%.'
         source_id = window.store.put_source('https://example.org/' + str(product_id), name, text, date)
         for item in extract_observations(name, text, country, date):
             window.store.execute('INSERT INTO market_observations(product_id,source_id,metric,value,unit,period,country,published_at,excerpt,measured,event_key,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -655,9 +655,6 @@ def test_saved_yandex_connection_not_replaced_by_gmail_default(window, qtbot):
 
 
 def test_all_sources_disabled_guides_to_settings_without_empty_job(window, monkeypatch, qtbot):
-    for item in window.source_enabled.values():
-        item.setChecked(False)
-    assert window.save_settings()
     monkeypatch.setattr(window.research, 'available_sources', lambda operation: [], raising=False)
     window.start_market()
     assert not window.workers
@@ -722,7 +719,7 @@ def test_unavailable_keyed_source_does_not_offer_a_checkbox_activation(window):
     assert not window.workers
     assert 'Введите API-ключ' in window.action_notice.text()
     assert window.source_checks['tavily'].isEnabled()
-    assert window.free_confirmed.isHidden()
+    assert not hasattr(window, 'free_confirmed')
 
 
 def test_cancelled_source_check_discards_late_status(window, monkeypatch, qtbot):
@@ -751,20 +748,17 @@ def test_cancelled_source_check_discards_late_status(window, monkeypatch, qtbot)
 def test_source_list_keeps_unsaved_keys_and_shows_all_checks(window, qtbot):
     window.tabs.setCurrentIndex(2)
     window.source_keys['tavily'].setText('test-key-not-a-real-account')
-    window.source_enabled['tavily'].setChecked(True)
     assert window.source_list.isAncestorOf(window.source_checks['tavily'])
     assert not window.source_checks['tavily'].isHidden()
-    window.source_enabled['gdelt'].setChecked(False)
     assert window.source_list.isAncestorOf(window.source_checks['gdelt'])
     assert window.source_checks['tavily'].isVisibleTo(window.source_list)
     assert window.source_checks['gdelt'].isVisibleTo(window.source_list)
-    assert all(field.isHidden() for field in window.extra_source_fields.values())
+    assert not hasattr(window, 'extra_source_fields')
     assert window.source_keys['tavily'].text() == 'test-key-not-a-real-account'
-    assert window.source_enabled['tavily'].isChecked()
-    assert not window.source_enabled['gdelt'].isChecked()
+    assert not hasattr(window, 'source_enabled')
     assert window.save_settings()
     assert window.secrets.get('tavily_key') == 'test-key-not-a-real-account'
-    assert not window.store.get_setting('search.gdelt_enabled')
+    assert window.store.get_setting('search.gdelt_enabled')
 
 
 def test_no_white_background_and_clear_control_borders(window):
@@ -1015,11 +1009,10 @@ def test_market_publication_caption_does_not_claim_sales(window, qtbot):
     window._market_started_scope = tuple(window.countries)
     window.refresh_market()
     qtbot.waitUntil(lambda: not window.workers)
-    assert window.market_rows[0]['id'] == product
-    assert 'По данным публикаций' in window.market_hint.text()
-    assert 'с 2025 года по настоящее время' in window.market_hint.text()
-    assert 'Последняя публикация ' + '.'.join(reversed(date[:10].split('-'))) in window.market_hint.text()
-    assert not window.market_rows[0]['measured']
+    assert not window.market_rows
+    assert 'При отсутствии измеримого основания индекс не рассчитывается' in window.market_hint.toolTip()
+    assert window.store.one('SELECT metric,measured FROM market_observations WHERE product_id=?', (product,)) == {
+        'metric': 'public_signal', 'measured': 0}
 
 
 def test_close_cancels_delayed_startup_mail_check(window, monkeypatch, qtbot):
@@ -1113,7 +1106,6 @@ def test_saved_source_urls_are_preserved_when_other_settings_change(window):
     urls = ['https://example.org/feed']
     window.store.set_setting('search.rss_urls', urls)
     window.sender_name.setText('Изменённая компания')
-    window.extra_source_fields['rss_urls'].setText('not-an-http-url')
     assert window.save_settings()
     assert window.store.get_setting('search.rss_urls') == urls
     assert window.store.get_setting('sender.name') == 'Изменённая компания'

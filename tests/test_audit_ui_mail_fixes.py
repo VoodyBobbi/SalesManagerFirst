@@ -222,7 +222,6 @@ def test_status_refresh_uses_current_fields_without_reading_saved_credentials(wi
     from sales_manager.research.service import ResearchService
     window.research = ResearchService(window.store, window.secrets)
     window.source_keys['tavily'].setText('new-unverified-key')
-    window.source_enabled['tavily'].setChecked(True)
 
     def unexpected_read(*args, **kwargs):
         pytest.fail('A status refresh must not read Windows credentials')
@@ -290,8 +289,9 @@ def test_manual_research_does_not_switch_to_old_startup_context(window, monkeypa
     qtbot.waitUntil(lambda: not window.workers)
     window.recover_research()
     qtbot.waitUntil(lambda: not window.workers)
-    assert calls == ['manual']
+    assert calls == ['manual', ('old', ['Беларусь'])]
     assert window.countries == ['Россия']
+    assert window.market_table.rowCount() == 0
     assert not window.recovery_timer.isActive()
 
 

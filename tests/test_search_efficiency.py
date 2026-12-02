@@ -109,15 +109,16 @@ def test_procurement_resume_reads_every_configured_url(tmp_path, monkeypatch):
         return {'url': url, 'title': 'Закупки принтеров', 'text': 'В России закупили принтеры.'}
     def observe(result, emit):
         seen.append(result.url)
+    monkeypatch.setattr('sales_manager.research.public_sources.PUBLIC_SEEDS', {})
     adapter = PublicPagesProvider('procurement', urls + [urls[-1]], fetch)
     monkeypatch.setattr(service, '_providers', lambda: {'procurement': adapter})
     monkeypatch.setattr(service, '_market_evidence', observe)
     try:
         first = service.research_market(['Россия', 'Казахстан'])
-        assert first['status'] == 'interrupted' and reads == urls[:3]
+        assert first['status'] == 'interrupted' and len(reads) == 3 and set(reads) <= set(urls)
         second = service.resume_market(first['run_id'], ['Россия', 'Казахстан'])
         assert second['status'] == 'complete' and second['pending'] == 0
-        assert reads == urls and seen == urls
+        assert sorted(reads) == sorted(seen) == sorted(urls)
     finally:
         store.close()
 
@@ -165,11 +166,20 @@ def test_new_product_page_precedes_repeated_reports_under_operation_budget(tmp_p
     cancel = threading.Event()
     reads = []
     stamp = datetime.now(timezone.utc).isoformat()
+    compressor_queued = threading.Event()
+    enqueue = service._enqueue
+
+    def enqueue_task(run_id, task, **options):
+        queued = enqueue(run_id, task, **options)
+        if task.get('result', {}).get('url') == 'https://publisher.example/compressors':
+            compressor_queued.set()
+        return queued
 
     class Feed:
         last_errors = {}
 
         def discover(self, country, limit=None):
+            assert compressor_queued.wait(4)
             return [SearchResult(f'https://publisher.example/phones/{i}', 'Смартфон',
                                  'В России вырос спрос на смартфоны.', country, stamp) for i in range(20)]
 
@@ -186,6 +196,7 @@ def test_new_product_page_precedes_repeated_reports_under_operation_budget(tmp_p
             cancel.set()
 
     monkeypatch.setattr(service, '_providers', lambda: {'rss': Feed(), 'firecrawl': Search()})
+    monkeypatch.setattr(service, '_enqueue', enqueue_task)
     monkeypatch.setattr(service, '_market_evidence', read)
     try:
         result = service.research_market(['Россия'], cancel=cancel)
@@ -210,7 +221,7 @@ def test_one_product_does_not_close_category_and_empty_sweep_is_not_repeated(
                         ('market', 'running', json.dumps(['Россия']), now(), now()))
     monkeypatch.setattr('sales_manager.research.service.CATEGORIES', {category: [known, *missing]})
     service._market_evidence(SearchResult('https://publisher.test/known', '',
-        f'В России вырос спрос на {known}.', published_at=now(),
+        f'В России за {now()[:7]} продажи товара «{known}» выросли на 15%.', published_at=now(),
         metadata={'official_statistics': True, 'product': known}), lambda _: None)
     try:
         assert service._market_followups(run, ['Россия'], {'firecrawl': object()}, set())

@@ -5,6 +5,7 @@ from pathlib import Path
 
 
 def smoke(directory):
+    import hashlib
     import os
     import _sqlite3
     from PySide6 import QtCore
@@ -24,7 +25,8 @@ def smoke(directory):
     app.setApplicationName('SalesManagerFirst diagnostics')
     store = Store()
     # Namespace is separate; diagnostics never read a user's API keys or mailbox.
-    secrets = Secrets(service='Argon.SalesManagerFirst.Diagnostics')
+    diagnostic_id = hashlib.sha256(os.fsencode(destination)).hexdigest()[:16]
+    secrets = Secrets(service='Argon.SalesManagerFirst.Diagnostics.' + diagnostic_id)
     window = Window(store=store, secrets=secrets)
     window.show()
     result = {'frozen': bool(getattr(sys, 'frozen', False) or '__compiled__' in globals()),
@@ -106,6 +108,16 @@ def smoke(directory):
             tabs.setEnabled(True)
             result['busy_overlay'] = result['busy_overlay'] and not overlay.isVisible() and not overlay.spinner.timer.isActive()
             result['previous_launch_persistence'] = store.get_setting('diagnostics.persistence') == 'ok'
+            from sales_manager.storage.settings_save import apply_settings
+            credentials = {'diagnostic_token': 'synthetic-token-' + diagnostic_id,
+                           'diagnostic_password': 'synthetic-password-' + diagnostic_id}
+            result['previous_credential_persistence'] = all(secrets.get(key) == value for key, value in credentials.items())
+            apply_settings(store, secrets, {}, credentials)
+            restarted_secrets = Secrets(service=secrets.service)
+            result['credential_storage'] = all(restarted_secrets.get(key) == value for key, value in credentials.items())
+            if result['previous_launch_persistence']:
+                apply_settings(store, secrets, {}, dict.fromkeys(credentials, ''))
+                result['credential_cleanup'] = all(not secrets.get(key) for key in credentials)
             store.set_setting('diagnostics.persistence', 'ok')
             store.close()
             reopened = Store()
@@ -117,6 +129,7 @@ def smoke(directory):
             result['ok'] = bool(result['persistence'] and result['gigachat_tls']
                                 and result['file_logging'] and result['bundled_runtime'] is not False
                                 and result['russian_inflections']
+                                and result['credential_storage'] and result.get('credential_cleanup', True)
                                 and result['application_icon'] and result['ui_icons']
                                 and result['market_ui'] and result['busy_overlay'] and result['schema_version'] >= 5)
         except Exception as exc:
@@ -142,7 +155,9 @@ def market_smoke(arguments):
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QDialogButtonBox, QInputDialog
     from sales_manager.core.diagnostics import configure_diagnostics
+    from sales_manager.research.geography import canonical_countries
     from sales_manager.research.normalization import COUNTRIES
+    from sales_manager.research.reporting import source_coverage
     from sales_manager.storage import Store
     from sales_manager.storage.store import app_data_directory
     from sales_manager.ui.app import Window
@@ -152,12 +167,17 @@ def market_smoke(arguments):
     parser.add_argument('directory')
     parser.add_argument('--countries', nargs='+', default=COUNTRIES, choices=COUNTRIES)
     parser.add_argument('--cancel-after', type=float)
+    parser.add_argument('--timeout', type=float, default=540)
     parser.add_argument('--profile-layout', action='store_true')
     parser.add_argument('--company-url')
     parser.add_argument('--company-product')
+    parser.add_argument('--companies-only', action='store_true')
     options = parser.parse_args(arguments)
-    if bool(options.company_url) != bool(options.company_product) or (options.company_url and options.cancel_after):
-        parser.error('Supply both company arguments and run without cancellation.')
+    if not 0 < options.timeout <= 1800:
+        parser.error('Diagnostic timeout must be between 0 and 1800 seconds.')
+    if ((options.company_url or options.companies_only) and not options.company_product
+            or options.company_product and options.cancel_after is not None):
+        parser.error('Company checks require a product and run without market cancellation.')
     destination = Path(options.directory).resolve()
     destination.mkdir(parents=True, exist_ok=True)
     if options.profile_layout:
@@ -181,7 +201,14 @@ def market_smoke(arguments):
     window.timer.stop()
     window.startup_mail_timer.stop()
     window.show()
+    scope = json.dumps(canonical_countries(options.countries), ensure_ascii=False)
+    resumable_market = store.one("""SELECT id FROM job_runs
+        WHERE kind='market' AND countries=? AND reason!='user' AND
+        (status IN ('paused','running','interrupted','failed','complete_partial')
+         OR (status='complete' AND EXISTS (SELECT 1 FROM job_queue WHERE run_id=job_runs.id AND status='deferred')))
+        ORDER BY id DESC LIMIT 1""", (scope,))
     result = {'countries': options.countries, 'frozen': bool(getattr(sys, 'frozen', False))}
+    result['market_empty_at_launch'] = not window.market_table.rowCount()
     started = None
     cancelled = None
     timer = QTimer()
@@ -192,12 +219,35 @@ def market_smoke(arguments):
         result['ok'] = ok
         (destination / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
         window.close()
-        app.quit()
+        if window.isVisible():
+            QTimer.singleShot(40000, lambda: os._exit(1))
+        else:
+            app.quit()
 
     def check_company():
         if window.research_cancel is not None or window._foreground_worker is not None:
-            if time.monotonic() - started > 380:
+            if time.monotonic() - started > options.timeout:
+                result['timed_out'] = True
                 finish(False)
+            return
+        if not options.company_url:
+            from sales_manager.core.company_listing import visible_companies
+            run = store.one("SELECT id,status,reason FROM job_runs WHERE kind='companies' AND product_id=? "
+                            'ORDER BY id DESC LIMIT 1', (window.product_id,))
+            if run and run['status'] in ('paused', 'running') and time.monotonic() - started < options.timeout:
+                return
+            cards = visible_companies(store, window.product_id, ready_only=True, run_id=run['id']) if run else []
+            shown = {row['id'] for row in window.company_rows}
+            status_ok = run and (run['status'] == 'complete' or
+                                 (run['status'] == 'complete_partial' and run['reason'] == 'source_cooldown'))
+            ok = bool(status_ok and cards
+                      and all(row['id'] in shown and row['country'] in options.countries for row in cards))
+            result['company'] = {'ok': ok, 'run': run, 'product': options.company_product,
+                                 'buyers': [{field: row[field] for field in ('name', 'url', 'country', 'reason', 'source_ids')}
+                                            for row in cards],
+                                 'ai_requests': store.one("SELECT COUNT(*) n FROM usage_log WHERE provider='gigachat'")['n'],
+                                 'seconds': round(time.monotonic() - started, 3)}
+            finish(ok and result['market_empty_at_launch'] and result['empty_after_region_change'])
             return
         run = store.one("SELECT id,status FROM job_runs WHERE kind LIKE 'manual:%' ORDER BY id DESC LIMIT 1")
         match = next(((index, company) for index, company in enumerate(window.company_rows)
@@ -223,10 +273,18 @@ def market_smoke(arguments):
         finish(result['company']['ok'])
 
     def start_company():
-        timer.timeout.disconnect(check)
+        nonlocal started
+        if not options.companies_only:
+            timer.timeout.disconnect(check)
         timer.timeout.connect(check_company)
         window.branches.setEditText(options.company_product)
         window.add_product()
+        started = time.monotonic()
+        if not options.company_url:
+            window.tabs.setCurrentIndex(1)
+            window.company_start.click()
+            timer.start()
+            return
 
         def provide_url():
             dialog = app.activeModalWidget()
@@ -249,21 +307,31 @@ def market_smoke(arguments):
             cancelled = time.monotonic()
             result.update(cancel_click_ms=round(1000 * (cancelled - tick), 2),
                           cancel_acknowledged=token.is_set() and not window.busy_overlay.cancel_button.isEnabled())
-        if elapsed > 340:
+        if elapsed > options.timeout:
+            result['timed_out'] = True
             finish(False)
             return
         if window.research_cancel is not None or window._foreground_worker is not None:
             return
-        run = store.one("SELECT id,status,reason FROM job_runs WHERE kind='market' ORDER BY id DESC LIMIT 1")
-        if not run or run['id'] <= before:
+        run = store.one("SELECT id,status,reason FROM job_runs WHERE kind='market' AND countries=? ORDER BY id DESC LIMIT 1",
+                        (scope,))
+        if not run or (run['id'] <= before and (not resumable_market or run['id'] != resumable_market['id'])):
             finish(False)
+            return
+        if options.cancel_after is None and run['status'] in ('paused', 'running'):
             return
         diagnostic = store.one("SELECT message FROM job_diagnostics WHERE run_id=? AND provider='market' "
                                "ORDER BY id DESC LIMIT 1", (run['id'],))
         rows = window.market_rows
         values = [row['demand_percent'] for row in rows]
-        represented = {item['country'] for row in rows for item in row.get('index_inputs', ())}
+        represented = {item['country'] for row in rows for item in row.get('index_inputs', ())
+                       if item.get('index') is not None}
+        retained = store.one("SELECT COUNT(*) n FROM job_queue WHERE run_id=? AND status='deferred'", (run['id'],))['n']
+        background = run['status'] == 'complete_partial' and run['reason'] == 'source_cooldown' and retained
+        coverage = source_coverage(store, run['id'], market=True)
         result.update(seconds=round(elapsed, 3), run=run, overlay_closed=not window.busy_overlay.isVisible(),
+                      deferred_tasks=retained, resumed_saved_run=run['id'] <= before,
+                      live_sources=coverage['live_sources'],
                       diagnostic=json.loads(diagnostic['message']) if diagnostic else None,
                       top_10_complete=len(rows) == 10,
                       countries_with_ranked_evidence=[country for country in options.countries if country in represented],
@@ -271,8 +339,10 @@ def market_smoke(arguments):
                             for row in rows])
         if cancelled is not None:
             result['cancel_to_finish_ms'] = round(1000 * (time.monotonic() - cancelled), 2)
-        status_ok = (run['status'] == 'complete' if options.cancel_after is None else
-                     run['reason'] == 'user' and result.get('cancel_acknowledged'))
+        if options.cancel_after is None:
+            status_ok = run['status'] == 'complete' or background
+        else:
+            status_ok = run['reason'] == 'user' and result.get('cancel_acknowledged')
         window.grab().save(str(destination / 'market.png'))
         result['product_workspace'] = None
         if rows:
@@ -293,12 +363,19 @@ def market_smoke(arguments):
         current_log = log_text[latest_launch:] if latest_launch >= 0 else log_text
         result['log_events'] = {event: current_log.count('INFO ' + event + ' ')
                                 for event in ('app.start', 'market.start', 'market.task', 'market.finish')}
+        # A reopened run can have verified evidence and only deferred requests.
+        # Respect the server's deadline and verify the persisted live results.
+        worked = result['log_events']['market.task'] or (
+            background and result['resumed_saved_run'] and coverage['live_sources'])
         ok = bool(result['regions_selected'] and result['started_by_button'] and status_ok
+                  and result['market_empty_at_launch'] and result['empty_after_region_change']
                   and result['overlay_closed'] and diagnostic
-                  and all(result['log_events'].values()) and all(0 <= value <= 100 for value in values)
-                  and values == sorted(values, reverse=True) and 0 < len(rows) <= 10
+                  and all(result['log_events'][event] for event in ('app.start', 'market.start', 'market.finish'))
+                  and (cancelled is not None or worked and rows and all(row['source_ids'] for row in rows))
+                  and all(0 <= value <= 100 for value in values)
+                  and values == sorted(values, reverse=True) and len(rows) <= 10
                   and (not rows or result['product_workspace']))
-        if ok and options.company_url:
+        if ok and options.company_product:
             timer.stop()
             QTimer.singleShot(0, start_company)
         else:
@@ -317,13 +394,18 @@ def market_smoke(arguments):
         window.country_button.click()
         result['regions_selected'] = (set(window.countries) == set(options.countries)
                                       and store.get_setting('research.countries') == window.countries)
+        result['empty_after_region_change'] = window.market_table.rowCount() == 0
         result['started_by_button'] = (store.one("SELECT COALESCE(MAX(id),0) id FROM job_runs WHERE kind='market'")['id']
                                        == before)
         started = time.monotonic()
+        if options.companies_only:
+            start_company()
+            return
         window.market_start.click()
         timer.start()
 
-    timer.timeout.connect(check)
+    if not options.companies_only:
+        timer.timeout.connect(check)
     QTimer.singleShot(500, start)
     app.exec()
     if not result.get('ok'):

@@ -37,7 +37,7 @@ def test_published_body_is_processed_while_an_independent_feed_waits(market, mon
     store, research = market
     slow, fast = 'https://slow.test/feed', 'https://fast.test/feed'
     article = 'https://fast.test/story'
-    signal = 'В Молдове вырос спрос на кофе.'
+    signal = f'В Молдове за {now()[:7]} продажи кофе выросли на 15%.'
     confirmed = threading.Event()
 
     def document(url):
@@ -263,12 +263,10 @@ def test_full_region_does_not_suppress_followups_for_another_market(market, monk
     goods = ['ноутбук', 'смартфон', 'планшет', 'монитор', 'принтер', 'телевизор',
              'кофе', 'стиральная машина', 'холодильник', 'кондиционер']
     monkeypatch.setattr(module, 'CATEGORIES', {'электроника': goods})
-    source = store.put_source('https://publisher.test/market')
     for name in goods:
-        product = store.ensure_product(name)
-        store.execute("""INSERT INTO market_observations(product_id,source_id,metric,country,published_at,
-            excerpt,event_key,created_at) VALUES(?,?,'sales','Россия',?,'',?,?)""",
-                      (product['id'], source, now(), name, now()))
+        research._market_evidence(SearchResult(f'https://publisher.test/market/{name}', '',
+            f'В России за {now()[:7]} продажи товара «{name}» выросли на 15%.',
+            published_at=now(), metadata={'official_statistics': True, 'product': name}), lambda _: None)
     assert research._market_followups(run_id, countries, {'tavily': object(), 'gdelt': object()}, set())
     tasks = [json.loads(row['payload']) for row in store.query('SELECT payload FROM job_queue')]
     assert any(task['provider'] == 'tavily' for task in tasks)
@@ -303,7 +301,8 @@ def test_combined_top_ten_does_not_replace_higher_scores_for_country_coverage(ma
     together = market_module.market_ranking(store, countries, as_of=stamp)['rows']
     assert len(alone) == len(together) == 10
     assert [row['name'] for row in together] == [row['name'] for row in alone]
-    assert [row['demand_percent'] for row in together] == [row['demand_percent'] for row in alone]
+    assert all(0 < partial['demand_percent'] < full['demand_percent'] for partial, full in zip(together, alone, strict=True))
+    assert all(row['country_coverage'] == pytest.approx(1 / 3) for row in together)
     assert {market['country'] for row in together for market in row['index_inputs']} == {countries[0]}
 
 
@@ -320,10 +319,9 @@ def test_next_market_search_retries_previously_deferred_publication(market, monk
     visits = []
     monkeypatch.setattr(research, '_handle', lambda _run, _product, task, *_: visits.append(task['result']['url']))
     result = research._run('market', None, countries, [], {}, lambda _: None, None)
-    assert result['run_id'] > previous and visits == [url]
+    assert result['run_id'] == previous and visits == [url]
     assert result['status'] == 'complete' and result['deferred'] == 0
-    assert result['diagnostic']['recovered_pages'] == 1
-    assert result['diagnostic'].get('retries_executed', 0) == 0
+    assert result['diagnostic']['retries_executed'] == 1
 
 
 def test_exchange_article_requires_actual_domestic_purchase(market, monkeypatch):
@@ -341,7 +339,9 @@ def test_exchange_article_requires_actual_domestic_purchase(market, monkeypatch)
                         'JOIN products p ON p.id=o.product_id')
     assert facts == [{'name': 'хлопчатобумажная ткань', 'value': None, 'measured': 0,
                       'country': 'Туркменистан', 'published_at': stamp}]
-    assert [row['name'] for row in research.market_ranking(['Туркменистан'])['rows']] == ['хлопчатобумажная ткань']
+    ranking = research.market_ranking(['Туркменистан'])
+    assert not ranking['rows']
+    assert [row['name'] for row in ranking['unscored_groups']] == ['хлопчатобумажная ткань']
 
 
 def test_market_page_uses_the_article_json_ld_date():
@@ -429,7 +429,8 @@ def test_market_keeps_local_results_during_saved_semantic_review(market, monkeyp
     key = SimpleNamespace(get=lambda name, default='': 'fixture' if name == 'gigachat_key' else default)
     research.secrets = key
     stamp = datetime.now(timezone.utc).date().isoformat()
-    research._market_evidence(SearchResult('https://publisher.test/article', '', 'В Молдове вырос спрос на кофе.',
+    research._market_evidence(SearchResult('https://publisher.test/article', '',
+        f'В Молдове за {stamp[:7]} продажи кофе выросли на 15%.',
         published_at=stamp, metadata={'official_statistics': True}), lambda _: None)
 
     def answer(request):

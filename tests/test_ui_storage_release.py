@@ -239,17 +239,18 @@ def test_invalid_setting_recovery_does_not_commit_callers_transaction(tmp_path):
 
 def test_startup_recovers_corrupt_legacy_marker_without_losing_settings(tmp_path):
     from sales_manager.storage.migrations import MIGRATIONS
+    from sales_manager.storage.store import _RELATIONSHIP_REVIEW
 
     path = tmp_path / 'settings.sqlite3'
     store = Store(path)
     store.set_setting('sender.name', 'Сохранённая компания')
-    store.execute('UPDATE settings SET value=? WHERE key=?', ('{broken', 'fit.relationship_reviewed_v5'))
+    store.execute('UPDATE settings SET value=? WHERE key=?', ('{broken', _RELATIONSHIP_REVIEW))
     store.close()
     reopened = Store(path)
     try:
         assert reopened.get_setting('sender.name') == 'Сохранённая компания'
         event = reopened.one("SELECT details FROM audit_events WHERE event='settings.invalid_json'")
-        assert json.loads(event['details']) == {'key': 'fit.relationship_reviewed_v5', 'value': '{broken'}
+        assert json.loads(event['details']) == {'key': _RELATIONSHIP_REVIEW, 'value': '{broken'}
         assert reopened.one('PRAGMA user_version')['user_version'] == max(MIGRATIONS)
     finally:
         reopened.close()

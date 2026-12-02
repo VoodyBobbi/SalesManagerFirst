@@ -53,20 +53,20 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
                                "AND json_valid(message) ORDER BY id DESC LIMIT 1", (run_id,))
         if diagnostic:
             outcome = json.loads(diagnostic['message']).get('outcome')
-    if (pending or deferred) and state in ('complete', 'complete_partial'):
+    background = state == 'complete_partial' and reason == 'source_cooldown' and deferred and not pending
+    if (pending or deferred) and state in ('complete', 'complete_partial') and not background:
         state = 'paused' if deferred and not pending else 'interrupted'
         if state == 'paused':
             reason = 'cooldown'
     if state == 'running':
         message = f'Идёт исследование. Найдено товаров: {count} из 10.' + coverage_message(coverage)
+    elif background:
+        message = f'Результаты доступны. Найдено товаров: {count}.' + coverage_message(coverage)
     elif state == 'paused' and reason in ('cooldown', 'discovery_limited'):
-        stage = ('Ожидаем ответа источников.' if reason == 'cooldown' else 'Продолжим поиск следующим проходом.')
-        message = f'{stage} Найдено товаров: {count}.' + coverage_message(coverage)
+        message = f'Исследование продолжается. Найдено товаров: {count}.' + coverage_message(coverage)
     elif state in ('paused', 'interrupted', 'failed'):
         state = 'interrupted' if state == 'paused' else state
-        start = {'user': 'Поиск отменён.', 'time_limit': 'Достигнут лимит времени.',
-                 'pass_limit': 'Достигнут лимит прохода.',
-                 'request_limit': 'Достигнут лимит запросов.', 'error': 'Поиск прерван из-за технической ошибки.'}
+        start = {'user': 'Поиск отменён.', 'error': 'Не удалось закончить поиск.'}
         saved = ' Найденные результаты сохранены. ' if reason == 'user' else ' Незавершённое исследование сохранено. '
         message = (start.get(reason, 'Работа прервана.') + saved +
                    f'Найдено товаров: {count}.')
@@ -86,8 +86,6 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
                       'sources_unavailable': ' Источники не предоставили данные из-за ошибок доступа.',
                       'insufficient_data': ' Для вывода недостаточно данных. Часть материалов недоступна.'}
             message += detail.get(outcome, '')
-        if reason == 'discovery_limited':
-            message += ' Достигнут предел расширения поиска. Отобранные публикации обработаны.'
         message += coverage_message(coverage)
     else:
         message = ''

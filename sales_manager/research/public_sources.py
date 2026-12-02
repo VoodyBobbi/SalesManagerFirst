@@ -23,6 +23,16 @@ PUBLIC_SEEDS = {
     },
 }
 
+# Industry associations supplement the public registries when their members'
+# activities overlap a buying direction. Membership is only a discovery hint.
+INDUSTRY_CATALOGS = {
+    'Россия': (
+        ('https://roshleb.com/members', r'хлебозавод|пекарн|хлебопеч|кондитерск'),
+        ('https://www.akit.ru/consumer/partners', r'торгов\w*\s+сет|интернет.?магазин|розничн|маркетплейс|ритейл|электроник'),
+        ('https://asroad.org/dejstvitelnye-chleny-road/', r'автодилер|автосалон|дилер\w*\s+автомобил'),
+    ),
+}
+
 
 def _origin(url):
     try:
@@ -47,7 +57,89 @@ def source_urls(name, countries=None, configured=()):
     scope = mapping if countries is None else countries
     values = [url for url in configured if isinstance(url, str) and _origin(url)] if isinstance(configured, (list, tuple)) else []
     values.extend(url for country in scope for url in mapping.get(country, ()))
+    if name == 'catalog' and countries is None:
+        values.extend(url for catalogs in INDUSTRY_CATALOGS.values() for url, _ in catalogs)
     return list(dict.fromkeys(values))
+
+
+def industry_catalogs(country, directions):
+    profile = ' '.join(directions)
+    return [url for url, subjects in INDUSTRY_CATALOGS.get(country, ()) if re.search(subjects, profile, re.I)]
+
+
+_WEBSITE = re.compile(
+    r'(?<![\w@./-])(?P<host>(?:www\.)?(?:[a-zа-яё0-9][a-zа-яё0-9-]*\.)+'
+    r'(?:ru|рф|by|kz|kg|am|az|uz|tj|tm|md|com|net|org|eu|de|fr|pl|nl|it|es|uk|[a-z]{2}))'
+    r'(?![\w.-][\w-])', re.I,
+)
+
+
+def published_company_sites(html, page_url, limit=30):
+    """Find explicit site addresses in directory records without inferring from email."""
+    soup = BeautifulSoup(html, 'html.parser')
+    for tag in soup.select('nav, footer, aside, script, style, [role="navigation"]'):
+        tag.decompose()
+    sites = {}
+    for anchor in soup.find_all('a', href=True):
+        href = str(anchor['href']).split('#', 1)[0].strip()
+        if not (origin := _origin(href)) or public_source_host(href, (page_url,)):
+            continue
+        path = urlsplit(href).path
+        if not _DENIED.search(path) and not _DOCUMENT.search(path):
+            sites.setdefault(origin[1].removeprefix('www.'), href)
+    for text in soup.stripped_strings:
+        for match in _WEBSITE.finditer(text):
+            host = match['host'].lower()
+            url = f'https://{host}/'
+            if not public_source_host(url, (page_url,)):
+                sites.setdefault(host.removeprefix('www.'), url)
+    return list(sites.values())[:max(0, limit)]
+
+
+def company_directory_documents(html, page_url):
+    """Find public list downloads issued by the directory's own publisher."""
+    host = urlsplit(page_url).hostname.removeprefix('www.')
+    soup = BeautifulSoup(html, 'html.parser')
+    for node in soup.find_all('a', href=True, limit=1000):
+        if not re.search(r'(?:перечень|реестр|liste|list|verzeichnis).{0,35}'
+                         r'(?:член|партн|организац|поставщик|member|supplier|unternehmen)',
+                         node.get_text(' ', strip=True), re.I):
+            continue
+        try:
+            url = urljoin(page_url, node['href'])
+            parsed = urlsplit(url)
+            if (_origin(url) and parsed.scheme == 'https' and not parsed.query
+                    and (parsed.hostname == host or parsed.hostname.endswith('.' + host))
+                    and parsed.path.casefold().endswith('.pdf') and not _DENIED.search(parsed.path)):
+                yield urlunsplit(parsed._replace(fragment=''))
+        except ValueError:
+            continue
+
+
+def company_sites_from_directory_pdf(content, page_url, checkpoint):
+    from io import BytesIO
+    from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
+
+    try:
+        document = PdfReader(BytesIO(content))
+        if document.is_encrypted or not 1 <= len(document.pages) <= 16:
+            return []
+        sites = {}
+        for page in document.pages:
+            checkpoint()
+            if len(page.get_contents().get_data()) > 1_000_000:
+                continue
+            for url in re.findall(r'https?://[^\s<>«»"\[\]]+', page.extract_text() or ''):
+                url = url.rstrip('.,);')
+                if (origin := _origin(url)) and not public_source_host(url, (page_url,)):
+                    if not _DENIED.search(urlsplit(url).path) and not _DOCUMENT.search(urlsplit(url).path):
+                        sites.setdefault(origin[1].removeprefix('www.'), url)
+            if len(sites) >= 50:
+                break
+        return list(sites.values())[:50]
+    except (PdfReadError, ValueError, TypeError, AttributeError):
+        return []
 
 
 def public_source_host(url, configured=()):
@@ -56,6 +148,7 @@ def public_source_host(url, configured=()):
         return False
     host = origin[1].removeprefix('www.')
     seeds = [seed for mapping in PUBLIC_SEEDS.values() for urls in mapping.values() for seed in urls]
+    seeds.extend(seed for catalogs in INDUSTRY_CATALOGS.values() for seed, _ in catalogs)
     seeds.extend(seed for seed in configured if isinstance(seed, str) and _origin(seed))
     return any(host == urlsplit(seed).hostname.removeprefix('www.') for seed in seeds)
 

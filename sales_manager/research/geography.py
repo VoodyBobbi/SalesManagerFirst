@@ -32,6 +32,17 @@ COUNTRY_QIDS = {name: region.wikidata for name, region in REGIONS.items()}
 COUNTRY_NAMES = {}
 COUNTRY_ENGLISH = {}
 COUNTRY_LANGUAGES = {}
+
+# Qt can fall back to a different territory when asked for a Russian locale.
+# Keep familiar Russian names as aliases of the stable territory identifiers.
+_RUSSIAN_ALIASES = {'DE': 'Германия', 'FR': 'Франция', 'ES': 'Испания', 'IT': 'Италия',
+                    'NL': 'Нидерланды', 'PT': 'Португалия', 'GB': 'Великобритания',
+                    'US': 'США', 'CN': 'Китай', 'TR': 'Турция', 'IN': 'Индия'}
+_STANDARD_LANGUAGES = {'DE': 'de', 'FR': 'fr', 'ES': 'es', 'IT': 'it', 'NL': 'nl',
+                       'PT': 'pt', 'BR': 'pt', 'AT': 'de', 'MX': 'es', 'AR': 'es',
+                       'TR': 'tr', 'CN': 'zh', 'JP': 'ja', 'KR': 'ko', 'GB': 'en', 'US': 'en'}
+
+
 def _locale_records():
     # Keep the existing desktop territory names and ordering on Windows.
     # Headless research diagnostics can use the same CLDR concepts via Babel,
@@ -65,11 +76,15 @@ def _locale_records():
         iso = QLocale.territoryToCode(territory)
         if not re.fullmatch('[A-Z]{2}', iso) or iso == 'ZZ':
             continue
-        locale = QLocale(QLocale.Language.AnyLanguage, territory)
         english = QLocale.territoryToString(territory)
+        locale = QLocale(QLocale.Language.AnyLanguage, territory)
+        # Matching by territory alone can choose a regional dialect.
+        if iso in _STANDARD_LANGUAGES:
+            locale = QLocale(f'{_STANDARD_LANGUAGES[iso]}_{iso}')
         russian_locale = QLocale(f'ru_{iso}')
         russian = (russian_locale.nativeTerritoryName()
-                   if russian_locale.territory() == territory else '')
+                   if russian_locale.territory() == territory and russian_locale.language() == QLocale.Language.Russian
+                   else '')
         native = locale.nativeTerritoryName() if locale.territory() == territory else ''
         yield iso, english, russian, native, locale.bcp47Name().split('-')[0] if native else 'en'
 
@@ -80,7 +95,7 @@ for iso, english, russian, native, language in _locale_records():
         name = english
     COUNTRY_CODES[name] = iso
     COUNTRY_ENGLISH[name] = english
-    COUNTRY_NAMES[name] = tuple(dict.fromkeys(filter(None, (name, english, native))))
+    COUNTRY_NAMES[name] = tuple(dict.fromkeys(filter(None, (name, english, _RUSSIAN_ALIASES.get(iso), native))))
     COUNTRY_LANGUAGES[name] = language
 
 COUNTRIES = [*DEFAULT_COUNTRIES, *sorted(set(COUNTRY_CODES) - set(DEFAULT_COUNTRIES))]
@@ -88,8 +103,6 @@ _COUNTRY_ALIASES = {alias.casefold(): name for name, aliases in COUNTRY_NAMES.it
                     for alias in (*aliases, COUNTRY_CODES[name])}
 _COUNTRY_ALIASES.update({name.casefold(): name for name in COUNTRIES})
 _COUNTRY_ALIASES.update({iso.casefold(): name for name, iso in COUNTRY_CODES.items()})
-_COUNTRY_ALIASES.update({'великобритания': _COUNTRY_ALIASES['gb'], 'сша': _COUNTRY_ALIASES['us'],
-                         'германия': _COUNTRY_ALIASES['de'], 'франция': _COUNTRY_ALIASES['fr']})
 
 
 def canonical_countries(countries, *, preserve_order=False):

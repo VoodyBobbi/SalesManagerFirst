@@ -465,14 +465,28 @@ class AIService:
         self._market_transport = threading.local()
 
     @contextmanager
-    def market_transport(self, checkpoint, deadline, *, cached_only=False):
+    def market_transport(self, checkpoint, deadline, *, cached_only=False, research=False):
+        previous_guard = getattr(self._market_transport, 'guard', None)
+        previous_cache_policy = getattr(self._market_transport, 'cached_only', False)
+        previous_research = getattr(self._market_transport, 'research', False)
         self._market_transport.guard = checkpoint, deadline
-        self._market_transport.cached_only = cached_only
+        self._market_transport.cached_only = previous_cache_policy or cached_only
+        self._market_transport.research = previous_research or research
         try:
             yield
         finally:
-            del self._market_transport.guard
-            del self._market_transport.cached_only
+            self._market_transport.guard = previous_guard
+            self._market_transport.cached_only = previous_cache_policy
+            self._market_transport.research = previous_research
+
+    def research_completions_allowed(self):
+        key = self.secrets.get('gigachat_key')
+        scope = self.store.get_setting('ai.scope', 'GIGACHAT_API_PERS')
+        limit = self.store.get_setting('ai.token_limit')
+        authorization = self.store.get_setting('ai.research_authorization')
+        return bool(key and scope in ('GIGACHAT_API_B2B', 'GIGACHAT_API_CORP') and isinstance(authorization, dict)
+                    and authorization.get('key_hash') == hashlib.sha256(key.encode()).hexdigest()
+                    and authorization.get('scope') == scope and type(limit) is int and limit > 0)
 
     def _http(self):
         if self._client is None:
@@ -1048,8 +1062,7 @@ class AIService:
                 except (TypeError, ValueError, KeyError):
                     pass
                 self.store.execute('DELETE FROM cache WHERE key=? AND value=?', (key, cached['value']))
-            if (operation in ('market_review', 'product_names')
-                    and getattr(self._market_transport, 'cached_only', False)):
+            if getattr(self._market_transport, 'cached_only', False):
                 return []
             try:
                 response = self._review_completion([key], model, system, prompt, _list_schema(properties), operation)
@@ -1337,6 +1350,9 @@ class AIService:
                        [('ai.unconfirmed_tokens', json.dumps(tokens)), ('ai.usage_incomplete', json.dumps(bool(tokens)))])
 
     def _complete_locked(self, model, system, prompt, schema, operation):
+        if (getattr(self._market_transport, 'cached_only', False)
+                or getattr(self._market_transport, 'research', False) and not self.research_completions_allowed()):
+            raise GigaChatBudgetLimit('Расход токенов GigaChat для исследования не разрешён.')
         # A local safety estimate, NOT actual GigaChat tokenization: raw UTF-8
         # bytes per token greatly overestimate Russian prompts and needlessly
         # block drafts. Real consumption is taken exclusively from API usage.
@@ -1513,6 +1529,8 @@ class AIService:
                         pending.append(((product_id, company_id), context))
                 except (KeyError, TypeError, ValueError):
                     continue
+            if getattr(self._market_transport, 'cached_only', False):
+                return results
             for start in range(0, len(pending), 4):
                 group = pending[start:start + 4]
                 try:

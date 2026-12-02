@@ -19,6 +19,7 @@ def research(tmp_path):
     key = 'controlled-key'
     secrets = SimpleNamespace(get=lambda name, default='': key if name == 'tavily_key' else default,
                               warnings=[])
+    store.set_setting('search.automatic_sources_v2', True)
     for name in ADAPTERS:
         store.set_setting(f'search.{name}_enabled', name == 'tavily')
     account = {'account': {'current_plan': 'Researcher', 'plan_limit': 100, 'plan_usage': 0,
@@ -44,7 +45,10 @@ def test_refresh_failure_explains_why_no_source_can_run(research, monkeypatch, k
     else:
         result = research.research_market(['Россия'])
 
-    assert result['count'] == 0 and reason in result['message']
+    assert result['count'] == 0
+    assert reason in research.provider_status('tavily')['message']
+    if kind == 'market':
+        assert reason not in result['message']
     assert result['reason'] == ('cooldown' if error_class is RateLimitError else
                                 'sources_unavailable' if kind == 'companies' else 'sources_exhausted')
 
@@ -79,11 +83,12 @@ def test_search_retry_in_ui_preserves_saved_provider_diagnostic(research, monkey
 
     window.start_market()
     qtbot.waitUntil(lambda: not window.workers, timeout=5000)
-    assert 'Tavily: Ключ неверный или отозван' in window.market_research_notice.text()
+    assert 'Ключ неверный' not in window.market_research_notice.text()
+    assert 'Ключ неверный или отозван' in research.provider_status('tavily')['message']
 
     window.clear_guide()
     window.start_market()
-    assert 'Tavily: Ключ неверный или отозван' in window.action_notice.text()
+    assert window.action_notice.text()
     assert not window.workers
     request.assert_called_once()
 
@@ -101,7 +106,8 @@ def test_transient_tavily_access_retries_after_cooldown_and_rechecks_free_mode(r
     for _ in range(2):
         result = research.research_market(['Россия'])
         assert result['reason'] == 'cooldown'
-        assert 'Временное ограничение запросов' in result['message']
+        assert 'Временное ограничение запросов' in research.provider_status('tavily')['message']
+        assert 'Временное ограничение' not in result['message']
     request.assert_called_once()
     search.assert_not_called()
     assert research.store.get_setting('search.tavily_free_access') == {}
@@ -113,7 +119,7 @@ def test_transient_tavily_access_retries_after_cooldown_and_rechecks_free_mode(r
 
     if paygo:
         result = research.research_market(['Россия'])
-        assert 'Pay-as-you-go' in result['message']
+        assert 'Pay-as-you-go' in research.provider_status('tavily')['message']
         search.assert_not_called()
     else:
         assert research.research_market(['Россия'])['successful_sources'] == []
@@ -124,7 +130,8 @@ def test_transient_tavily_access_retries_after_cooldown_and_rechecks_free_mode(r
 def test_replacement_tavily_key_cannot_inherit_account_retry(research, monkeypatch):
     request = Mock(side_effect=RateLimitError('Временное ограничение запросов'))
     monkeypatch.setattr(research_module, 'json_http', request)
-    assert 'Временное ограничение' in research.research_market(['Россия'])['message']
+    assert research.research_market(['Россия'])['status'] == 'paused'
+    assert 'Временное ограничение' in research.provider_status('tavily')['message']
     status = research.store.get_setting('search.tavily_status')
     research.store.set_setting('search.tavily_status', {**status, 'retry_until': time.time() - 1})
     monkeypatch.setattr(research.secrets, 'get',

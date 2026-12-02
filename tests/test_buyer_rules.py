@@ -8,6 +8,7 @@ import pytest
 from sales_manager.ai import AIService
 from sales_manager.mail import MailService
 from sales_manager.research.fit_rules import evaluate_fit
+from sales_manager.research.access import credential_hash
 from sales_manager.research.normalization import buyer_segments, normalize_product, product_candidates
 from sales_manager.research.providers import SearchResult
 from sales_manager.research.service import ResearchService
@@ -22,6 +23,13 @@ class Keys:
         if name == 'mail_password':
             return 'test-password'
         return self.key if name == 'gigachat_key' else default
+
+
+def authorize_research(store, key):
+    scope = 'GIGACHAT_API_B2B'
+    store.set_setting('ai.scope', scope)
+    store.set_setting('ai.token_limit', 30000)
+    store.set_setting('ai.research_authorization', {'key_hash': credential_hash(key), 'scope': scope})
 
 
 @pytest.fixture
@@ -282,6 +290,7 @@ def test_search_preserves_all_fit_jobs_across_recovery_and_partial_response(rese
         tasks.append({'phase': 'company', 'result': SearchResult(url, country='Россия').to_dict(), 'manual': True})
     research._page = lambda url, _: pages[url]
     research.secrets.key = 'test'
+    authorize_research(store, research.secrets.key)
     research.ai = AIService(store, research.secrets)
     calls = []
 
@@ -368,6 +377,7 @@ def test_run_rechecks_completed_queue_id_after_company_evidence_changes(research
     pages[manual_url] = {**pages[manual_url], **saved_page(store, 'Новые сведения компании. Россия.', manual_url),
         'name': 'Оптовый покупатель', 'emails': ['office@manual-buyer.ru']}
     research.secrets.key = 'test'
+    authorize_research(store, research.secrets.key)
     ai = AIService(store, research.secrets)
     research.ai = ai
     calls = []
@@ -391,6 +401,7 @@ def test_run_rechecks_completed_queue_id_after_company_evidence_changes(research
     tasks = [{'phase': 'company', 'result': item.to_dict(), 'manual': True} for item in (result, manual_result)]
     if interrupt:
         cancel = Event()
+        cancel.shutdown = True
         process_company = research._company
 
         def stop_after_new_evidence(product_id, found, manual, emit):
