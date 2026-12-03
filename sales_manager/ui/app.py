@@ -23,7 +23,7 @@ from sales_manager import __version__
 from sales_manager.ai import AIService
 from sales_manager.mail import MailService
 from sales_manager.mail.service import daily_limit
-from sales_manager.research import COUNTRIES, ResearchService
+from sales_manager.research import ResearchService
 from sales_manager.research.access import credential_hash
 from sales_manager.research.geography import DEFAULT_COUNTRIES, canonical_countries
 from sales_manager.research.market import MARKET_PERIOD_LABEL, import_statistics, market_evidence, market_ranking
@@ -156,7 +156,11 @@ class Window(QMainWindow):
         self._close_started = None
         self.product_id = None
         self.company_rows = []
-        self.countries = canonical_countries(self.store.get_setting('research.countries', DEFAULT_COUNTRIES))
+        saved_countries = self.store.get_setting('research.countries', DEFAULT_COUNTRIES)
+        if not isinstance(saved_countries, (list, tuple)):
+            saved_countries = ()
+        self.countries = [country for country in canonical_countries(saved_countries)
+                          if country in DEFAULT_COUNTRIES] or list(DEFAULT_COUNTRIES)
         self._scoped_view = self.store.get_setting('research.scoped_view', False)
         self.setWindowTitle('SALES MANAGER FIRST')
         self.resize(1200, 780)
@@ -384,7 +388,7 @@ class Window(QMainWindow):
         return 'Выбрать регионы'
 
     def choose_countries(self):
-        dialog = CountriesDialog(COUNTRIES, self.countries, self)
+        dialog = CountriesDialog(DEFAULT_COUNTRIES, self.countries, self)
         if dialog.exec():
             selected = canonical_countries(dialog.selected())
             if not selected:
@@ -1073,9 +1077,12 @@ class Window(QMainWindow):
                 countries = json.loads(run['countries'])
             except (ValueError, TypeError):
                 continue
-            if not isinstance(countries, list) or not (countries := canonical_countries(countries)):
+            if not isinstance(countries, list) or not countries:
                 continue
-            return run, countries
+            # The saved queue can contain tasks for every region in the original scope.
+            if any(not set(canonical_countries((country,))).intersection(DEFAULT_COUNTRIES) for country in countries):
+                continue
+            return run, canonical_countries(countries)
         return None
 
     def schedule_recovery(self, *, minimum_delay=100):

@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from sales_manager.research.normalization import COUNTRIES
+from sales_manager.research.geography import DEFAULT_COUNTRIES
 from sales_manager.research.service import ResearchService
 from sales_manager.core.diagnostics import configure_diagnostics
 from sales_manager.storage import Store
@@ -27,7 +27,7 @@ class NoCredentials:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('name', nargs='?', default='run')
-    parser.add_argument('--countries', nargs='+', choices=COUNTRIES, default=COUNTRIES)
+    parser.add_argument('--countries', nargs='+', choices=DEFAULT_COUNTRIES, default=list(DEFAULT_COUNTRIES))
     parser.add_argument('--timeout', type=float, default=310)
     args = parser.parse_args()
     if not args.name.isalnum():

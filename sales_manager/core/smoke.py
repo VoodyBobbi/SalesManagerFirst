@@ -155,8 +155,7 @@ def market_smoke(arguments):
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QDialogButtonBox, QInputDialog
     from sales_manager.core.diagnostics import configure_diagnostics
-    from sales_manager.research.geography import canonical_countries
-    from sales_manager.research.normalization import COUNTRIES
+    from sales_manager.research.geography import DEFAULT_COUNTRIES, canonical_countries
     from sales_manager.research.reporting import source_coverage
     from sales_manager.storage import Store
     from sales_manager.storage.store import app_data_directory
@@ -165,7 +164,7 @@ def market_smoke(arguments):
 
     parser = argparse.ArgumentParser(description=market_smoke.__doc__)
     parser.add_argument('directory')
-    parser.add_argument('--countries', nargs='+', default=COUNTRIES, choices=COUNTRIES)
+    parser.add_argument('--countries', nargs='+', default=list(DEFAULT_COUNTRIES), choices=DEFAULT_COUNTRIES)
     parser.add_argument('--cancel-after', type=float)
     parser.add_argument('--timeout', type=float, default=540)
     parser.add_argument('--profile-layout', action='store_true')
@@ -393,7 +392,8 @@ def market_smoke(arguments):
         QTimer.singleShot(0, select_regions)
         window.country_button.click()
         result['regions_selected'] = (set(window.countries) == set(options.countries)
-                                      and store.get_setting('research.countries') == window.countries)
+                                      and store.get_setting('research.countries', list(DEFAULT_COUNTRIES))
+                                      == window.countries)
         result['empty_after_region_change'] = window.market_table.rowCount() == 0
         result['started_by_button'] = (store.one("SELECT COALESCE(MAX(id),0) id FROM job_runs WHERE kind='market'")['id']
                                        == before)
