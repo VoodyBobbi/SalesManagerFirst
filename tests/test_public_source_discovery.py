@@ -3,9 +3,13 @@ from sales_manager.research.public_sources import (source_urls, public_source_ho
 
 
 def test_catalogs_and_procurement_are_available_without_manual_urls():
+    from sales_manager.research.geography import DEFAULT_COUNTRIES
+    assert all(source_urls(name, [country]) for country in DEFAULT_COUNTRIES
+               for name in ('catalog', 'procurement'))
     assert source_urls('catalog', ['Россия']) == ['https://gisp.gov.ru/goods/']
     assert source_urls('procurement', ['Кыргызстан']) == ['https://zakupki.gov.kg/popp/?lang=ru']
     assert not source_urls('catalog', ['неизвестная страна'])
+    assert not source_urls('procurement', ['Германия'])
     assert source_urls('procurement', ['Кыргызстан', 'Россия']) == [
         'https://zakupki.gov.kg/popp/?lang=ru', 'https://zakupki.gov.ru/']
 

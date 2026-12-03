@@ -14,6 +14,10 @@ from .store import app_data_directory
 _VAULT_WRITE_UNAVAILABLE = {8, 14, 1312, 1450, 1455}
 
 
+class _UnavailableCredential(RuntimeError):
+    pass
+
+
 class _DataBlob(ctypes.Structure):
     _fields_ = [('size', wintypes.DWORD), ('data', ctypes.POINTER(ctypes.c_ubyte))]
 
@@ -61,6 +65,7 @@ class Secrets:
         self.backend.persist = 'local machine'
         self._directory = app_data_directory() / 'credentials'
         self.warnings = []
+        self._read_failures = {}
         self._restrict_existing_entries()
 
     def _restrict_existing_entries(self):
@@ -122,24 +127,70 @@ class Secrets:
                     self.warnings.append(message)
 
     def get(self, key, default=''):
+        try:
+            value, _ = self.snapshot(key)
+        except _UnavailableCredential:
+            return default
+        return value or default
+
+    def problem(self, key):
+        return self._read_failures.get(key, '')
+
+    def _record_read_failure(self, key, message, error):
+        if self._read_failures.get(key) != message:
+            log_exception(f'Защищённое хранилище: {key} · {message}', error)
+            self._read_failures[key] = message
+
+    @staticmethod
+    def _local_content(path):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise _UnavailableCredential('Файл ключа Windows недоступен. Проверьте доступ и повторите.') from error
+
+    def snapshot(self, key):
+        """Keep the encrypted local record for rollback, including corrupt data."""
+        from keyring.backends.Windows import pywintypes
+
         path, entropy = self._local_entry(key)
         try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            return self.backend.get_password(self.service, key) or default
-        try:
-            return _protect(data, entropy, decrypt=True).decode('utf-8') or default
-        except (OSError, UnicodeError) as error:
-            raise RuntimeError('Не удалось прочитать локальный ключ Windows. Проверьте учётную запись Windows.') from error
+            content = self._local_content(path)
+            if content is None:
+                try:
+                    value = self.backend.get_password(self.service, key) or ''
+                except (OSError, UnicodeError, pywintypes.error) as error:
+                    raise _UnavailableCredential('Не удалось прочитать ключ Windows Credential Manager.') from error
+            else:
+                try:
+                    value = _protect(content, entropy, decrypt=True).decode('utf-8')
+                except (OSError, UnicodeError) as error:
+                    self._record_read_failure(key, 'Файл ключа Windows не расшифрован. Введите новый ключ.', error)
+                    return None, content
+        except _UnavailableCredential as error:
+            self._record_read_failure(key, str(error), error)
+            raise
+        self._read_failures.pop(key, None)
+        return value, content
+
+    def restore(self, key, snapshot):
+        value, content = snapshot
+        if content is None:
+            self.set(key, value)
+        else:
+            path, _ = self._local_entry(key)
+            if self._local_content(path) != content:
+                self._write_local(path, content)
 
     def _local_entry(self, key):
         entropy = hashlib.sha256(f'{self.service}\0{key}'.encode('utf-8')).digest()
         return self._directory / (entropy.hex() + '.dpapi'), entropy
 
-    def _save_local(self, path, entropy, value):
+    @staticmethod
+    def _write_local(path, protected):
         temporary = None
         try:
-            protected = _protect(value.encode('utf-8'), entropy)
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
                 temporary = file.name
@@ -151,7 +202,10 @@ class Secrets:
             raise RuntimeError('Не удалось сохранить ключ в защищённом хранилище Windows.') from error
         finally:
             if temporary is not None and os.path.exists(temporary):
-                os.unlink(temporary)
+                try:
+                    os.unlink(temporary)
+                except OSError as error:
+                    log_exception('Удаление временной зашифрованной записи', error)
 
     def set(self, key, value):
         if not value:
@@ -160,24 +214,33 @@ class Secrets:
         path, entropy = self._local_entry(key)
         # Once present, this entry is authoritative. Updating it atomically
         # avoids reviving an older vault copy after a restart or rollback.
-        if not path.exists():
+        if self._local_content(path) is None:
             from keyring.backends.Windows import pywintypes
             try:
                 main = self.backend._read_credential(self.service)
                 target = (self.service if main and main['UserName'] == key else
                           self.backend._compound_name(key, self.service))
                 self.backend._set_password(target, key, value)
+                self._read_failures.pop(key, None)
                 return
             except (OSError, pywintypes.error) as error:
                 if getattr(error, 'winerror', None) not in _VAULT_WRITE_UNAVAILABLE:
                     raise
                 log_exception('Запись службой Windows Credential Manager', error)
-        self._save_local(path, entropy, value)
+        try:
+            protected = _protect(value.encode('utf-8'), entropy)
+        except OSError as error:
+            raise RuntimeError('Не удалось зашифровать ключ средствами Windows.') from error
+        self._write_local(path, protected)
+        self._read_failures.pop(key, None)
 
     def delete(self, key):
         import keyring.errors
+        path, _ = self._local_entry(key)
+        self._local_content(path)
         try:
             self.backend.delete_password(self.service, key)
         except keyring.errors.PasswordDeleteError:
             pass
-        self._local_entry(key)[0].unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+        self._read_failures.pop(key, None)

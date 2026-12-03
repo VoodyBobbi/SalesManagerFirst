@@ -68,8 +68,6 @@ def test_market_loads_off_thread_and_coalesces_country_changes(window, monkeypat
         qtbot.waitUntil(started.is_set)
         window.research_cancel = threading.Event()
         window.research_kind = 'market'
-        for _ in range(4):
-            window.refresh_research()
         window.countries = ['Казахстан']
         window.refresh_market()
         assert window.market_table.rowCount() == 0
@@ -91,7 +89,7 @@ def test_budget_and_autorun_controls_are_persisted(window):
     assert not hasattr(window, 'auto_recovery')
     assert window._auto_recovery_enabled
     assert not window.recovery_timer.isActive()
-    assert '35000 из 35000' in window.ai_budget_status.text()
+    assert window.ai_budget_status.isHidden()
 
 
 def test_rejected_ai_generation_has_editable_draft_after_one_call(window, monkeypatch, qtbot):
@@ -187,7 +185,7 @@ def test_keyed_controls_explain_unavailability_without_activation_checkbox(windo
         window.source_keys[name].setText('synthetic-key')
         window.test_search(name)
         qtbot.waitUntil(lambda: not window.workers)
-        assert window.source_status[name].text() == 'Неактивен'
+        assert window.source_status[name].text().startswith('Не работает')
     assert calls == ['serper', 'exa', 'jina']
 
 

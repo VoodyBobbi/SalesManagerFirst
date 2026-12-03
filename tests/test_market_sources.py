@@ -100,11 +100,11 @@ def test_retail_defaults_replace_only_previous_application_default():
 
 
 def test_default_market_inputs_cover_all_regions_and_scope_domestic_feeds():
-    from sales_manager.research.geography import COUNTRIES, DEFAULT_COUNTRIES, canonical_countries
+    from sales_manager.research.geography import COUNTRIES, DEFAULT_COUNTRIES
 
     provider = RSSProvider(Mock())
     all_inputs = list(provider.market_inputs(COUNTRIES))
-    assert {country for _, _, country, _ in all_inputs} >= set(DEFAULT_COUNTRIES) | set(canonical_countries(['DE']))
+    assert {country for _, _, country, _ in all_inputs} == set(DEFAULT_COUNTRIES)
     assert set(provider.DEFAULT_URLS) <= {url for url, _, country, _ in all_inputs if country == 'Россия'}
 
     local = list(provider.market_inputs(['Армения', 'Азербайджан', 'Таджикистан']))

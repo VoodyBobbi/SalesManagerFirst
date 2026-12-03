@@ -2,7 +2,7 @@
 import re
 
 from .extraction import domain_of
-from .geography import COUNTRY_NAMES, canonical_countries
+from .geography import COUNTRY_NAMES, recognized_countries
 from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_EQUIPMENT,
                             PRODUCTS, clean_text, mentions_product, normalize_product, osm_filters, product_phrase)
 
@@ -262,7 +262,7 @@ def _company_country(pages, metadata, country):
             metadata.get('provider') == 'overpass' and metadata.get('source_url')):
         return country
     candidates = {item for item in (country, *metadata.get('company_countries', ())) if item in COUNTRY_CODES}
-    declared = canonical_countries(page.get('organization_country', '') for page in pages)
+    declared = recognized_countries(page.get('organization_country', '') for page in pages)
     if declared:
         return declared[0] if len(declared) == 1 and declared[0] in candidates else ''
     text = clean_text(' '.join(page.get('text', '') for page in pages))

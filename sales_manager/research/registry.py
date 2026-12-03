@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 from .providers import (TavilyProvider, SerperProvider, ExaProvider, FirecrawlProvider,
                         JinaProvider, GDELTProvider, RSSProvider, PublicPagesProvider,
-                        OverpassProvider, WikidataProvider, MediaWikiProvider, ComtradeProvider, EurostatProvider, TEDProvider)
+                        OverpassProvider, WikidataProvider, MediaWikiProvider, ComtradeProvider)
 
 
 @dataclass(frozen=True)
@@ -22,13 +22,11 @@ ADAPTERS = {
     'gdelt': AdapterSpec(GDELTProvider, frozenset({'market', 'companies'})),
     'rss': AdapterSpec(RSSProvider, frozenset({'market', 'companies'})),
     'procurement': AdapterSpec(PublicPagesProvider, frozenset({'market', 'companies'})),
-    'ted': AdapterSpec(TEDProvider, frozenset({'companies'})),
     'overpass': AdapterSpec(OverpassProvider, frozenset({'companies'})),
     'wikidata': AdapterSpec(WikidataProvider, frozenset({'companies'})),
     'mediawiki': AdapterSpec(MediaWikiProvider, frozenset({'companies'})),
     'catalog': AdapterSpec(PublicPagesProvider, frozenset({'companies'})),
     'comtrade': AdapterSpec(ComtradeProvider, frozenset({'imports', 'market'})),
-    'eurostat': AdapterSpec(EurostatProvider, frozenset({'market'})),
 }
 
 

@@ -114,9 +114,7 @@ def test_local_draft_preserves_citations_and_requires_manual_send(qtbot, tmp_pat
                   (window.product_id, company_id, f'Факт: «{quote}»', json.dumps([source_id])))
     preview = OfferDialog(window, company_id)
     qtbot.addWidget(preview)
-    assert preview.body.toPlainText() == ''
-    preview.local_draft_button.click()
-    assert quote in preview.body.toPlainText() and url in preview.body.toPlainText()
+    assert all(value in preview.body.toPlainText() for value in (quote, url, 'Кофейня'))
     assert 'без ИИ' in preview.notice.text()
     saved = store.one('SELECT source_ids,approved FROM offers')
     assert json.loads(saved['source_ids']) == [source_id] and not saved['approved']

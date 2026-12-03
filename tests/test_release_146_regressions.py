@@ -90,7 +90,7 @@ def test_robots_uses_only_its_own_product_token():
 
 
 def test_opt_out_word_order_and_cancel_connect():
-    assert MailService._possible_opt_out(EmailMessage(), 'Больше не пишите.')
+    assert MailService._opt_out_request(EmailMessage(), 'Больше не пишите.') == 'explicit'
     service = MailService(None, None)
     cancel, finish = Event(), Event()
     timer = Timer(0.05, cancel.set)

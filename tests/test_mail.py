@@ -423,6 +423,29 @@ class Inbox:
         pass
 
 
+@pytest.mark.parametrize('folder', ['"&BB4EQgQyBDUEQgRL-"', '"Ответы \\"клиентов\\""', '"Replies &- sales"'])
+def test_reply_folder_uses_its_imap_wire_form_and_others_can_fail(mail_case, folder):
+    store, mail, smtp, offer, _, _ = mail_case
+    mail.send_offer(offer)
+    reply = make_reply(smtp.messages[0][0]['Message-ID'])
+    mailbox = Inbox(reply.as_bytes())
+    encoded = folder if folder.isascii() else folder.encode('utf-8')
+    mailbox.list = lambda: ('OK', [f'(\\HasNoChildren) "/" {folder}'.encode('utf-8')])
+    selected = []
+
+    def select(value, readonly=True):
+        assert readonly
+        selected.append(value)
+        return ('OK', [b'1']) if value == encoded else ('NO', [])
+
+    mailbox.select = select
+    mail.set_reply_folders([folder])
+    mail._imap = lambda *_: mailbox
+    assert 'Новых ответов: 1' in mail.sync()
+    assert selected == ['INBOX', encoded]
+    assert store.one('SELECT last_uid,uidvalidity FROM mail_folder_cursors') == {'last_uid': 20, 'uidvalidity': '123'}
+
+
 @pytest.mark.parametrize('provider, alias', [
     ('manual', 'owner@sender.test'), ('gmail', 'owner+unsubscribe@sender.test'),
     ('yandex', 'owner+unsubscribe@sender.test'),
@@ -672,6 +695,26 @@ def test_html_email_never_loads_remote_images():
     msg = EmailMessage()
     msg.set_content('<html><script>bad()</script><img src="https://track.test/pixel">Ответ клиента</html>', subtype='html')
     assert message_text(msg) == 'Ответ клиента'
+
+
+@pytest.mark.parametrize(('text', 'html', 'unsubscribed'), [
+    ('Да, пришлите предложение.\n\n-----Исходное сообщение-----\nНе пишите.', '', False),
+    ('Да, пришлите предложение.\n\nFrom: Buyer <buyer@example.org>\n\nSent: Monday\nНе пишите.', '', False),
+    ('Да, пришлите предложение.\n\nНе пишите.',
+     '<p>Да, пришлите предложение.</p><blockquote><p>Не пишите.</p></blockquote>', False),
+    ('Пожалуйста, не пишите.', '<p>Пожалуйста, не <b>пишите</b>.</p><blockquote>Старое письмо</blockquote>', True),
+])
+def test_reply_opt_out_uses_new_text_only(mail_case, text, html, unsubscribed):
+    store, mail, smtp, offer, _, _ = mail_case
+    mail.send_offer(offer)
+    reply = make_reply(smtp.messages[0][0]['Message-ID'])
+    reply.set_content(text)
+    if html:
+        reply.add_alternative(html, subtype='html')
+    mail._imap = lambda *_: Inbox(reply.as_bytes())
+    mail.sync()
+    assert bool(store.one('SELECT email FROM opt_out')) is unsubscribed
+    assert not mail.pending_opt_outs()
 
 
 def test_forwarded_message_attachment_cannot_replace_reply_body():

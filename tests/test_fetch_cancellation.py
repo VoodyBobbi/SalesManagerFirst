@@ -76,6 +76,25 @@ def stall_server(monkeypatch):
             thread.join(timeout=1)
 
 
+def test_slow_first_address_leaves_time_for_another_public_address(stall_server, monkeypatch):
+    stall_server.respond_now.set()
+    connect = safe_http._PinnedRequest.connect
+    attempted = []
+
+    def fallback(request, destination, timeout, source_address=None):
+        attempted.append(destination[0])
+        if destination[0] == '93.184.215.13':
+            time.sleep(timeout)
+            raise TimeoutError()
+        return connect(request, destination, timeout, source_address)
+
+    monkeypatch.setattr(safe_http, 'public_addresses', lambda *_: ['93.184.215.13', '93.184.215.14'])
+    monkeypatch.setattr(safe_http._PinnedRequest, 'connect', fallback)
+    status, _, content = safe_http.SafeFetcher(timeout=.8)._request('http://buyer.example/', 1024)
+    assert status == 200 and content
+    assert attempted == ['93.184.215.13', '93.184.215.14']
+
+
 @pytest.mark.parametrize('stage', ['tls', 'headers', 'body'])
 def test_cancel_interrupts_in_flight_socket(stall_server, stage):
     stall_server.stage = stage

@@ -78,7 +78,7 @@ def test_old_gigachat_response_cannot_restore_balance_after_change(window, qtbot
         assert window.save_settings()
     assert window.store.get_setting('ai.balance') is None
     assert window.store.get_setting('ai.checked_at') == ''
-    assert 'Неактивен' in window.ai_status.text()
+    assert window.ai_status.text().startswith('Не работает')
     release.set()
     qtbot.waitUntil(lambda: not window.workers, timeout=5000)
     assert window.store.get_setting('ai.balance') is None
@@ -133,6 +133,100 @@ def test_queued_check_with_old_generation_does_not_issue_requests(window, monkey
         raise AssertionError('Запрос прежнего подключения запущен после его замены')
     monkeypatch.setattr(window.ai, '_request', unexpected)
     assert 'прежнего подключения' in window.ai.test(expected_generation=old_generation)
+
+
+def test_settings_buttons_keep_provider_and_save_actions_independent(window, qtbot, monkeypatch):
+    window.tabs.setCurrentIndex(2)
+    checked = []
+
+    def test_provider(self, name, *, cancel):
+        checked.append(name)
+        return 'Проверка завершена'
+
+    monkeypatch.setattr(Stub, 'test_provider', test_provider, raising=False)
+    for name, button in window.source_checks.items():
+        if name in window.source_keys:
+            window.source_keys[name].setText('isolated-check-key')
+        button.click()
+        qtbot.waitUntil(lambda: not window.workers)
+        assert button.isEnabled()
+    assert checked == list(window.source_checks)
+
+    window.sender_name.setText('Новая компания')
+    window.giga_key.setText('isolated-gigachat-key')
+    monkeypatch.setattr(window.ai, 'test', lambda **_: {
+        'models': ['GigaChat-2'], 'balance': {'balance': [{'model': 'GigaChat-2', 'value': 123}]}, 'checked_at': 'now'})
+    window.ai_test.click()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert window.ai_test.isEnabled() and window.ai_status.text() == 'Работает'
+    assert '123' in window.ai_budget_status.text()
+    assert window.store.get_setting('sender.name') is None
+    window.store.set_setting('ai.unconfirmed_tokens', 400)
+    monkeypatch.setattr(app.QInputDialog, 'getInt', lambda *args: (70, True))
+    monkeypatch.setattr(app.QMessageBox, 'question', lambda *args: app.QMessageBox.StandardButton.Yes)
+    window.ai_reconcile.click()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert window.store.get_setting('ai.unconfirmed_tokens') == 0
+    assert window.store.one("SELECT input_tokens FROM usage_log WHERE operation='manual_reconciliation'")['input_tokens'] == 70
+    window.save_settings_button.click()
+    assert window.store.get_setting('sender.name') == 'Новая компания'
+
+
+def test_mail_buttons_wire_manual_connection_folders_and_disconnect(window, qtbot, monkeypatch):
+    from sales_manager.mail import MailService
+
+    window.tabs.setCurrentIndex(2)
+    links = []
+    monkeypatch.setattr(app, 'open_site', links.append)
+    window.mail_email.setText('owner@gmail.com')
+    assert window.mail_password_link.isVisible() and window.mail_advanced.isHidden()
+    window.mail_password_link.click()
+    assert links == [app.GMAIL_APP_PASSWORD_URL]
+    window.mail_email.setText('owner@sender.test')
+    assert window.mail_password_link.isHidden() and window.mail_advanced.isVisible()
+    window.imap_host.setText('imap.sender.test')
+    window.smtp_host.setText('smtp.sender.test')
+    window.smtp_port.setCurrentText('587')
+    window.mail_password.setText('test-app-password')
+    window.sender_name.setText('Черновик настроек')
+    window.mail = MailService(window.store, window.secrets)
+    requests = []
+
+    def verify(values, password, cancel):
+        requests.append((values, password))
+        return 'Sent'
+
+    monkeypatch.setattr(window.mail, 'verify_connection', verify)
+    window.mail_test.click()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert requests == [(('owner@sender.test', 'manual', 'imap.sender.test', 993, 'smtp.sender.test', 587),
+                         'test-app-password')]
+    assert window.mail_status.text() == 'Подключено'
+    assert window.mail_warmup.isVisible() and window.mail_disconnect.isVisible() and window.mail_folders.isVisible()
+    assert window.store.get_setting('sender.name') is None
+
+    monkeypatch.setattr(window.mail, 'list_folders', lambda cancel, replies=False:
+                        [('Ответы', 'Replies')] if replies else [('Архив отправленных', 'SentArchive')])
+    monkeypatch.setattr(app.QInputDialog, 'getItem', lambda *args: ('Архив отправленных', True))
+    sent, replies = window.mail_folders.menu().actions()
+    sent.trigger()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert window.store.one('SELECT sent_folder FROM mail_accounts')['sent_folder'] == 'SentArchive'
+
+    def choose_reply(dialog):
+        dialog.findChild(app.QListWidget).item(0).setCheckState(app.Qt.CheckState.Checked)
+        return app.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(app.QDialog, 'exec', choose_reply)
+    replies.trigger()
+    qtbot.waitUntil(lambda: not window.workers)
+    account = window.store.one('SELECT * FROM mail_accounts')
+    assert window.mail.get_reply_folders(account) == ['Replies']
+    window.mail_disconnect.click()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert window.secrets.get('mail_password') == '' and window.mail_password.text() == ''
+    assert window.store.one('SELECT connected,sent_folder FROM mail_accounts') == {'connected': 0, 'sent_folder': 'SentArchive'}
+    assert window.mail_status.text() == 'Не подключено' and window.mail_folders.isHidden()
 
 
 @pytest.mark.parametrize(('status', 'message'), [(401, 'ключ или тип доступа'), (429, 'лимит запросов'), (500, 'ошибка сервера')])

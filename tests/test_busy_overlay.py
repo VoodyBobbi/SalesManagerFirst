@@ -63,6 +63,79 @@ def test_busy_card_blocks_modal_dialog_actions_and_releases_owner(window, qtbot)
     owner.close()
 
 
+def test_worker_keeps_result_when_connection_cleanup_fails(window, qtbot, monkeypatch):
+    def cleanup():
+        raise OSError('Закрытие тестового соединения')
+
+    result, errors = [], []
+    monkeypatch.setattr(window.store, 'close', cleanup)
+    window.submit(lambda emit: {'saved': True}, result.append, failed=errors.append)
+    qtbot.waitUntil(lambda: not window.workers)
+    assert result == [{'saved': True}] and errors == []
+    monkeypatch.undo()
+
+
+def test_refused_generation_leaves_offer_and_company_dialog_editable(window, qtbot, monkeypatch):
+    from sales_manager.ui import dialogs
+    from test_ui_workflow import company, offer
+
+    product_id = window.store.ensure_product('Кофе')['id']
+    company_id = company(window.store, product_id)
+    window.open_product(product_id)
+    offer(window.store, product_id, company_id, 'Сохранённый черновик')
+    window.secrets.set('gigachat_key', 'test-key')
+    draft = dialogs.OfferDialog(window, company_id)
+    qtbot.addWidget(draft)
+    window.store.execute("UPDATE company_fit SET status='INSUFFICIENT_EVIDENCE' WHERE company_id=?", (company_id,))
+    card = dialogs.CompanyDialog(window.store, product_id, company_id, window)
+    qtbot.addWidget(card)
+
+    monkeypatch.setattr(dialogs, 'confirm', lambda *_: True)
+    monkeypatch.setattr(window, '_foreground_worker', object())
+    draft.regenerate_offer()
+    card.fit_assess.click()
+
+    assert draft.subject.isEnabled() and draft.body.isEnabled()
+    assert draft.body.toPlainText() == 'Сохранённый черновик'
+    assert all(control.isEnabled() for control in (card.fit_assess, card.fit_save, card.fit_status, card.fit_reason))
+    assert not window.workers
+
+
+def test_refused_source_probe_releases_its_button(window, monkeypatch):
+    monkeypatch.setattr(window, 'submit', lambda *_args, **_kwargs: None)
+    window.source_checks['gdelt'].click()
+    assert window.source_checks['gdelt'].isEnabled() and window.source_checks['rss'].isEnabled()
+    assert window.source_status['gdelt'].text() == 'Не работает · Источник недоступен'
+    assert not window._source_probes and window.tabs.isEnabled()
+
+
+def test_mail_review_uses_worker_and_refreshes_after_partial_processing(window, qtbot, monkeypatch):
+    gui_thread = threading.get_ident()
+    entered, release = threading.Event(), threading.Event()
+    updates = []
+
+    def resolve(message_id, confirmed):
+        assert threading.get_ident() != gui_thread
+        entered.set()
+        assert release.wait(3)
+        if message_id == 2:
+            raise ValueError('Ответ уже проверен')
+        updates.append((message_id, confirmed))
+
+    refreshed = []
+    monkeypatch.setattr(window, 'refresh_companies', lambda: refreshed.append(list(updates)))
+    window.mail_busy = True
+    window._save_mail_review([(1, True), (2, False)], resolve, 'Подтверждение ответов')
+    try:
+        qtbot.waitUntil(entered.is_set)
+        assert window.mail_review_pending and window.tabs.isEnabled()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not window.mail_review_pending)
+    assert refreshed == [[(1, True)]]
+    window.mail_busy = False
+
+
 def test_background_mail_is_silent_and_does_not_show_busy_card(window, monkeypatch, qtbot):
     window.store.execute('INSERT INTO mail_accounts(id,email,connected,updated_at) VALUES(1,?,1,?)', ('owner@example.org', now()))
     gate = threading.Event()

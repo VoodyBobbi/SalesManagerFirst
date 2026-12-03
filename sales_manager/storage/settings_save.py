@@ -5,6 +5,7 @@ are validated before writing either store. On any failure, the SQLite
 transaction rolls back and written secrets are restored to their old values.
 """
 import json
+import uuid
 from urllib.parse import urlsplit
 
 from sales_manager.storage.store import now
@@ -31,24 +32,30 @@ def validate_extra_urls(entries):
     return result
 
 
-def apply_settings(store, secrets, settings, credentials, mail_values=None, mail_password=None, *, sent_folder=None):
+def apply_settings(store, secrets, settings, credentials, mail_values=None, mail_password=None, *,
+                   sent_folder=None, disconnect_mail=False):
     """Commit all settings and optional mail account, or retain previous state.
 
     `mail_values` is the six-field tuple email/provider/hosts/ports. A supplied
     `sent_folder` records a verified connection, even if no folder was found.
     """
-    old_secrets = {key: secrets.get(key) for key in credentials}
     if mail_values is not None:
-        old_secrets['mail_password'] = secrets.get('mail_password')
         credentials = {**credentials, 'mail_password': mail_password}
-    changed = {key: value for key, value in credentials.items() if old_secrets[key] != value}
-    touched = []
-    try:
-        # Do not invoke Store.execute/set_setting inside the transaction:
-        # those methods independently commit each statement.
-        with store.db as connection:
+    elif disconnect_mail:
+        credentials = {**credentials, 'mail_password': ''}
+    with store.db as connection:
+        # Serialize snapshots and recovery with other settings writers.
+        connection.execute('BEGIN IMMEDIATE')
+        snapshot = getattr(secrets, 'snapshot', None)
+        old_secrets = {key: snapshot(key) if snapshot else (secrets.get(key), None) for key in credentials}
+        changed = {key: value for key, value in credentials.items() if old_secrets[key][0] != value}
+        touched = []
+        try:
             if 'tavily_key' in changed:
-                connection.execute("DELETE FROM settings WHERE key IN ('search.tavily_status','search.tavily_free_access')")
+                connection.execute("DELETE FROM settings WHERE key='search.tavily_status'")
+                # The account proof must be refreshed even if the user later
+                # returns to the same key. Keep its unresolved debits meanwhile.
+                settings = {**settings, 'search.tavily_generation': uuid.uuid4().hex}
             for key, value in settings.items():
                 connection.execute(
                     'INSERT INTO settings(key,value) VALUES(?,?) '
@@ -72,19 +79,25 @@ def apply_settings(store, secrets, settings, credentials, mail_values=None, mail
                         AND mail_accounts.imap_host=excluded.imap_host AND mail_accounts.imap_port=excluded.imap_port
                         THEN mail_accounts.reply_folders ELSE '[]' END
                 ''', tuple(mail_values) + (int(sent_folder is not None), sent_folder or '', now()))
+            elif disconnect_mail:
+                connection.execute('UPDATE mail_accounts SET connected=0,updated_at=? WHERE id=1', (now(),))
             for key, value in changed.items():
                 # Mark BEFORE set: a backend is allowed to modify the entry
                 # and then raise, in which case it must also be rolled back.
                 touched.append(key)
                 secrets.set(key, value)
-    except Exception as original_error:
-        failures = []
-        for key in reversed(touched):
-            try:
-                secrets.set(key, old_secrets[key])
-            except Exception:
-                failures.append(key)
-        if failures:
-            raise RuntimeError('Не удалось полностью восстановить секреты после ошибки сохранения. '
-                               'Проверьте Windows Credential Manager.') from original_error
-        raise
+            connection.commit()
+        except Exception as original_error:
+            failures = []
+            for key in reversed(touched):
+                try:
+                    if snapshot:
+                        secrets.restore(key, old_secrets[key])
+                    else:
+                        secrets.set(key, old_secrets[key][0])
+                except Exception:
+                    failures.append(key)
+            if failures:
+                raise RuntimeError('Не удалось полностью восстановить секреты после ошибки сохранения. '
+                                   'Проверьте Windows Credential Manager.') from original_error
+            raise

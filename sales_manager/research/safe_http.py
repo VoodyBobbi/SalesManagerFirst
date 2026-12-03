@@ -36,11 +36,13 @@ _MAX_CRAWL_DELAY = 60
 _XML_ENCODING = re.compile(br"""^<\?xml\s+[^?]*?\bencoding\s*=\s*(['"])([A-Za-z][\w.-]*)\1""")
 
 class FetchError(RuntimeError):
-    pass
+    cache_ttl = 900
 
 
 class TransientFetchError(FetchError):
     """A fetch failure that should not be cached."""
+
+    cache_ttl = 0
 
     def __init__(self, message, retry_after=0):
         super().__init__(message)
@@ -231,14 +233,16 @@ class _PinnedRequest:
         self._stopped = threading.Event()
         self._interrupt_socket = None
 
-    def remaining(self):
-        if self._stopped.is_set() or (remaining := self.deadline - time.monotonic()) <= 0:
-            raise FetchError('Превышено время загрузки.')
+    def remaining(self, deadline=None):
+        deadline = self.deadline if deadline is None else min(self.deadline, deadline)
+        if self._stopped.is_set() or (remaining := deadline - time.monotonic()) <= 0:
+            raise TransientFetchError('Превышено время загрузки.')
         return remaining
 
-    def connect(self, destination, _timeout, _source_address=None):
+    def connect(self, destination, timeout, _source_address=None):
         address, _ = destination
-        self.remaining()
+        deadline = time.monotonic() + timeout
+        self.remaining(deadline)
         raw = socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET)
         try:
             raw.setblocking(False)
@@ -246,14 +250,14 @@ class _PinnedRequest:
                 raw.connect(destination)
             except BlockingIOError:
                 while True:
-                    _, writable, failed = select.select([], [raw], [raw], min(.1, self.remaining()))
+                    _, writable, failed = select.select([], [raw], [raw], min(.1, self.remaining(deadline)))
                     if writable or failed:
                         error = raw.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                         if error:
                             raise OSError(error, 'TCP connection failed')
                         break
             with self._lock:
-                raw.settimeout(self.remaining())
+                raw.settimeout(self.remaining(deadline))
                 # TLS wrap detaches the original socket. A duplicate can still
                 # wake the handshake or HTTP reader via shutdown().
                 self._interrupt_socket = raw.dup()
@@ -399,7 +403,7 @@ class SafeFetcher:
                 lambda: self._read_response(parsed, port, addresses, request, limit, truncate),
                 deadline, self._check_cancel,
                 TransientFetchError('Загрузка сайтов временно занята; повторите позже.'),
-                (TransientFetchError if self.market_policy else FetchError)('Превышено время загрузки.'),
+                TransientFetchError('Превышено время загрузки.'),
             )
         except RuntimeError as exc:
             log_transport('public_web', 'GET', started, error=exc, request_id=request_id)
@@ -412,11 +416,14 @@ class SafeFetcher:
 
     def _read_response(self, parsed, port, addresses, request, limit, truncate):
         error = None
-        for address in addresses[:3]:
+        candidates = addresses[:3]
+        for index, address in enumerate(candidates):
+            budget = request.remaining() / (len(candidates) - index)
+            deadline = time.monotonic() + budget
             try:
                 with ExitStack() as cleanup:
                     cleanup.callback(request.release)
-                    remaining = request.remaining()
+                    remaining = request.remaining(deadline)
                     if parsed.scheme == 'https':
                         conn = _PinnedHTTPS(parsed.hostname, port, address, remaining)
                     else:
@@ -425,13 +432,15 @@ class SafeFetcher:
                     conn._create_connection = request.connect
                     if self.on_request:
                         self.on_request(parsed.geturl())
+                    conn.timeout = request.remaining(deadline)
                     conn.request('GET', urlunsplit(('', '', parsed.path or '/', parsed.query, '')),
                                  headers={'Host': parsed.netloc, 'User-Agent': USER_AGENT,
                                           'Accept': ('text/html,text/plain,application/xhtml+xml,'
                                                      'application/xml,text/xml,application/rss+xml,application/atom+xml'),
                                           'Accept-Encoding': 'identity', 'Connection': 'close'})
-                    if conn.sock is not None:
-                        conn.sock.settimeout(request.remaining())
+                    connected = conn.sock
+                    if connected is not None:
+                        connected.settimeout(request.remaining(deadline))
                     response = conn.getresponse()
                     cleanup.callback(response.close)
                     headers = {k.lower(): v for k, v in response.getheaders()}
@@ -440,6 +449,8 @@ class SafeFetcher:
                     length = headers.get('content-length', '')
                     if not truncate and length.isdigit() and int(length) > limit:
                         raise FetchError('Страница превышает допустимый размер.')
+                    if connected is not None and connected.fileno() >= 0:
+                        connected.settimeout(request.remaining())
                     chunks, total = [], 0
                     while True:
                         request.remaining()
@@ -453,29 +464,30 @@ class SafeFetcher:
                         if total > limit:
                             raise FetchError('Превышен лимит размера загрузки.')
                     return response.status, headers, b''.join(chunks)
-            except (OSError, http.client.HTTPException) as exc:
+            except (OSError, http.client.HTTPException, TransientFetchError) as exc:
                 error = exc
-        failure = (TransientFetchError if self.market_policy and not isinstance(error, ssl.SSLCertVerificationError)
+        failure = (TransientFetchError if not isinstance(error, ssl.SSLCertVerificationError)
                    else FetchError)
+        if isinstance(error, (TimeoutError, TransientFetchError)):
+            raise TransientFetchError('Превышено время загрузки.') from error
         raise failure('Сайт недоступен или не прошёл проверку TLS.') from error
 
     def _raw(self, url, limit, respect_robots=False, truncate=False, *, statistical_document=False):
         current = validate_url(url)
         deadline = time.monotonic() + self.timeout
-        timeout_error = TransientFetchError if self.market_policy else FetchError
         max_redirects = max(5, self.max_redirects) if truncate else self.max_redirects
         for hop in range(max_redirects + 1):
             self._check_cancel()
             policy_started = time.monotonic()
             if policy_started >= deadline:
-                raise timeout_error('Превышено время загрузки.')
+                raise TransientFetchError('Превышено время загрузки.')
             if respect_robots:
                 self._check_robots(current)
                 # Site policy can require a longer wait than the network timeout.
                 deadline += time.monotonic() - policy_started
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise timeout_error('Превышено время загрузки.')
+                raise TransientFetchError('Превышено время загрузки.')
             if truncate:
                 status, headers, content = self._request(current, limit, timeout=remaining, truncate=True)
             else:
@@ -558,18 +570,14 @@ class SafeFetcher:
     def _check_robots_locked(self, url, origin):
         timestamp = time.monotonic()
         if timestamp < self._robots_retry_at.get(origin, 0):
-            if self.market_policy:
-                raise TransientFetchError('Сайт временно отложен.', self._robots_retry_at[origin] - timestamp)
-            raise FetchError('robots.txt временно недоступен. Повторите позже.')
+            raise TransientFetchError('robots.txt временно недоступен.', self._robots_retry_at[origin] - timestamp)
         self._robots_retry_at.pop(origin, None)
         if origin not in self._robots or timestamp - self._robots_checked_at.get(origin, 0) >= _ROBOTS_TTL:
             result = self._raw(origin + '/robots.txt', 500 * 1024, truncate=True)
-            if result.status == 429 or 500 <= result.status < 600:
+            if result.status in (408, 425, 429) or 500 <= result.status < 600:
                 delay = max(_ROBOTS_BACKOFF, result.retry_after)
                 self._robots_retry_at[origin] = time.monotonic() + delay
-                if self.market_policy:
-                    raise TransientFetchError('robots.txt временно недоступен.', delay)
-                raise FetchError('robots.txt временно недоступен. Повторите позже.')
+                raise TransientFetchError('robots.txt временно недоступен.', delay)
             if result.status in (401, 403):
                 raise FetchError('Сайт ограничил доступ к robots.txt.')
             robot = RobotsRules(result.text.splitlines() if result.status == 200 else [])
@@ -646,6 +654,9 @@ class SafeFetcher:
             if self.market_policy:
                 self._robots_retry_at[origin] = time.monotonic() + (result.retry_after or 60)
             raise TransientFetchError(message, result.retry_after or 60)
-        if result.status >= 500:
+        if result.status in (408, 425) or result.status >= 500:
             raise TransientFetchError(message)
-        raise FetchError(message)
+        error = FetchError(message)
+        if result.status in (404, 410):
+            error.cache_ttl = 1800
+        raise error

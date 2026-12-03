@@ -289,6 +289,33 @@ def test_explicit_market_recovery_selects_requested_run_among_same_countries(res
     assert research.store.one('SELECT status FROM job_runs WHERE id=?', (run_ids[1],))['status'] == 'interrupted'
 
 
+def test_recovery_rejects_mixed_scope_and_skips_stale_foreign_tasks(research, monkeypatch):
+    from sales_manager.storage import now
+
+    def save(countries):
+        return research.store.execute(
+            'INSERT INTO job_runs(kind,status,countries,created_at,updated_at) VALUES(?,?,?,?,?)',
+            ('market', 'interrupted', json.dumps(countries, ensure_ascii=False), now(), now()))
+
+    mixed = save(['Россия', 'Германия'])
+    with pytest.raises(ValueError):
+        research.resume_market(mixed, ['Россия'])
+    assert research.store.one('SELECT status FROM job_runs WHERE id=?', (mixed,))['status'] == 'interrupted'
+
+    run_id = save(['Россия'])
+    foreign = {'phase': 'search', 'provider': 'gdelt', 'query': 'foreign-only',
+               'country': 'Германия', 'market': True}
+    research._enqueue(run_id, foreign)
+    provider = Mock(search=Mock(return_value=[]))
+    monkeypatch.setattr(research, '_providers', lambda: {'gdelt': provider})
+    result = research.resume_market(run_id, ['Россия'])
+    assert result['status'] == 'complete'
+    row = research.store.one("SELECT status FROM job_queue WHERE run_id=? AND json_extract(payload,'$.query')=?",
+                             (run_id, foreign['query']))
+    assert row['status'] == 'skipped'
+    assert all(call.args[0] != foreign['query'] for call in provider.search.call_args_list)
+
+
 def test_configured_sources_include_cooldown_so_ui_can_start_exhaustion_summary(research, monkeypatch):
     import time
     monkeypatch.setattr(research, '_providers', lambda: {'gdelt': Mock()})

@@ -13,6 +13,7 @@ def smoke(directory):
     from PySide6.QtWidgets import QApplication, QTabWidget, QPushButton
     from sales_manager.core.diagnostics import configure_diagnostics, log_app_exit
     from sales_manager.storage import Store, Secrets
+    from sales_manager.storage.migrations import MIGRATIONS
     from sales_manager.storage.store import app_data_directory
     from sales_manager.ui.app import Window
 
@@ -42,6 +43,7 @@ def smoke(directory):
     except ModuleNotFoundError:
         result['source_manifest_sha256'] = 'unpackaged'
     result['schema_version'] = store.one('PRAGMA user_version')['user_version']
+    result['required_schema_version'] = max(MIGRATIONS)
     from PySide6.QtGui import QIcon
     icon_path = Path(__file__).resolve().parents[1] / 'assets' / 'app.ico'
     icon = QIcon(str(icon_path))
@@ -131,7 +133,8 @@ def smoke(directory):
                                 and result['russian_inflections']
                                 and result['credential_storage'] and result.get('credential_cleanup', True)
                                 and result['application_icon'] and result['ui_icons']
-                                and result['market_ui'] and result['busy_overlay'] and result['schema_version'] >= 5)
+                                and result['market_ui'] and result['busy_overlay']
+                                and result['schema_version'] == result['required_schema_version'])
         except Exception as exc:
             result.update(ok=False, error=type(exc).__name__ + ': ' + str(exc))
         finally:

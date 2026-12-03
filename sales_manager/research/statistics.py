@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import math
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
 from unicodedata import combining, normalize
@@ -18,7 +18,6 @@ from defusedxml.common import DefusedXmlException
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
-from .geography import canonical_countries
 from .normalization import clean_text, market_product_kind
 from .safe_http import FetchError
 
@@ -70,14 +69,6 @@ class PublishedSalesReport:
     sample_date: date
     date_clause: str
     tables: tuple[PublishedSalesTable, ...]
-
-
-@dataclass(frozen=True)
-class HouseholdExpenditureSeries:
-    url: str
-    country: str
-    code: str
-    title: str = 'Eurostat · расходы домохозяйств на внутреннем рынке (COICOP 2018)'
 
 
 @dataclass(frozen=True)
@@ -190,80 +181,8 @@ STATISTICS_SOURCES = {source.url: source for source in
                       (*RETAIL_TABLES.values(), _TAJ_RETAIL_REPORT, _UZ_MARKET_REPORT,
                        _MD_CONTRACT_REGISTER, _TM_EXCHANGE_REGISTER, _UZ_TRADE_WORKBOOK)}
 
-# Only disjoint published groups of goods. Groups that include repair or
-# rental of clothing, footwear and appliances are omitted at this granularity.
-COICOP_PRODUCTS = {
-    'CP011': 'продукт питания', 'CP012': 'безалкогольный напиток',
-    'CP071': 'транспортное средство', 'CP081': 'информационное и коммуникационное оборудование',
-    'CP092': 'игрушки, товары для хобби и спорта', 'CP095': 'товары культурного назначения',
-    'CP093': 'садовые товары, питомцы и товары для питомцев',
-    'CP097': 'книги, периодика и канцтовары',
-}
-EUROSTAT_ENDPOINT = 'https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/nama_10_cp18'
-EUROSTAT_SERIES = {
-    countries[0]: HouseholdExpenditureSeries(
-        EUROSTAT_ENDPOINT + '?' + urlencode({'lang': 'en', 'freq': 'A', 'unit': 'CP_MEUR',
-                                            'geo': 'EL' if code == 'GR' else code, 'lastTimePeriod': 2}),
-        countries[0], 'EL' if code == 'GR' else code)
-    for code in ('AT BE BG CH CY CZ DE DK EE ES FI FR GR HR HU IE IS IT LT LU LV MT NL NO PL PT RO SE SI SK'.split())
-    if (countries := canonical_countries((code,)))
-}
-_EUROSTAT_BY_URL = {series.url: series for series in EUROSTAT_SERIES.values()}
-_EUROSTAT_ROW = re.compile(r'Расходы домохозяйств \(Eurostat, COICOP 2018\) · (?P<country>[^·]+) · '
-                           r'(?P<period>20\d{2}) · (?P<code>CP\d{3}) (?P<product>[^·]+) · '
-                           r'(?P<amount>\d+(?:\.\d+)?) млн EUR(?P<provisional> · предварительно)?')
-
-
-def _household_expenditure_fact(series, excerpt):
-    match = _EUROSTAT_ROW.fullmatch(excerpt)
-    if not match or match['country'] != series.country or COICOP_PRODUCTS.get(match['code']) != match['product']:
-        return None
-    amount = float(match['amount']) * 1_000_000
-    if not math.isfinite(amount) or amount <= 0:
-        return None
-    return match['product'], dict(metric='household_expenditure', value=amount, unit='EUR', period=match['period'],
-                                  country=series.country, published_at='', excerpt=excerpt, measured=True)
-
-
-def household_expenditure_facts(data, series, as_of):
-    """Use the latest completed reporting year, as published by Eurostat."""
-    axes = ('freq', 'unit', 'coicop18', 'geo', 'time')
-    try:
-        if data['id'] != list(axes) or data['class'] != 'dataset':
-            return {}
-        dimensions = {axis: data['dimension'][axis]['category']['index'] for axis in axes}
-        if (dimensions['freq'] != {'A': 0} or dimensions['unit'] != {'CP_MEUR': 0}
-                or dimensions['geo'] != {series.code: 0}
-                or data['size'] != [len(dimensions[axis]) for axis in axes]):
-            return {}
-        codes, periods = dimensions['coicop18'], dimensions['time']
-        if any(not isinstance(axis, dict) or set(axis.values()) != set(range(len(axis))) for axis in (codes, periods)):
-            return {}
-        period = str(as_of.year - 1)
-        if period not in periods or not isinstance(data['value'], dict) or not isinstance(data.get('status', {}), dict):
-            return {}
-    except (KeyError, TypeError, ValueError):
-        return {}
-    facts = {}
-    for code, product in COICOP_PRODUCTS.items():
-        if code not in codes:
-            continue
-        position = str(codes[code] * len(periods) + periods[period])
-        amount = data['value'].get(position)
-        status = str(data.get('status', {}).get(position, ''))
-        if type(amount) not in (int, float) or not math.isfinite(amount) or not 0 < amount <= 1e9 or 'd' in status:
-            continue
-        excerpt = (f'Расходы домохозяйств (Eurostat, COICOP 2018) · {series.country} · {period} · '
-                   f'{code} {product} · {format(Decimal(str(amount)), "f")} млн EUR')
-        if 'p' in status:
-            excerpt += ' · предварительно'
-        if parsed := _household_expenditure_fact(series, excerpt):
-            facts[product] = [parsed[1]]
-    return facts
-
-
 def is_statistics_url(url):
-    return url in STATISTICS_SOURCES or url in _EUROSTAT_BY_URL
+    return url in STATISTICS_SOURCES
 
 # Keep whole groups with a clearly identifiable product. A joint total for
 # dissimilar goods, services or parent/child categories is not allocated.
@@ -712,8 +631,12 @@ def _contract_register_facts(content, source, as_of, checkpoint):
     return facts
 
 
+def exchange_market_date(stamp):
+    return stamp.astimezone(timezone(timedelta(hours=5))).date()
+
+
 def exchange_sessions(payload, source, as_of):
-    """Use the publisher's session date, rather than the upload timestamp."""
+    """Use closed trading days in the exchange's local calendar."""
     if not isinstance(payload, list) or len(payload) > 5000:
         raise FetchError('Не удалось прочитать календарь биржевых торгов.')
     sessions = set()
@@ -725,7 +648,7 @@ def exchange_sessions(payload, source, as_of):
             day = datetime.strptime(row['title'], '%d.%m.%Y').date()
         except ValueError:
             continue
-        if as_of - timedelta(days=35) <= day <= as_of:
+        if as_of - timedelta(days=35) <= day < as_of:
             sessions.add((day, row['id']))
     if not sessions:
         raise FetchError('В календаре биржи нет недавних торговых сессий.')
@@ -769,9 +692,16 @@ def exchange_trades(payload, source, session_id):
                     or row.get('currency') != source.currency or not isinstance(row.get('title'), str)):
                 continue
             title = clean_text(row['title'])
-            if re.search(r'\bэкспорт\w*', title) or re.search(r'\b(?:или|включая)\b', title.partition('(')[0]):
+            name = title.partition('(')[0].strip(' .,-')
+            if re.search(r'\bэкспорт\w*', title) or re.search(r'\b(?:и|или|включая)\b', name):
                 continue
             label = next((name for name, pattern in _EXCHANGE_GOODS.items() if re.match(pattern, title)), '')
+            if not label:
+                # Attribute only one named good from the publisher's record.
+                # Grade and maker descriptors do not create new categories.
+                name = re.split(r'\s+(?:марк[аи]|сорт[ау]?|тип[ау]?)\s+|\s+\d', name, maxsplit=1)[0]
+                if 2 <= len(name) <= 80 and re.fullmatch(r'[а-яё][а-яё -]*', name):
+                    label = market_product_kind(name)
             values = tuple(row.get(key) for key in ('amount', 'price', 'total'))
             if not label or not all(type(value) in (int, float) and 0 < value < 10**14 for value in values):
                 continue
@@ -790,7 +720,7 @@ def exchange_trades(payload, source, session_id):
 def _exchange_excerpt_fact(source, excerpt):
     match = _EXCHANGE_ROW.fullmatch(excerpt)
     if (not match or match['country'] != source.country or match['currency'] != source.currency
-            or match['label'] not in _EXCHANGE_GOODS or not 0 < int(match['sessions']) <= source.session_limit):
+            or not 0 < int(match['sessions']) <= source.session_limit):
         return None
     try:
         first, last = date.fromisoformat(match['first']), date.fromisoformat(match['last'])
@@ -798,14 +728,17 @@ def _exchange_excerpt_fact(source, excerpt):
         return None
     value = float(match['amount'])
     product = market_product_kind(match['label'])
-    if not product or not 0 < value < 10**16 or not 0 <= (last - first).days <= 35:
+    if (not product or (product != match['label'] and match['label'] not in _EXCHANGE_GOODS)
+            or not 0 < value < 10**16 or not 0 <= (last - first).days <= 35):
         return None
     return product, dict(metric='purchases', value=value, unit=source.currency, period=f'{first}/{last}',
                          country=source.country, published_at='', excerpt=excerpt, measured=True)
 
 
 def exchange_facts(source, sessions, trades):
-    """Compare turnover within the same complete window of exchange sessions."""
+    """Compare turnover across the session reports validated for this window."""
+    if not sessions:
+        return {}
     first, last = min(sessions), max(sessions)
     turnover = defaultdict(Decimal)
     counts = defaultdict(int)
@@ -944,13 +877,11 @@ def statistics_facts(content, source, as_of, *, checkpoint=lambda: None):
 
 def validate_retail_excerpt(item):
     """Check the exact saved row against the known publisher, dimensions and value."""
-    source = STATISTICS_SOURCES.get(item['url']) or _EUROSTAT_BY_URL.get(item['url'])
+    source = STATISTICS_SOURCES.get(item['url'])
     excerpt = item['excerpt']
     if source is None or excerpt not in (item.get('text') or '').splitlines():
         return ''
-    if isinstance(source, HouseholdExpenditureSeries):
-        parsed = _household_expenditure_fact(source, excerpt)
-    elif isinstance(source, RetailIndexReport):
+    if isinstance(source, RetailIndexReport):
         parsed = _index_excerpt_fact(source, excerpt)
     elif isinstance(source, PublishedSalesReport):
         parsed = _published_excerpt_fact(source, excerpt)
@@ -958,6 +889,13 @@ def validate_retail_excerpt(item):
         parsed = _contract_excerpt_fact(source, excerpt)
     elif isinstance(source, ExchangeRegister):
         parsed = _exchange_excerpt_fact(source, excerpt)
+        if parsed and (stamp := item.get('created_at') or item.get('fetched_at')):
+            try:
+                acquired = datetime.fromisoformat(stamp)
+            except ValueError:
+                return ''
+            if date.fromisoformat(parsed[1]['period'].split('/')[1]) >= exchange_market_date(acquired):
+                return ''
     elif isinstance(source, TradeWorkbookRegister):
         parsed = _trade_workbook_excerpt_fact(source, excerpt)
     else:

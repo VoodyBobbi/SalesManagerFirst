@@ -75,12 +75,14 @@ def test_valid_organization_name_and_og_fallback():
 
 
 def test_registry_includes_import_data_and_excludes_company_enrichment(monkeypatch):
-    assert ADAPTERS['ted'].capabilities == frozenset({'companies'})
+    assert ADAPTERS['catalog'].capabilities == frozenset({'companies'})
+    assert ADAPTERS['comtrade'].capabilities == frozenset({'market', 'imports'})
+    assert {'ted', 'eurostat'}.isdisjoint(ADAPTERS)
     assert set(market_source_names()) == {
-        'tavily', 'serper', 'exa', 'firecrawl', 'jina', 'gdelt', 'rss', 'procurement', 'comtrade', 'eurostat'}
+        'tavily', 'serper', 'exa', 'firecrawl', 'jina', 'gdelt', 'rss', 'procurement', 'comtrade'}
     monkeypatch.setitem(ADAPTERS, 'newsearch', AdapterSpec(object, frozenset({'market'}), True))
     assert 'newsearch' in market_source_names()
-    assert len(market_source_names()) == 11
+    assert len(market_source_names()) == 10
 
 
 def test_gdelt_uses_translated_search_without_claiming_publisher_is_market():

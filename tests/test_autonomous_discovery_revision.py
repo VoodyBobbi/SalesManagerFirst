@@ -96,29 +96,29 @@ def test_service_dispatches_company_query_and_keeps_market_cache_separate(tmp_pa
         store.close()
 
 
-def test_trade_batches_cover_entire_selection_and_scope_deduplicates(tmp_path):
+def test_trade_scope_covers_all_supported_markets_and_deduplicates(tmp_path):
     from sales_manager.research.geography import canonical_countries
     countries = canonical_countries(['RU', 'BY', 'KZ', 'AM', 'AZ', 'KG', 'MD', 'TJ', 'TM', 'UZ', 'DE', 'NL', 'FR'])
-    assert len(countries) == 13
+    assert len(countries) == 10
     store = Store(tmp_path / 'scopes.sqlite3')
     try:
         service = ResearchService(store, SimpleNamespace(get=lambda _: ''))
         run = store.execute('INSERT INTO job_runs(kind,status,created_at,updated_at) VALUES(?,?,?,?)',
                             ('market', 'running', now(), now()))
         tasks = list(service._trade_tasks('кофе', countries))
-        assert [len(task['search_scope']) for task in tasks] == [10, 3]
+        assert [len(task['search_scope']) for task in tasks] == [10]
         assert [country for task in tasks for country in task['search_scope']] == countries
         for task in tasks:
             service._enqueue(run, task)
             service._enqueue(run, dict(task, search_scope=task['search_scope'][::-1]))
         queued = store.query('SELECT payload FROM job_queue WHERE run_id=?', (run,))
-        assert len(queued) == 2
+        assert len(queued) == 1
         assert all(json.loads(row['payload'])['selected_countries'] == countries for row in queued)
         # Different subsets of the same selected markets must not collide.
         for scope in (countries[:2], countries[2:4]):
             service._enqueue(run, {'phase': 'search', 'provider': 'gdelt', 'query': 'кофе',
                 'country': '', 'market': True, 'search_scope': scope, 'selected_countries': countries})
-        assert len(store.query('SELECT payload FROM job_queue WHERE run_id=?', (run,))) == 4
+        assert len(store.query('SELECT payload FROM job_queue WHERE run_id=?', (run,))) == 3
     finally:
         store.close()
 
@@ -148,10 +148,10 @@ def test_company_plan_uses_local_terms_without_replacing_original_product(tmp_pa
     store = Store(tmp_path / 'buyer-language.sqlite3')
     try:
         service = ResearchService(store, SimpleNamespace(get=lambda _: ''))
-        countries = canonical_countries(['DE'])
-        tasks = service._company_tasks('мука', countries, {'mediawiki': object(), 'ted': object()})
-        assert any(task.get('provider') == 'ted' and task['query'] == 'Mehl' for task in tasks)
-        assert any(task.get('provider') == 'ted' and task['query'] == 'мука' for task in tasks)
-        assert any(task.get('provider') == 'mediawiki' and task['query'].startswith('Mehl Großhandel') for task in tasks)
+        countries = canonical_countries(['KZ'])
+        tasks = service._company_tasks('мука', countries, {'mediawiki': object()})
+        assert any(task.get('provider') == 'mediawiki' and task['query'] == 'мука' for task in tasks)
+        assert any(task.get('provider') == 'mediawiki' and 'көтерме сауда' in task['query']
+                   and task['query'].endswith('Қазақстан') for task in tasks)
     finally:
         store.close()

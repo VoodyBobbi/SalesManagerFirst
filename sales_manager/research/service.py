@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -18,26 +18,27 @@ from .extraction import (discover_feed_links, domain_of, emails_in, is_directory
 from .normalization import (CATEGORIES, COUNTRIES, PRODUCTS, buyer_segments, clean_text,
                             company_identity, company_identity_key, matches_product, normalize_product,
                             market_product_candidates, market_product_kind, organization_key,
-                            product_candidates, unresolved_product_candidates)
+                            product_candidates, unresolved_product_candidates, validate_product_name)
 from sales_manager.core.contacts import email_purpose, normalize_email
 from sales_manager.core.diagnostics import log_exception, log_market, log_transport
 from .providers import (ANONYMOUS_KEYED_PROVIDERS, ExaProvider, FirecrawlProvider, GDELTProvider, OverpassProvider,
                         InvalidResponseError, ProviderError, QuotaError, SearchResult, TransientProviderError, WikidataProvider, json_http,
                         TavilyProvider, SerperProvider, JinaProvider, MediaWikiProvider, RSSProvider,
                         KEYED_PROVIDERS, NoSourcesError, MissingKeyError, InvalidKeyError, PublicPagesProvider,
-                        ComtradeProvider, OVERPASS_HOSTS, RateLimitError, TEDProvider, overpass_elements, cancel_provider_http)
+                        ComtradeProvider, OVERPASS_HOSTS, RateLimitError, overpass_elements, cancel_provider_http)
 from .safe_http import DnsFetchError, FetchError, SafeFetcher, TransientFetchError, _bounded_call, validate_url
-from .statistics import (EUROSTAT_SERIES, STATISTICS_SOURCES, ContractRegister, ExchangeRegister, PublishedSalesReport,
-                         RetailIndexReport, TradeWorkbookRegister, exchange_facts, exchange_sessions, exchange_trades,
-                         household_expenditure_facts, retail_index_snapshot_facts, statistics_facts, trade_workbook_facts)
+from .statistics import (STATISTICS_SOURCES, ContractRegister, ExchangeRegister, PublishedSalesReport,
+                         RetailIndexReport, TradeWorkbookRegister, exchange_facts, exchange_market_date,
+                         exchange_sessions, exchange_trades,
+                         retail_index_snapshot_facts, statistics_facts, trade_workbook_facts)
 from .registry import ADAPTERS, market_source_names
 from .localized_market import localized_claims, local_product_name, multilingual_market_hint
 from .public_sources import (industry_catalogs, source_urls, public_source_host, navigation_links,
                              published_company_sites, select_navigation, company_directory_documents,
                              company_sites_from_directory_pdf)
 from .reporting import coverage_message, market_summary, source_coverage
-from .access import credential_hash, verify_free_access, free_access_allowed
-from .geography import COUNTRY_CODES, COUNTRY_LANGUAGES, COUNTRY_NAMES, DEFAULT_COUNTRIES, canonical_countries
+from .access import PROOF_TTL, credential_hash, verify_free_access, free_access_allowed, reconcile_tavily_allowance
+from .geography import COUNTRY_LANGUAGES, COUNTRY_NAMES, canonical_countries, saved_research_countries
 from .market import COUNTRY_PATTERNS, SIGNAL, TRANSACTION, country_from, normalize_search_date
 from .market import (MARKET_ACTIVITY_DAYS, MARKET_RULES_VERSION, _current_fact, article_text, event_key,
                      extract_observations, market_publication_possible, market_declines,
@@ -78,6 +79,7 @@ MARKET_INDEX_LIMIT = 28
 MARKET_SOURCE_WORKERS = 3
 MARKET_PASS_SECONDS = 300
 MARKET_PASS_REQUESTS = 800
+MARKET_RESERVE_LIMIT = 12
 MARKET_RETRY_GRACE = 6
 TASK_RETRY_LIMIT = 2
 MARKET_ADAPTER_FAILURES = 3
@@ -96,19 +98,21 @@ _PROVIDER_HTTP_SLOTS = threading.BoundedSemaphore(MARKET_SOURCE_WORKERS)
 _BUYER_HTTP_SLOTS = threading.BoundedSemaphore(8)
 _TAVILY_ACCESS_LOCK = threading.RLock()
 _BUYER_ROLE_QUERIES = {
-    'de': ('Großhandel Importeur', 'Fachhandel Vertrieb', 'Industrie Einsatz Beschaffung'),
-    'fr': ('grossiste importateur', 'distribution fournisseur', 'industrie utilisation achats'),
-    'es': ('mayorista importador', 'distribuidor comercio', 'industria aplicaciones compras'),
-    'pt': ('atacadista importador', 'distribuidor comércio', 'indústria aplicações compras'),
-    'tr': ('toptancı ithalatçı', 'dağıtıcı perakende', 'sanayi kullanım tedarik'),
-    'it': ('grossista importatore', 'distributore rivenditore', 'industria acquisti'),
-    'nl': ('groothandel importeur', 'distributeur detailhandel', 'industrie inkoop'),
+    'be': ('аптовы гандаль імпарцёр', 'вытворчасць закупкі'),
+    'kk': ('көтерме сауда импорттаушы', 'өндіріс сатып алу'),
+    'hy': ('մեծածախ ներմուծող', 'արտադրություն գնումներ'),
+    'az': ('topdansatış idxalçı', 'istehsal satınalma'),
+    'ky': ('дүң соода импорттоочу', 'өндүрүш сатып алуу'),
+    'ro': ('angro importatori', 'producători achiziții'),
+    'tg': ('савдои яклухт воридкунанда', 'истеҳсолот харид'),
+    'tk': ('lomaý söwda importçy', 'önümçilik satyn alyş'),
+    'uz': ('ulgurji savdo importchi', 'ishlab chiqarish xarid'),
     'en': ('distributor importer', 'wholesale retail', 'industry applications procurement'),
 }
 _MARKET_DEMAND_TERMS = {
-    'ar': 'مبيعات طلب', 'de': 'Absatz Nachfrage', 'es': 'ventas demanda', 'fr': 'ventes demande',
-    'it': 'vendite domanda', 'ja': '販売 需要', 'ko': '판매 수요', 'pt': 'vendas demanda',
-    'tr': 'satış talep', 'zh': '销量 需求',
+    'be': 'продажы аб’ём', 'kk': 'сатылым көлемі', 'hy': 'վաճառքի ծավալ',
+    'az': 'satış həcmi', 'ky': 'сатуу көлөмү', 'ro': 'volumul vânzărilor',
+    'tg': 'ҳаҷми фурӯш', 'tk': 'satuw möçberi', 'uz': 'sotuv hajmi',
 }
 
 
@@ -216,7 +220,9 @@ class ResearchService:
 
     def _check_cancelled(self):
         if self._cancel.is_set():
-            raise Paused('Исследование прервано. Незавершённая работа сохранена.')
+            message = ('Исследование прервано. Незавершённая работа сохранена.'
+                       if getattr(self._cancel, 'shutdown', False) else 'Поиск отменён. Найденные результаты сохранены.')
+            raise Paused(message)
         if self._market_abort:
             raise Paused('Работа остановлена из-за ошибки исследования.')
         if (deadline := getattr(self, '_probe_deadline', None)) and time.monotonic() >= deadline:
@@ -248,6 +254,8 @@ class ResearchService:
                    [method, url, kwargs.get('json'), kwargs.get('params'), kwargs.get('data'), auth, scoped_run])
         cached = None if self._force_refresh else self._cache(key)
         if cached is not None:
+            if host == 'api.tavily.com' and method == 'POST' and cached.get('tavily_dispatch_pending'):
+                raise ProviderError('Расход по этому запросу Tavily ещё не подтверждён.')
             self._operation.source_cache = True
             return cached
         self._checkpoint()
@@ -258,7 +266,7 @@ class ResearchService:
                     'api.exa.ai': 'exa', 'mcp.exa.ai': 'exa', 'api.firecrawl.dev': 'firecrawl', 'api.tavily.com': 'tavily',
                     'google.serper.dev': 'serper', 's.jina.ai': 'jina',
                     'api.gdeltproject.org': 'gdelt', 'www.wikidata.org': 'wikidata',
-                    'comtradeapi.un.org': 'comtrade', 'api.ted.europa.eu': 'ted', 'ec.europa.eu': 'eurostat'}.get(
+                    'comtradeapi.un.org': 'comtrade'}.get(
                         host, 'mediawiki' if host and host.endswith('.wikipedia.org') else host)
         with self._request_lock:
             host_lock = self._provider_locks.setdefault(host, threading.Lock())
@@ -267,9 +275,6 @@ class ResearchService:
                 timestamp = time.monotonic()
                 wait = self._provider_clock.get(host, timestamp - interval) + interval - timestamp
                 if wait <= 0:
-                    if provider == 'tavily' and method == 'POST':
-                        authorization = kwargs.get('headers', {}).get('Authorization', '')
-                        self._reserve_free_tavily_call(authorization.removeprefix('Bearer '))
                     self._take_request()
                     # Record the attempt before releasing its request slot, so
                     # a slow write cannot push it into the next slot.
@@ -280,6 +285,8 @@ class ResearchService:
                     break
             self._cancel.wait(min(wait, .1))
             self._check_cancelled()
+        if provider == 'tavily' and method == 'POST':
+            return self._tavily_request(url, key, usage_id, **kwargs)
         result = self._logged_provider_request(method, url, **kwargs)
         if overpass:
             overpass_elements(result)
@@ -291,30 +298,102 @@ class ResearchService:
             self.store.execute('UPDATE usage_log SET credits=? WHERE id=?', (credits, usage_id))
         return result
 
-    def _reserve_free_tavily_call(self, key):
-        with _TAVILY_ACCESS_LOCK, self.store.db as db:
-            db.execute('BEGIN IMMEDIATE')
-            proof = self.store.get_setting('search.tavily_free_access', {})
-            if key != self.secrets.get('tavily_key') or not free_access_allowed('tavily', key, proof):
-                raise QuotaError('Подтверждённая бесплатная квота Tavily недоступна.')
-            db.execute("UPDATE settings SET value=? WHERE key='search.tavily_free_access'",
-                       (json.dumps({**proof, 'remaining': proof['remaining'] - 1}, ensure_ascii=False),))
+    @contextmanager
+    def _tavily_access_guard(self):
+        while not _TAVILY_ACCESS_LOCK.acquire(timeout=.1):
+            self._check_cancelled()
+        try:
+            self._check_cancelled()
+            yield
+        finally:
+            _TAVILY_ACCESS_LOCK.release()
 
-    def _provider_request(self, method, url, **kwargs):
+    def _tavily_generation(self):
+        return self.store.get_setting('search.tavily_generation', '')
+
+    def _save_tavily_access(self, key, proof, *, generation=None, reservation=None, release=False):
+        if generation is None:
+            generation = proof.get('generation', '')
+        with self.store.db as db:
+            db.execute('BEGIN IMMEDIATE')
+            if generation != self._tavily_generation() or key != self.secrets.get('tavily_key'):
+                return False
+            db.execute("""INSERT INTO settings (key,value) VALUES ('search.tavily_free_access',?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (json.dumps(proof, ensure_ascii=False),))
+            if reservation and release:
+                db.execute('DELETE FROM cache WHERE key=?', (reservation,))
+            elif reservation:
+                # Preserve the dispatch history across cancellations and restarts.
+                db.execute("""INSERT INTO cache (key,value,expires_at) VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at""",
+                           (reservation, '{"tavily_dispatch_pending":true}', time.time() + 7 * 86400))
+        return True
+
+    def _tavily_request(self, url, cache_key, usage_id, **kwargs):
+        authorization = kwargs.get('headers', {}).get('Authorization', '')
+        key = authorization.removeprefix('Bearer ')
+        with self._tavily_access_guard():
+            if (cached := self._cache(cache_key)) is not None:
+                if cached.get('tavily_dispatch_pending'):
+                    raise ProviderError('Расход по этому запросу Tavily ещё не подтверждён.')
+                if not self._force_refresh:
+                    self._operation.source_cache = True
+                    return cached
+            payload = kwargs.get('json', {})
+            if (url != 'https://api.tavily.com/search' or payload.get('search_depth') != 'basic'
+                    or payload.get('auto_parameters') is not False):
+                raise QuotaError('Для Tavily разрешён только поиск с фиксированной стоимостью одного кредита.')
+            proof = self._refresh_access('tavily', key)
+            if not free_access_allowed('tavily', key, proof):
+                raise QuotaError(proof.get('reason') or 'Подтверждённая бесплатная квота Tavily недоступна.')
+            reserved = {**proof, 'remaining': proof['remaining'] - 1,
+                        'key_usage_floor': proof.get('key_usage_floor', proof.get('reported_key_usage', 0)) + 1}
+            self._check_cancelled()
+            if not self._save_tavily_access(key, reserved, reservation=cache_key):
+                raise InvalidKeyError('Подключение Tavily изменилось.')
+            gate = Future()
+            try:
+                response = self._logged_provider_request('POST', url, dispatch=gate, **kwargs)
+            except BaseException as exc:
+                # The gate closes before a waiting transport thread can dispatch.
+                # Only pre-send failures and documented rejections release credits.
+                http_status = getattr(exc, 'http_status', None)
+                rejected = (gate.cancel() or getattr(exc, 'request_not_sent', False)
+                            or http_status in (400, 401, 422, 429, 432, 433, 434))
+                if http_status in (432, 433):
+                    settled = {**proof, 'remaining': 0, 'allowed': False, 'reason': str(exc)}
+                elif rejected:
+                    settled = proof
+                    if http_status == 401:
+                        settled = {**proof, 'allowed': False, 'reason': str(exc)}
+                else:
+                    settled = {**reserved, 'recheck_after': time.time() + 60}
+                self._save_tavily_access(key, settled, reservation=cache_key if rejected else None, release=rejected)
+                raise
+            self._put_cache(cache_key, response)
+            self.store.execute('UPDATE usage_log SET credits=1 WHERE id=?', (usage_id,))
+            return response
+
+    def _provider_request(self, method, url, *, dispatch=None, **kwargs):
+        def request():
+            if dispatch is not None and not dispatch.set_running_or_notify_cancel():
+                raise Paused('Запрос отменён до отправки.')
+            return json_http(method, url, **kwargs)
+
         probe_deadline = getattr(self, '_probe_deadline', None)
         if self._market_deadline is not None or probe_deadline or getattr(self, '_company_scope', None):
             # Give up the wait promptly on cancellation. A timed-out
             # transport holds its slot until exit and never writes to SQLite.
             failure = TransientProviderError('Превышено время ответа источника.')
-            def request():
+            def timed_request():
                 self._market_http_attempt([method, url, kwargs.get('params'), kwargs.get('json'), kwargs.get('data')])
-                return json_http(method, url, **kwargs)
+                return request()
             try:
                 slots = _BUYER_HTTP_SLOTS if probe_deadline or getattr(self, '_company_scope', None) else _PROVIDER_HTTP_SLOTS
                 overpass = urlsplit(url).hostname in OVERPASS_HOSTS
                 timeout = (9 if overpass else 13) if getattr(self, '_company_scope', None) else 30
                 return _bounded_call(slots, 'research-provider-http',
-                                     request,
+                                     timed_request,
                                      min(probe_deadline or math.inf, time.monotonic() + timeout),
                                      self._check_cancelled, failure, failure)
             except Paused:
@@ -333,15 +412,17 @@ class ResearchService:
         watcher = threading.Thread(target=interrupt_on_cancel, name='research-http-cancel', daemon=True)
         watcher.start()
         try:
-            result = json_http(method, url, **kwargs)
+            self._check_cancelled()
+            result = request()
         except Exception:
-            if self._cancel.is_set():
+            if self._cancel.is_set() and dispatch is None:
                 raise Paused('Исследование прервано. Найденные результаты сохранены.')
             raise
         finally:
             watcher_stop.set()
             watcher.join(.2)
-        self._check_cancelled()
+        if dispatch is None:
+            self._check_cancelled()
         return result
 
     def _providers(self):
@@ -387,7 +468,9 @@ class ResearchService:
         return providers
 
     def _free_allowed(self, name, key):
-        return isinstance(key, str) and bool(key) and free_access_allowed(name, key, self.store.get_setting(f'search.{name}_free_access', {}))
+        proof = self.store.get_setting(f'search.{name}_free_access', {})
+        return (isinstance(key, str) and free_access_allowed(name, key, proof)
+                and proof.get('generation', '') == self._tavily_generation())
 
     def billing_blocked_sources(self, *, keys=None):
         if keys is None:
@@ -417,29 +500,45 @@ class ResearchService:
         log_transport(host, method, started, status='ok', records=sizes, **fields)
         return result
 
-    def _verify_access(self, name, key):
-        guard = _TAVILY_ACCESS_LOCK if name == 'tavily' else nullcontext()
-        with guard:
-            return self._refresh_access(name, key)
+    def _verify_access(self, name, key, *, probe=False):
+        if name != 'tavily':
+            return verify_free_access(name, key, self._access_request)
+        with self._tavily_access_guard():
+            return self._refresh_access(name, key, probe=probe)
 
-    def _refresh_access(self, name, key):
+    def _refresh_access(self, name, key, *, probe=False):
         saved = self.store.get_setting(f'search.{name}_free_access', {})
-        if free_access_allowed(name, key, saved):
-            return saved
+        generation = self._tavily_generation()
+        binding = {'key_hash': credential_hash(key), 'generation': generation}
+        stamp = time.time()
+        if key != self.secrets.get('tavily_key'):
+            raise InvalidKeyError('Подключение Tavily изменилось.')
+        if not saved.get('verification_failed') and all(saved.get(field, '') == value for field, value in binding.items()):
+            fresh = 0 <= stamp - saved.get('checked_at', 0) < PROOF_TTL
+            due = saved.get('recheck_after', math.inf) <= stamp
+            if fresh and not due and (free_access_allowed(name, key, saved)
+                                      or not probe or stamp - saved.get('checked_at', 0) < 5):
+                return saved
         try:
             record = verify_free_access(name, key, self._access_request)
         except ProviderError as exc:
-            if key == self.secrets.get(name + '_key'):
-                retry_access = isinstance(exc, TransientProviderError) and self._can_refresh_access(name, key)
-                self.store.set_setting(f'search.{name}_free_access', {})
+            self._check_cancelled()
+            retry_access = isinstance(exc, TransientProviderError)
+            failed = {}
+            if 'key_usage_floor' in saved:
+                failed = reconcile_tavily_allowance(dict(binding, allowed=False, remaining=None, reason=str(exc),
+                    checked_at=stamp, expires_at=stamp, verification_failed=True), saved)
+            if self._save_tavily_access(key, failed, generation=generation):
                 self._record_status(name, exc, access_key=key, retry_access=retry_access)
             raise
-        if key != self.secrets.get(name + '_key'):
-            raise ProviderError('Ключ источника изменился. Повторите поиск с новым подключением.')
-        self.store.set_setting(f'search.{name}_free_access', record)
+        self._check_cancelled()
+        record = reconcile_tavily_allowance({**record, **binding}, saved)
+        if not self._save_tavily_access(key, record):
+            raise InvalidKeyError('Подключение Tavily изменилось.')
         if not record['allowed']:
             self._unavailable.add(name)
-            self._record_status(name, ProviderError(record['reason']), access_key=key)
+            error = (QuotaError if record['remaining'] == 0 else ProviderError)(record['reason'])
+            self._record_status(name, error, access_key=key)
         return record
 
     def _record_status(self, name, error=None, *, access_key=None, retry_access=False,
@@ -478,7 +577,7 @@ class ResearchService:
         status = self.store.get_setting(f'search.{name}_status', {})
         if name in KEYED_PROVIDERS:
             key = self.secrets.get(name + '_key') if keys is None else keys.get(name, '')
-            current_key = hashlib.sha256(key.encode()).hexdigest()
+            current_key = credential_hash(key)
             proof = self.store.get_setting(f'search.{name}_free_access', {})
             if name in ANONYMOUS_KEYED_PROVIDERS and not free_access_allowed(name, key, proof):
                 anonymous = self.store.get_setting(f'search.{name}_anonymous_status', {})
@@ -492,9 +591,18 @@ class ResearchService:
                 return status
             if status.get('key_hash') and status['key_hash'] != current_key and key:
                 return unchecked
-            if key and not free_access_allowed(name, key, proof):
+            if name == 'tavily' and key:
+                if (proof.get('key_hash') != current_key or proof.get('generation', '') != self._tavily_generation()):
+                    return {**unchecked, 'message': 'Нажмите «Проверить»: бесплатный режим ещё не подтверждён.'}
+                if proof.get('remaining') == 0:
+                    return {**status, 'status': QuotaError.status, 'message': proof.get('reason', ''),
+                            'retry_until': max(status.get('retry_until', 0), proof.get('expires_at', 0)), 'quota': 0}
+                if proof.get('allowed') is True:
+                    return status or unchecked
+            if key:
                 return {'status': 'Отключён: оплата не проверена', 'message':
                         proof.get('reason', 'Нажмите «Проверить»: бесплатный режим ещё не подтверждён.'),
+                        'action': proof.get('action'), 'checked_at': status.get('checked_at'),
                         'retry_until': 0, 'quota': None}
             if not key and name not in ANONYMOUS_KEYED_PROVIDERS:
                 return {'status': 'Нет ключа', 'message': 'Добавьте ключ в настройках.', 'retry_until': 0, 'quota': None}
@@ -538,7 +646,7 @@ class ResearchService:
         names = list(self._providers())
         # The background operation can renew an expired proof safely using a
         # non-search account endpoint. Do not block it at the UI start gate.
-        if (include_cooldown or operation == 'market') and 'tavily' not in names and (
+        if include_cooldown and 'tavily' not in names and (
                 self.store.get_setting('search.tavily_enabled', True)
                 and self._can_refresh_access('tavily', self.secrets.get('tavily_key'))):
             names.append('tavily')
@@ -550,27 +658,32 @@ class ResearchService:
         return names if include_cooldown else [n for n in names if self.provider_status(n).get('retry_until', 0) <= time.time()]
 
     def _can_refresh_access(self, name, key):
-        """Recognize a previously verified key without granting search access."""
-        if not isinstance(key, str) or not key:
+        """Schedule read-only account verification without granting search access."""
+        if name != 'tavily' or not isinstance(key, str) or not key:
             return False
         fingerprint = credential_hash(key)
         proof = self.store.get_setting(f'search.{name}_free_access', {})
-        if (isinstance(proof, dict) and proof.get('allowed') is True
-                and proof.get('provider') == name and proof.get('key_hash') == fingerprint):
+        if (not isinstance(proof, dict) or proof.get('key_hash') != fingerprint
+                or proof.get('generation', '') != self._tavily_generation()):
+            proof = {}
+        elif proof.get('provider') == name and proof.get('allowed') is True and proof.get('remaining'):
             return True
         status = self.store.get_setting(f'search.{name}_status', {})
-        if name == 'tavily' and not status.get('checked_at') and not proof:
+        if proof and not proof.get('verification_failed') and isinstance(proof.get('checked_at'), (int, float)):
+            return time.time() >= min(proof['checked_at'] + PROOF_TTL,
+                                      proof.get('recheck_after', math.inf))
+        if status.get('key_hash') != fingerprint or not status.get('checked_at'):
             return True
-        if status.get('key_hash') != fingerprint or status.get('access_verification') is not True:
-            return False
+        if status.get('access_verification') is not True:
+            return True
         if 'retry_access' in status:
             return status['retry_access'] is True
         # Older releases saved the failure and cooldown without recording
         # whether the account check could be repeated.
-        return name == 'tavily' and (status.get('status') == RateLimitError.status or status.get('message') in (
+        return status.get('status') == RateLimitError.status or status.get('message') in (
             'Сервер временно недоступен. Найденное сохранено; используем другие источники.',
             'Источник временно недоступен или не прошёл проверку TLS.',
-        ))
+        )
 
     def search_mode(self, *, keys=None):
         if keys is None:
@@ -592,8 +705,6 @@ class ResearchService:
         access_key = getattr(provider, 'key', '') if name in KEYED_PROVIDERS else ''
         credential = credential_hash(access_key if isinstance(access_key, str) else '')
         company_scope = getattr(self, '_company_scope', None)
-        if name == 'ted':
-            topic = 'supplies:' + topic
         key = _key('company-search:v4:', [name, topic, country, company_scope, limit, credential, channel]) if company_scope else (
             _key('search:v4:' if name == 'gdelt' else 'search:v1:', [name, topic, scope, limit, credential]))
         cached = None
@@ -623,7 +734,7 @@ class ResearchService:
                                 state['status'], state['retry_until'] - time.time())
         if name in ADAPTERS and ADAPTERS[name].keyed and isinstance(access_key, str) and access_key:
             access = self._verify_access(name, access_key)
-            if not access['allowed']:
+            if not access['allowed'] or access['remaining'] == 0:
                 raise QuotaError(access['reason'])
         start_requests = getattr(self._operation, 'requests', 0)
         self._operation.source_cache = False
@@ -687,28 +798,33 @@ class ResearchService:
             if not self.store.get_setting(f'search.{name}_enabled', default):
                 raise ProviderError('Источник не допущен к текущему режиму исследования.')
             key = self.secrets.get(name + '_key') if spec.keyed else ''
-            if key:
-                # Active research and startup checks may share a database.
-                # Keep the existing Tavily reservation when the proof is current.
-                access = (self._verify_access(name, key) if name == 'tavily' or staged is None
-                          else verify_free_access(name, key, self._access_request))
-                if staged is not None and name != 'tavily':
-                    staged[f'search.{name}_free_access'] = access
-                if not access['allowed'] and name not in ANONYMOUS_KEYED_PROVIDERS:
+            if name == 'tavily':
+                if not key:
+                    raise MissingKeyError('Добавьте API-ключ в настройках.')
+                access = self._verify_access(name, key, probe=True)
+                self._check_cancelled()
+                if access['remaining'] == 0:
+                    raise QuotaError(access['reason'])
+                if not access['allowed']:
                     raise ProviderError(access['reason'])
-                if name == 'tavily':
-                    self._check_cancelled()
-                    if key != self.secrets.get('tavily_key') or not free_access_allowed('tavily', key, access):
-                        raise QuotaError('Подтверждённая бесплатная квота Tavily недоступна.')
-                    try:
-                        results = TavilyProvider(key, self._json).search('рынок кофе Россия', 'Россия', limit=1)
-                    except ProviderError as exc:
-                        self._record_status(name, exc, access_key=key)
+                self._record_status(name, access_key=key)
+                message = 'Соединение проверено. Доступна бесплатная квота Tavily.'
+                return {'message': message, 'settings': staged} if staged is not None else message
+            access = None
+            if key:
+                try:
+                    access = verify_free_access(name, key, self._access_request)
+                except ProviderError:
+                    if name not in ANONYMOUS_KEYED_PROVIDERS:
                         raise
-                    self._check_cancelled()
-                    self._record_status(name, result_count=len(results), access_key=key)
-                    message = f'Соединение проверено. Tavily вернул результатов: {len(results)}.'
-                    return {'message': message, 'settings': staged} if staged is not None else message
+                else:
+                    setting = f'search.{name}_free_access'
+                    if staged is None:
+                        self.store.set_setting(setting, access)
+                    else:
+                        staged[setting] = access
+                    if not access['allowed'] and name not in ANONYMOUS_KEYED_PROVIDERS:
+                        raise ProviderError(access['reason'])
             provider = self._research_providers().get(name)
             if not provider:
                 if name in ('catalog', 'procurement'):
@@ -763,13 +879,8 @@ class ResearchService:
                         continue
                 else:
                     raise ProviderError('Публичные страницы не предоставили пригодных ссылок для исследования.')
-            elif name == 'ted':
-                results = self._search(name, provider, 'Lebensmittel', canonical_countries(('DE',))[0], limit=5, force=True)
             elif name == 'comtrade':
                 results = self._search(name, provider, 'кофе', 'Казахстан', limit=1, force=True)
-            elif name == 'eurostat':
-                country = canonical_countries(('DE',))[0]
-                results, _ = self._eurostat_facts(provider, country)
             else:
                 query = 'кофе' if name in ('overpass', 'wikidata', 'gdelt', 'comtrade') else 'рынок кофе Россия'
                 results = self._search(name, provider, query, 'Россия', limit=1, force=True)
@@ -778,7 +889,7 @@ class ResearchService:
                                 access_key=key if key and not anonymous else None,
                                 search_key='' if anonymous else None)
             suffix = ' Поиск выполнен в открытом режиме без ключа.' if anonymous else ''
-            if anonymous and key:
+            if anonymous and access:
                 suffix += ' ' + access['reason']
             message = f'Соединение проверено. Источник вернул результатов: {len(results)}.{suffix}'
             return {'message': message, 'settings': staged} if staged is not None else message
@@ -811,9 +922,6 @@ class ResearchService:
     def research_market(self, countries, emit=lambda message: None, cancel=None, run_id=None):
         countries = self._countries(countries, preserve_order=True)
         providers = self._research_providers()
-        eurostat_available = any(country in EUROSTAT_SERIES for country in countries)
-        if not eurostat_available:
-            providers.pop('eurostat', None)
         if (not any(name in market_source_names() for name in providers) and run_id is None
                 and not self._saved_run('market', None, countries)):
             raise self.no_sources_error('market')
@@ -842,21 +950,15 @@ class ResearchService:
         if 'comtrade' in eligible and callable(getattr(type(eligible['comtrade']), 'market_search', None)):
             for product in ComtradeProvider.GOODS:
                 tasks.extend(self._trade_tasks(product, countries))
-        if 'eurostat' in eligible:
-            tasks.extend({'phase': 'search', 'provider': 'eurostat', 'query': 'COICOP 2018', 'country': country,
-                          'market': True, 'selected_countries': countries}
-                         for country in countries if country in EUROSTAT_SERIES)
         # Independent source tasks let a newly authorized API join a saved run.
         # Alternate categories/countries rather than exhausting a single country.
         gdelt_topics = set()
-        regional = [country for country in countries if country in DEFAULT_COUNTRIES]
         for category in CATEGORIES:
             for country in countries:
                 for name in eligible:
-                    if name in ('rss', 'procurement', 'comtrade', 'eurostat'):
+                    if name in ('rss', 'procurement', 'comtrade'):
                         continue
-                    scope = (countries if name == 'gdelt' else
-                              regional if country in regional and name in ('tavily', 'firecrawl', 'exa', 'jina') else ())
+                    scope = countries if name in ('gdelt', 'tavily', 'exa', 'firecrawl', 'jina') else ()
                     if scope and country != scope[0]:
                         continue
                     if name == 'gdelt' and isinstance(eligible[name], GDELTProvider):
@@ -864,22 +966,16 @@ class ResearchService:
                         if not topic or topic in gdelt_topics:
                             continue
                         gdelt_topics.add(topic)
-                    geography = ('(' + ' OR '.join('"' + item + '"' for item in canonical_countries(scope)) + ')'
-                                 if len(scope) > 1 else country)
                     # Broad discovery searches a category, not the conjunction
                     # of two unrelated products and several report keywords.
-                    if name == 'exa' and isinstance(eligible[name], ExaProvider):
-                        language = COUNTRY_LANGUAGES[country]
-                        topic = category if language == 'ru' else GDELTProvider.TOPICS.get(category, category)
-                        query = f'{topic} {_MARKET_DEMAND_TERMS.get(language, "продажи объём" if language == "ru" else "sales volume")} {geography}'
-                    elif name == 'gdelt':
+                    language = COUNTRY_LANGUAGES[country]
+                    local_category = local_product_name(category, language)
+                    places = ' OR '.join(f'"{item}"' for item in canonical_countries(scope))
+                    query = f'{category} продажи объём ({places})' if len(scope) > 1 else f'{category} продажи объём {country}'
+                    if len(scope) <= 1 and local_category and language in _MARKET_DEMAND_TERMS:
+                        query = f'{local_category} {_MARKET_DEMAND_TERMS[language]} {COUNTRY_NAMES[country][-1]}'
+                    if name == 'gdelt':
                         query = f'{category} спрос новости'
-                    elif country in DEFAULT_COUNTRIES:
-                        query = f'{category} спрос {geography}'
-                    else:
-                        topic = GDELTProvider.TOPICS.get(category, category)
-                        demand = _MARKET_DEMAND_TERMS.get(COUNTRY_LANGUAGES[country], 'sales demand')
-                        query = f'({topic}) {demand} {COUNTRY_NAMES[country][-1]}'
                     tasks.append({'phase': 'search', 'provider': name, 'query': query,
                                   'country': '' if scope else country, 'market': True,
                                   'selected_countries': countries})
@@ -932,9 +1028,6 @@ class ResearchService:
         for country in countries:
             language = COUNTRY_LANGUAGES.get(country, 'en')
             localized = local_product_name(kind, language) or product_name
-            if 'ted' in providers and COUNTRY_CODES.get(country) in TEDProvider.COUNTRIES:
-                for term in dict.fromkeys((localized, product_name)):
-                    tasks.append({'phase': 'search', 'provider': 'ted', 'query': term, 'country': country})
             for provider in ('overpass', 'wikidata', 'mediawiki', 'rss', 'catalog', 'procurement'):
                 if provider in providers:
                     if provider in ('catalog', 'procurement'):
@@ -1040,10 +1133,6 @@ class ResearchService:
                     self._enqueue(run_id, {'phase': 'search', 'provider': provider,
                         'query': f'{term} {role} {COUNTRY_NAMES[country][-1]}',
                         'country': country, 'priority': 3})
-            if ('ted' in providers and 'ted' not in blocked
-                    and COUNTRY_CODES.get(country) in TEDProvider.COUNTRIES):
-                self._enqueue(run_id, {'phase': 'search', 'provider': 'ted',
-                    'query': term, 'country': country, 'priority': 3})
         segments = buyer_segments(product, evidence=[row['excerpt'] for row in evidence], technical_only=True)
         if not segments and evidence and route and (ai := self._semantic_service('ai.auto_assess')):
             self._check_cancelled()
@@ -1095,7 +1184,7 @@ class ResearchService:
     def resume_companies(self, run_id, product_id, countries, emit=lambda message: None, cancel=None):
         countries = self._countries(countries)
         run = self.store.one("SELECT * FROM job_runs WHERE id=? AND product_id=? AND (kind='companies' OR kind LIKE 'manual:%') AND status IN ('paused','interrupted','failed','running','complete_partial') AND reason!='user'", (run_id, product_id))
-        if not run or canonical_countries(json.loads(run['countries'])) != countries:
+        if not run or saved_research_countries(run['countries']) != countries:
             raise ValueError('Сохранённое исследование не найдено или уже завершено.')
         providers = self._research_providers() if run['kind'] == 'companies' else self._providers()
         product = self.store.one('SELECT name FROM products WHERE id=?', (product_id,))
@@ -1117,15 +1206,30 @@ class ResearchService:
             discovery_sources.append('rss')
         sources = [name for name in discovery_sources if name in providers and name not in blocked and name not in planned]
         trade_expansion = 'comtrade' in providers and 'comtrade' not in blocked and 'comtrade' not in planned
-        if not sources and not trade_expansion:
+        reserve = self.store.query("""WITH budget(remaining) AS (
+            SELECT ? - COUNT(*) FROM job_queue WHERE run_id=?
+                AND task_key GLOB 'market_reserve:*' AND status='done')
+            SELECT held.id,held.payload,budget.remaining FROM job_queue held CROSS JOIN budget
+            WHERE held.run_id=? AND held.status='reserve' AND budget.remaining>0
+                AND NOT EXISTS(SELECT 1 FROM job_queue page WHERE page.run_id=held.run_id
+                    AND page.task_key='market_page:' || SUBSTR(held.task_key,LENGTH('market_reserve:')+1))""",
+                                   (min(MARKET_RESERVE_LIMIT, 2 * len(countries)), run_id, run_id))
+        if not sources and not trade_expansion and not reserve:
             return False
         earliest = (datetime.now(timezone.utc) - timedelta(days=MARKET_ACTIVITY_DAYS)).date()
-        rows = self.store.query("""SELECT p.name, o.country, COUNT(DISTINCT o.event_key) AS count
+        stored_rows = self.store.query("""SELECT p.name, o.country, COUNT(DISTINCT o.event_key) AS count
             FROM market_observations o JOIN products p ON p.id=o.product_id
             WHERE o.country IN (""" + ','.join('?' for _ in countries) + """) AND
             o.metric NOT IN ('demand_decline','imports') AND
             (o.published_at>=? OR (o.published_at='' AND o.period>=?))
             GROUP BY p.id,o.country""", (*countries, earliest.isoformat(), str(earliest.year)))
+        rows = []
+        for row in stored_rows:
+            try:
+                validate_product_name(row['name'])
+            except ValueError:
+                continue
+            rows.append(row)
         represented = {country: set() for country in countries}
         ranking = market_ranking(self.store, countries, limit=max(10, len(rows)), assessment=False)
         for row in ranking['rows']:
@@ -1134,6 +1238,8 @@ class ResearchService:
                     represented[market['country']].add(product)
         deficient = [country for country in sorted(countries, key=lambda item: len(represented[item]))
                      if len(represented[country]) < 10]
+        if reserve and deficient and self._admit_market_reserve(run_id, deficient, reserve):
+            return True
         added = False
         if trade_expansion:
             # Imports are auxiliary evidence for already identified goods, not
@@ -1149,6 +1255,18 @@ class ResearchService:
                 self._enqueue(run_id, self._market_feed_task(url, input_kind, country, countries, prefix))
                 added = True
         by_region = {country: [] for country in deficient}
+        candidates = defaultdict(list)
+        for row in (*ranking['unscored_groups'], *ranking['rows']):
+            for market in row['index_inputs']:
+                country = market['country']
+                if country in by_region and market['index'] is None and not market['contradictory']:
+                    candidates[country].append((market['independent_publishers'],
+                                                len(market['activity_sources']), row['name']))
+        promising = {country: [name for _, _, name in sorted(items, reverse=True)[:2]]
+                     for country, items in candidates.items()}
+        web_sources = [source for source in self._web_route(providers) if source in sources and source not in previous]
+        useful = (getattr(self, '_market_metrics', None) or {}).get('useful', {})
+        preferred = max(web_sources, key=lambda source: (useful.get(source, 0), source in self._responded), default=None)
         for goods in CATEGORIES.values():
             for country, queries in by_region.items():
                 missing = [good for good in goods if good not in represented[country]]
@@ -1156,21 +1274,33 @@ class ResearchService:
         for source in sources:
             if source in ('gdelt', 'rss') or source in previous:
                 continue
+            queries_by_country = {
+                country: ([(tuple(promising[country]), True)] if source == preferred and country in promising else [])
+                         + [(goods, False) for goods in queries]
+                for country, queries in by_region.items()
+            }
             # Combine markets with the same gap when the adapter accepts a
             # broad query. Give all deficient markets a first turn before any
             # of them receives a second category query.
             budget = max(8, len(deficient))
-            for offset in range(max(map(len, by_region.values()), default=0)):
+            for offset in range(max(map(len, queries_by_country.values()), default=0)):
                 grouped = {}
-                for country, queries in by_region.items():
+                for country, queries in queries_by_country.items():
                     if offset < len(queries):
                         scope = country if source in ('serper', 'exa') else ''
                         grouped.setdefault((queries[offset], scope), []).append(country)
-                for (goods, scope), regions in grouped.items():
-                    terms = ' OR '.join('"' + good + '"' for good in goods)
+                for ((goods, verify_signal), scope), regions in grouped.items():
+                    language = COUNTRY_LANGUAGES[regions[0]] if len(regions) == 1 else 'ru'
+                    localized = [local_product_name(good, language) for good in goods]
+                    terms = ' OR '.join(f'"{good}"' for good in (localized if all(localized) else goods))
                     geography = scope or '(' + ' OR '.join('"' + item + '"' for item in regions) + ')'
+                    demand = _MARKET_DEMAND_TERMS.get(language) if all(localized) else None
+                    if demand:
+                        geography = COUNTRY_NAMES[regions[0]][-1]
+                    elif verify_signal:
+                        demand = 'объём продаж или закупок статистика'
                     self._enqueue(run_id, {'phase': 'search', 'provider': source,
-                        'query': f'({terms}) спрос {geography}',
+                        'query': f'({terms}) {demand or "спрос"} {geography}',
                         'country': scope, 'market': True, 'followup': True,
                         'selected_countries': countries})
                     added = True
@@ -1181,13 +1311,24 @@ class ResearchService:
                     break
         # A supported but uncommon product may warrant its own evidence query.
         # One sweep per provider keeps this from becoming recursive discovery.
-        emerging = list(dict.fromkeys(row['name'] for row in rows if normalize_product(row['name']) not in PRODUCTS
+        researched = {name for names in promising.values() for name in names} if preferred else set()
+        emerging = list(dict.fromkeys(row['name'] for row in rows if row['name'] not in researched
+                                      and normalize_product(row['name']) not in PRODUCTS
                                       and row['count'] < 2))
         if 'gdelt' in sources:
-            added |= self._enqueue_gdelt_followups(run_id, countries, emerging[:6])
+            targeted = set()
+            if not preferred:
+                for country, goods in promising.items():
+                    candidate = next((name for name in goods if GDELTProvider.product_topic(name)), '')
+                    if candidate and len(targeted) < 6 and self._enqueue_gdelt_followups(
+                            run_id, countries, [candidate], search_scope=[country]):
+                        targeted.add(candidate)
+                        added = True
+            remaining = [name for name in emerging if name not in targeted]
+            added |= self._enqueue_gdelt_followups(run_id, countries, remaining[:6 - len(targeted)])
             if deficient and 'gdelt' not in previous:
                 gdelt_goods = [good for goods in CATEGORIES.values() for good in goods
-                               if GDELTProvider.product_topic(good)
+                               if good not in targeted and GDELTProvider.product_topic(good)
                                and any(good not in represented[country] for country in deficient)]
                 added |= self._enqueue_gdelt_followups(run_id, countries, gdelt_goods[:6], search_scope=deficient)
         for source in sources:
@@ -1205,6 +1346,31 @@ class ResearchService:
         if sources or trade_expansion:
             self.store.set_setting(marker, planned + sources)
         return added
+
+    def _admit_market_reserve(self, run_id, deficient, reserve):
+        """Use a few weaker hits once regular work offers no ready job."""
+        budget = min(reserve[0]['remaining'], MARKET_PASS_REQUESTS - self._requests, MARKET_SOURCE_WORKERS)
+        if budget <= 0 or (self._market_deadline and time.monotonic() >= self._market_deadline):
+            return False
+        candidates = []
+        for row in reserve:
+            task = json.loads(row['payload'])
+            country = self._market_task_country(task)
+            if not country or country in deficient:
+                priority = task['result']['metadata']['reserve_priority']
+                candidates.append((-priority, not country, row['id'], country, task))
+        selected = {}
+        for _, _, row_id, country, task in sorted(candidates):
+            selected.setdefault(country, (row_id, task))
+        batch = list(selected.values())[:budget]
+        if not batch:
+            return False
+        with self.store.db as db:
+            for row_id, task in batch:
+                self._enqueue(run_id, {**task, 'phase': 'market_page'}, connection=db)
+                db.execute("UPDATE job_queue SET status='done' WHERE id=?", (row_id,))
+        self._market_count('reserve_pages_admitted', len(batch))
+        return True
 
     def _enqueue_gdelt_followups(self, run_id, countries, goods, *, search_scope=None):
         # Use only curated mappings for new products. Reuse earlier tasks for
@@ -1490,6 +1656,20 @@ class ResearchService:
         self._check_cancelled()
         self.store.execute("UPDATE job_queue SET status='running',error='' WHERE id=?", (row['id'],))
         try:
+            scope = getattr(self, '_active_countries', None)
+            requested = [country for country in (payload.get('country'),) if country]
+            requested.extend(payload.get('search_scope') or ())
+            requested.extend(payload.get('selected_countries') or ())
+            requested.extend(payload.get('countries') or ())
+            result = payload.get('result', {})
+            if not market and result.get('country'):
+                requested.append(result['country'])
+            metadata = result.get('metadata', {})
+            requested.extend(metadata.get('selected_countries') or ())
+            if scope and any(not scope.intersection(canonical_countries([country])) for country in requested):
+                self.store.execute("UPDATE job_queue SET status='skipped',error=? WHERE id=?",
+                                   ('Задание находится за пределами выбранных рынков', row['id']))
+                return False
             if ((source and source != 'web' and source not in providers)
                     or (source == 'web' and not self._web_route(providers))
                     or (payload.get('public_page') and not self._public_task_allowed(payload, providers.get(source)))):
@@ -1628,7 +1808,7 @@ class ResearchService:
             if 'index_version' in row:
                 log_market('index', run_id, product_id=row['id'], index=row['demand_percent'],
                            version=row['index_version'], source_ids=row['source_ids'], inputs=row['index_inputs'],
-                           coverage_factor=row.get('coverage_factor'))
+                           country_coverage=row.get('country_coverage'))
         log_market('finish', run_id, groups=len(rows), **details)
         return details
 
@@ -1655,7 +1835,7 @@ class ResearchService:
                          (kind='market' AND status='complete' AND EXISTS(SELECT 1 FROM job_queue q
                              WHERE q.run_id=job_runs.id AND q.status='deferred')))
                     AND reason!='user'""", (run_id, kind, product_id))
-                if not existing or canonical_countries(json.loads(existing['countries'])) != canonical_countries(countries):
+                if not existing or saved_research_countries(existing['countries']) != canonical_countries(countries):
                     raise ValueError('Сохранённое исследование не найдено или уже завершено.')
             else:
                 existing = self._saved_run(kind, product_id, countries)
@@ -1667,11 +1847,11 @@ class ResearchService:
                 with self.store.db as db:
                     run_id = db.execute('INSERT INTO job_runs(kind,product_id,status,countries,created_at,updated_at) VALUES(?,?,?,?,?,?)',
                                         (kind, product_id, 'running', signature, now(), now())).lastrowid
-                    if kind.startswith('manual:'):
-                        for task in tasks:
-                            self._enqueue(run_id, task, connection=db)
+                    for task in tasks:
+                        self._enqueue(run_id, task, connection=db)
             self._active_run_id = run_id
             self._active_kind = kind
+            self._active_countries = set(countries)
             self._company_scope = signature if kind != 'market' else None
             self._market_scope = signature if kind == 'market' else None
             self._market_deadline = started + MARKET_PASS_SECONDS if kind == 'market' else None
@@ -1722,9 +1902,10 @@ class ResearchService:
                                'Исследуем рынок. Ищем востребованные товары.' if kind == 'market' else
                               'Изучаем сайты и собираем контакты.' if any(word in str(message) for word in ('контакт', 'Публикация', 'Проверены ссылки')) else
                               'Ищем компании, которым может подойти товар.')
-            with self.store.db as db:
-                for task in tasks:
-                    self._enqueue(run_id, task, connection=db)
+            if existing:
+                with self.store.db as db:
+                    for task in tasks:
+                        self._enqueue(run_id, task, connection=db)
             if kind == 'market' and not existing:
                 self._recover_market_pages(run_id, signature, providers)
             feed_plan = kind == 'market' and any(task.get('rss_input') for task in tasks)
@@ -1971,7 +2152,8 @@ class ResearchService:
                 if kind == 'market':
                     log_exception('Исследование рынка', exc, run_id=run_id)
                 if kind == 'market' and self._cancel.is_set() and isinstance(exc, sqlite3.Error):
-                    status, reason = 'interrupted', 'user'
+                    status = 'interrupted'
+                    reason = 'interrupted' if getattr(self._cancel, 'shutdown', False) else 'user'
                 else:
                     self.store.execute("UPDATE job_queue SET status='pending' WHERE run_id=? AND status='running'", (run_id,))
                     self.store.execute('INSERT INTO job_diagnostics(run_id,provider,message,created_at) VALUES(?,?,?,?)',
@@ -2026,6 +2208,8 @@ class ResearchService:
                 message += ' Часть источников не ответила. Причины сохранены в диагностике.'
             if status == 'paused':
                 message = f'Исследование продолжится автоматически. Найдено {noun}: {count}.'
+            elif reason == 'user':
+                message = f'Поиск отменён. Найденные результаты сохранены. Найдено {noun}: {count}.'
             if kind == 'companies' and not count and reason in ('sources_unavailable', 'cooldown'):
                 failures = self.store.query("""SELECT DISTINCT message FROM job_diagnostics
                     WHERE run_id=? AND provider='tavily'""", (run_id,))
@@ -2066,6 +2250,7 @@ class ResearchService:
         finally:
             self._active_run_id = None
             self._active_kind = None
+            self._active_countries = None
             self._company_scope = None
             self._market_scope = None
             self._market_deadline = None
@@ -2167,11 +2352,9 @@ class ResearchService:
             result = payload['result']
             metadata = result.get('metadata', {})
             identity = _market_url(metadata.get('source_url') or result['url'])
-            if metadata.get('ted_buyer_identity'):
-                identity = [result['country'], metadata['ted_buyer_identity']]
         if phase == 'discovery':
             identity = [_market_url(payload['url']), payload['country']]
-        if phase == 'market_page':
+        if phase in ('market_page', 'market_reserve'):
             result = payload['result']
             scope = result.get('metadata', {}).get('selected_countries')
             identity = [_market_url(result['url']), sorted(set(scope)) if scope else '']
@@ -2182,7 +2365,8 @@ class ResearchService:
                     (run_id, task_key, json.dumps(payload, ensure_ascii=False)))
             return
         inserted = execute('INSERT OR IGNORE INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,?)',
-                           (run_id, task_key, json.dumps(payload, ensure_ascii=False), 'pending'))
+                           (run_id, task_key, json.dumps(payload, ensure_ascii=False),
+                            'reserve' if phase == 'market_reserve' else 'pending'))
         if phase == 'market_page' and connection is not None and not inserted.rowcount:
             self._market_count('duplicate_publications')
 
@@ -2247,14 +2431,6 @@ class ResearchService:
                     raise ProviderError('Источник отключён в настройках; подключите его для продолжения.')
                 if task.get('rss_input'):
                     return self._market_input(run_id, provider, task, emit)
-                if task['provider'] == 'eurostat':
-                    country = task['country']
-                    facts, cached = self._eurostat_facts(provider, country)
-                    self._record_status('eurostat', result_count=len(facts))
-                    if facts:
-                        self._save_statistical_source(EUROSTAT_SERIES[country], facts, task['selected_countries'], cached,
-                                                      emit, provider='eurostat')
-                    return
                 emit(f'{task["country"]}: запрос к {task["provider"]}…')
                 if task.get('discover') and task['provider'] == 'rss':
                     if 'rss_remaining' not in task:
@@ -2303,18 +2479,24 @@ class ResearchService:
                         validate_url(result.url)
                     except FetchError:
                         continue
-                    if task['provider'] != 'procurement' and not self._market_candidate(result):
-                        self._market_count('search_hits_screened')
-                        continue
                     if task.get('selected_countries'):
                         result.metadata = {**result.metadata, 'selected_countries': task['selected_countries']}
                     if task['country'] in COUNTRIES:
                         result.metadata.setdefault('discovery_region', task['country'])
                     result.metadata.setdefault('provider', task['provider'])
+                    priority = result.metadata.get('reserve_priority', 0)
+                    if task['provider'] != 'procurement' and not self._market_candidate(result):
+                        priority = self._market_reserve_priority(result)
+                        if not priority:
+                            self._market_count('search_hits_screened')
+                            continue
                     if task['provider'] == 'comtrade':
                         self._market_evidence(result, emit)
                     else:
-                        self._enqueue(run_id, {'phase': 'market_page', 'result': result.to_dict()})
+                        if priority:
+                            result.metadata['reserve_priority'] = priority
+                        self._enqueue(run_id, {'phase': 'market_reserve' if priority else 'market_page',
+                                               'result': result.to_dict()})
                 else:
                     if task.get('entity_lookup'):
                         entity = company_identity(task.get('entity_name', ''))
@@ -2323,7 +2505,7 @@ class ResearchService:
                             continue
                         result.metadata['entity_lookup'] = True
                     if not is_marketplace(result.url) and (public_source_host(result.url) or is_directory(result.url) and not result.metadata.get('source_url')
-                            or result.metadata.get('provider') in ('gdelt', 'rss', 'mediawiki', 'catalog', 'procurement', 'ted')):
+                            or result.metadata.get('provider') in ('gdelt', 'rss', 'mediawiki', 'catalog', 'procurement')):
                         self._enqueue(run_id, {'phase': 'discovery', 'url': result.url,
                             'result': result.to_dict(), 'country': task['country'],
                             'query': task.get('product_query', task['query'])})
@@ -2370,9 +2552,6 @@ class ResearchService:
             candidates = result.metadata.get('discovery_urls', []) if result else []
             source_id = None
             text = (result.title + '\n' + result.snippet) if result else ''
-            if result and result.metadata.get('provider') == 'ted':
-                self._handle_ted_buyer(run_id, product_id, task, result, emit)
-                return
             try:
                 page = self._page(task['url'], task['country'])
                 source_id = page['source_id']
@@ -2420,36 +2599,6 @@ class ResearchService:
                             'country': country, 'entity_lookup': True, 'entity_name': name, 'priority': 3})
             emit(f'Проверены ссылки публикации: кандидатов — {inspected}. Официальность и применимость проверяются отдельно.')
 
-    def _handle_ted_buyer(self, run_id, product_id, task, result, emit):
-        country = task['country']
-        buyer = result.metadata.get('buyer_name', '')
-        region = result.metadata.get('buyer_city', '')
-        product = self.store.one('SELECT name FROM products WHERE id=?', (product_id,))
-        if (not buyer or not product or result.country != country or not result.metadata.get('ted_supply_notice')
-                or not re.fullmatch(r'https://ted\.europa\.eu/en/notice/-/detail/\d{1,8}-\d{4}', result.url)
-                or not TEDProvider.notice_cutoff() <= result.published_at <= datetime.now(timezone.utc).date().isoformat()
-                or not TEDProvider.matches_title(task['query'], result.title)):
-            log_market('buyer_notice_rejected', run_id, provider='ted', country=country)
-            return
-        url = result.url
-        for candidate in result.metadata.get('discovery_urls', []):
-            try:
-                candidate = validate_url(candidate)
-            except FetchError:
-                continue
-            if not (is_directory(candidate) or public_source_host(candidate)):
-                url = candidate
-                break
-        notice_text = f'Заказчик: {buyer}. Страна: {country}.\n{result.title}'
-        sid = self.store.put_source(result.url, result.title, notice_text, result.published_at)
-        task['source_id'] = sid
-        self._enqueue(run_id, {'phase': 'company', 'manual': False, 'result': SearchResult(
-            url, buyer, notice_text, country, result.published_at,
-            {'provider': 'ted', 'source_url': result.url, 'entity_id': result.url, 'country_verified': True,
-             'ted_buyer_identity': ' '.join((clean_text(buyer), clean_text(region))).strip(),
-             'ted_region': region, 'ted_title': result.title, 'ted_date': result.published_at}).to_dict()})
-        emit('Объявление TED подтвердило наименование заказчика и предмет закупки.')
-
     def _discover_market_rss(self, provider, task, emit):
         try:
             results = provider.discover(task['country'], limit=None)
@@ -2480,7 +2629,7 @@ class ResearchService:
         as_of = datetime.now(timezone.utc)
         oldest = (as_of - timedelta(days=MARKET_ACTIVITY_DAYS)).date().isoformat()
         regional = re.compile('|'.join(COUNTRY_PATTERNS[country] for country in countries), re.I)
-        shortlisted = {}
+        shortlisted, reserve = {}, {}
         for result in entries:
             self._check_cancelled()
             try:
@@ -2514,14 +2663,24 @@ class ResearchService:
             kinds = market_product_candidates(summary)
             has_quantity = bool(_PUBLICATION_QUANTITY.search(summary))
             local_evidence = local_country and (index_hint or transaction or translated_hint or has_quantity)
-            if not (market_hint and (kinds or scope or local_evidence)):
+            strong = market_hint and (kinds or scope or local_evidence)
+            if not strong and not ((scope or local_country) and (market_hint or kinds)):
                 self._market_count('publication_rejected_low_relevance')
                 continue
             result.url, result.published_at = url, stamp
             result.metadata.update(provider='rss', screened_kinds=kinds, selected_countries=countries)
             weight = (scope, bool(kinds), has_quantity, stamp)
-            shortlisted[url] = (weight, result)
-        return [result for _, result in sorted(shortlisted.values(), key=lambda row: row[0], reverse=True)]
+            if strong:
+                result.metadata.pop('reserve_priority', None)
+                shortlisted[url] = (weight, result)
+            else:
+                result.metadata['reserve_priority'] = 1 + bool(kinds) + bool(market_hint)
+                if url not in reserve or weight > reserve[url][0]:
+                    reserve[url] = (weight, result)
+        strong = sorted(shortlisted.values(), key=lambda row: row[0], reverse=True)
+        held = sorted((value for url, value in reserve.items() if url not in shortlisted),
+                      key=lambda row: row[0], reverse=True)[:2]
+        return [result for _, result in strong + held]
 
     def _sample_market_index(self, entries):
         """Limit large archives while giving different types an initial turn."""
@@ -2529,7 +2688,7 @@ class ResearchService:
         first, later = [], []
         for entry in entries:
             candidates = set(entry.metadata.get('screened_kinds', ()))
-            if candidates - kinds:
+            if not entry.metadata.get('reserve_priority') and candidates - kinds:
                 first.append(entry)
                 kinds.update(candidates)
             else:
@@ -2563,7 +2722,7 @@ class ResearchService:
 
         # The cursor refers to an immutable shortlist. If it expires while a
         # run is paused, starting at zero is safe because page IDs are durable.
-        key = _key('market-feed:v4:', [run_id, url, kind, country])
+        key = _key('market-feed:v5:', [run_id, url, kind, country])
         snapshot = self._cache(key)
         if snapshot is None:
             task.pop('cursor', None)
@@ -2591,7 +2750,8 @@ class ResearchService:
         with self.store.db as db:
             for item in batch:
                 self._check_cancelled()
-                self._enqueue(run_id, {'phase': 'market_page', 'result': item}, connection=db)
+                phase = 'market_reserve' if item['metadata'].get('reserve_priority') else 'market_page'
+                self._enqueue(run_id, {'phase': phase, 'result': item}, connection=db)
         offset += len(batch)
         if offset < len(results):
             task['cursor'] = offset
@@ -2603,7 +2763,7 @@ class ResearchService:
         url = validate_url(url)
         key = _key('document:v2:', url)
         cached = None if self._force_refresh else self._cache(key)
-        if cached is not None:
+        if cached is not None and (not cached.get('error') or cached.get('permanent')):
             self._market_count('document_cache_hits')
             if cached.get('error'):
                 raise FetchError(cached['error'])
@@ -2617,14 +2777,14 @@ class ResearchService:
         try:
             probe_deadline = getattr(self, '_probe_deadline', None)
             if probe_deadline:
-                failure = FetchError('Превышено время проверки источника.')
+                failure = TransientFetchError('Превышено время проверки источника.')
                 raw = _bounded_call(_PROVIDER_HTTP_SLOTS, 'source-probe', lambda: self.fetcher.fetch_document(url),
                                     probe_deadline, self._check_cancelled, failure, failure)
             else:
                 raw = self.fetcher.fetch_document(url)
         except FetchError as exc:
-            if not isinstance(exc, TransientFetchError):
-                self._put_cache(key, {'error': str(exc)}, ttl=1800)
+            if exc.cache_ttl:
+                self._put_cache(key, {'error': str(exc), 'permanent': True}, ttl=exc.cache_ttl)
             raise
         finally:
             self._market_timed('document_download', started)
@@ -2639,6 +2799,8 @@ class ResearchService:
         page_key = _key('company-page:v4:', [url, country, company_scope]) if company_scope else _key('page:v16:', [url, country])
         key = _key(MARKET_PAGE_CACHE, _market_url(url)) if market else page_key
         cached = None if self._force_refresh else self._cache(key)
+        if cached and cached.get('error') and not cached.get('permanent'):
+            cached = None
         if cached is None and market and not self._force_refresh:
             previous = self._cache(page_key) or self._cache(_key('page:v14:', [url, country]))
             if previous and 'market_text' in previous:
@@ -2662,7 +2824,7 @@ class ResearchService:
             try:
                 probe_deadline = getattr(self, '_probe_deadline', None)
                 if probe_deadline:
-                    failure = FetchError('Превышено время проверки источника.')
+                    failure = TransientFetchError('Превышено время проверки источника.')
                     raw = _bounded_call(_BUYER_HTTP_SLOTS, 'public-source-probe', lambda: self.fetcher.fetch(url),
                                         probe_deadline, self._check_cancelled, failure, failure)
                 else:
@@ -2698,8 +2860,8 @@ class ResearchService:
                     page['external_links'] = list(dict.fromkeys(
                         sites + page['external_links']))
         except FetchError as exc:
-            if not isinstance(exc, TransientFetchError):
-                self._put_cache(key, {'error': str(exc)}, ttl=3600)
+            if exc.cache_ttl:
+                self._put_cache(key, {'error': str(exc), 'permanent': True}, ttl=exc.cache_ttl)
             raise
         self._put_cache(key, page, ttl=86400)
         if market and url != page['url']:
@@ -2710,7 +2872,10 @@ class ResearchService:
         result = SearchResult(**task['result'])
         task.pop('page_error', None)
         task.pop('retry_on_resume', None)
-        self._market_evidence(result, emit)
+        if result.metadata.get('reserve_priority'):
+            self._market_evidence(result, emit, screened=True)
+        else:
+            self._market_evidence(result, emit)
         if error := result.metadata.pop('market_page_error', ''):
             task['page_error'] = error
             if result.metadata.pop('market_page_transient', False) and not result.metadata.get('market_source_id'):
@@ -2831,16 +2996,16 @@ class ResearchService:
         countries = task['selected_countries']
         if source.country != task['country'] or source.country not in countries:
             raise FetchError('Реестр биржи не соответствует выбранному рынку.')
-        key = _key('exchange-sessions:v1:', [run_id, source.url])
+        key = _key('exchange-sessions:v2:', [run_id, source.url])
         snapshot = self._cache(key)
         if snapshot is None:
             calendar_key = _key('exchange-calendar:v1:', source.url)
             calendar, cached = self._exchange_document(source.sessions_url, calendar_key)
-            sessions = exchange_sessions(calendar, source, datetime.now(timezone.utc).date())
+            sessions = exchange_sessions(calendar, source, exchange_market_date(datetime.now(timezone.utc)))
             if not cached:
                 self._put_cache(calendar_key, calendar, ttl=1800)
             snapshot = {'sessions': [(day.isoformat(), identity) for day, identity in sessions],
-                        'trades': {}, 'live': not cached}
+                        'trades': {}, 'completed': {}, 'live': not cached}
             self._put_cache(key, snapshot, ttl=7 * 86400)
             task.pop('cursor', None)
             task.update(entries_seen=len(sessions), entries_selected=len(sessions))
@@ -2851,35 +3016,38 @@ class ResearchService:
         if offset < len(snapshot['sessions']):
             day, session_id = snapshot['sessions'][offset]
             url = source.reports_url + '?' + urlencode({'per_page': 100, 'page': 1, 'group': session_id, 'locale': 'ru'})
-            session_key = _key('exchange-session:v1:', [url, day])
-            payload, cached = self._exchange_document(url, session_key)
-            session_trades = exchange_trades(payload, source, session_id)
-            if not cached:
-                self._put_cache(session_key, payload, ttl=86400)
-            for identity, (label, amount) in session_trades.items():
-                identity = str(identity)
-                if identity in trades and trades[identity] != [label, amount]:
+            session_key = _key('exchange-session:v2:', [url, day])
+            try:
+                payload, cached = self._exchange_document(url, session_key)
+                session_trades = {str(identity): list(trade) for identity, trade in
+                                  exchange_trades(payload, source, session_id).items()}
+                if any(identity in trades and trades[identity] != trade for identity, trade in session_trades.items()):
                     raise FetchError('В отчёте биржи обнаружены противоречивые записи об одной сделке.')
-                trades[identity] = [label, amount]
-            snapshot['live'] |= not cached
+            except FetchError as exc:
+                self._check_cancelled()
+                if isinstance(exc, TransientFetchError) and not task.get('failures'):
+                    raise
+                log_market('exchange_session_unavailable', run_id, day=day, error=type(exc).__name__)
+            else:
+                if not cached:
+                    self._put_cache(session_key, payload, ttl=86400)
+                snapshot['completed'][str(session_id)] = day
+                trades.update(session_trades)
+                snapshot['live'] |= not cached
+            task.pop('failures', None)
             self._put_cache(key, snapshot, ttl=7 * 86400)
             task['cursor'] = offset + 1
             if task['cursor'] < len(snapshot['sessions']):
                 return True
-        facts = exchange_facts(source, [date.fromisoformat(day) for day, _ in snapshot['sessions']], trades)
+        completed = [date.fromisoformat(day) for day in snapshot['completed'].values()]
+        facts = exchange_facts(source, completed, trades)
         if facts:
             self._save_statistical_source(source, facts, countries, not snapshot['live'], emit)
         else:
             self._source_responded('rss', cached=not snapshot['live'])
-        self._market_count('exchange_sessions', len(snapshot['sessions']))
+        self._market_count('exchange_sessions', len(completed))
         self._market_count('exchange_trades', len(trades))
         return False
-
-    def _eurostat_facts(self, provider, country):
-        self._operation.source_cache = False
-        data = provider.household_expenditure(country)
-        facts = household_expenditure_facts(data, EUROSTAT_SERIES[country], datetime.now(timezone.utc).date())
-        return facts, self._operation.source_cache
 
     def _save_statistical_source(self, table, facts, countries, cached, emit, *, provider='rss'):
         self._source_responded(provider, cached=cached)
@@ -2892,17 +3060,22 @@ class ResearchService:
             'official_statistics': True, 'selected_countries': countries, 'provider': provider,
         }), emit, prepared_facts=facts)
 
-    def _market_evidence(self, result, emit, *, prepared_source=None, prepared_facts=None):
+    def _market_evidence(self, result, emit, *, prepared_source=None, prepared_facts=None, screened=False):
         text = result.title + '. ' + result.snippet
         if prepared_facts is not None:
             text = result.title + '.\n' + result.snippet
         source_id = prepared_source
         url = result.url
         structured_names = []
-        if not self._market_candidate(result):
-            return
         as_of = datetime.now(timezone.utc)
         published_at = normalize_search_date(result.published_at, as_of)
+        if screened:
+            if not market_publication_possible(published_at, as_of):
+                self._market_count('publication_rejected_date')
+                return
+        elif not self._market_candidate(result):
+            return
+        portfolio = getattr(self, '_active_kind', None) == 'market'
         syndicated = result.metadata.get('syndicated_text') if published_at else None
         if syndicated and not source_id:
             self._market_count('syndicated_pages')
@@ -2912,13 +3085,17 @@ class ResearchService:
                 page = self._page(result.url, result.country)
                 if result.metadata.get('reference'):
                     self._source_responded('rss', cached=bool(getattr(self._operation, 'source_cache', False)))
-                if not result.title:
-                    result.title = str(page.get('title') or '')
                 published_at = normalize_search_date(page.get('published_at'), as_of) or published_at
                 if not market_publication_possible(published_at, as_of):
                     self._market_count('publication_rejected_date')
                     return
-                text = result.title + '.\n' + (page.get('market_text') or result.snippet)
+                page_text = page.get('market_text')
+                if screened and not page_text:
+                    return
+                page_title = str(page.get('title') or '')
+                if not result.title or (portfolio and page_text and page_title):
+                    result.title = page_title
+                text = result.title + '.\n' + (page_text or result.snippet)
                 structured_names = [record['name'] for record in page.get('products', ())]
                 url = page.get('url', result.url)
                 result.metadata['advertised_feeds'] = page.get('advertised_feeds', [])
@@ -2928,9 +3105,10 @@ class ResearchService:
                 result.metadata['market_page_error'] = str(exc)[:500]
                 result.metadata['market_page_transient'] = isinstance(exc, TransientFetchError)
                 result.metadata['market_page_retry'] = getattr(exc, 'retry_after', 0)
+                if screened:
+                    return
         self._check_cancelled()
         selected = result.metadata.get('selected_countries')
-        portfolio = getattr(self, '_active_kind', None) == 'market'
         key = _key(MARKET_RULES_VERSION + ':', [_market_url(url), text, result.title, published_at,
                    structured_names, result.metadata.get('product'), result.metadata.get('measurements')])
         snapshot = ({'facts': prepared_facts, 'rejected': {}} if prepared_facts is not None
@@ -2985,7 +3163,8 @@ class ResearchService:
                                    (source_id, self._market_scope, row['id'], item['event_key']))
                     if item['metric'] in ('demand_decline', 'imports'):
                         continue
-                    description = measurement_basis(item) if item['measured'] else 'Публичный сигнал: ' + item['excerpt']
+                    description = (measurement_basis({**item, 'name': product, 'text': text}) if item['measured']
+                                   else 'Публичный сигнал: ' + item['excerpt'])
                     db.execute('''INSERT OR IGNORE INTO market_signals
                         (product_id,source_id,country,kind,description,score,created_at) VALUES(?,?,?,?,?,?,?)''',
                         (row['id'], source_id, item['country'], 'measured_' + item['metric'] if item['measured'] else 'indirect_publication',
@@ -3057,6 +3236,24 @@ class ResearchService:
         return bool(result.metadata.get('official_statistics') or result.metadata.get('provider') in ('rss', 'gdelt')
                     or SIGNAL.search(summary) or TRANSACTION.search(summary) or MARKET_HINT.search(summary)
                     or multilingual_market_hint(summary) or product_candidates(summary))
+
+    @staticmethod
+    def _market_reserve_priority(result):
+        if result.metadata.get('provider') != 'exa' or not result.title.strip() or is_directory(result.url):
+            return 0
+        as_of = datetime.now(timezone.utc)
+        stamp = normalize_search_date(result.published_at, as_of)
+        if not market_publication_possible(stamp, as_of):
+            return 0
+        summary = result.title + ' ' + result.snippet
+        if (SIGNAL.search(summary) or TRANSACTION.search(summary) or MARKET_HINT.search(summary)
+                or multilingual_market_hint(summary)):
+            return 3
+        if product_candidates(summary):
+            return 2
+        # A publication hit from a regional market query can have a generic summary.
+        regional_query = result.metadata.get('selected_countries') or result.country
+        return int(bool(regional_query and (stamp or urlsplit(result.url).path.strip('/'))))
 
     def market_ranking(self, countries, limit=10):
         return market_ranking(self.store, countries, limit, assessment=True)
@@ -3348,11 +3545,6 @@ class ResearchService:
     def _company(self, product_id, result, manual, emit, *, preliminary=False, target_company_id=None):
         product = self.store.one('SELECT * FROM products WHERE id=?', (product_id,))
         meta = dict(result.metadata)
-        ted_title = meta.get('ted_title') if meta.get('provider') == 'ted' else ''
-        if ted_title and not (TEDProvider.notice_cutoff() <= meta.get('ted_date', '') <= datetime.now(timezone.utc).date().isoformat()):
-            log_market('buyer_notice_rejected', getattr(self, '_active_run_id', None),
-                       provider='ted', country=result.country, reason='expired')
-            return
         pages, source_ids, contacts = [], [], []
         homepage = None
         errors, rejected_urls = [], set()
@@ -3452,18 +3644,6 @@ class ResearchService:
                 errors.append(str(exc))
         elif not meta.get('source_url'):
             errors.append('Ссылка ведёт на справочник или публикацию; официальный сайт компании не установлен.')
-        if ted_title and pages:
-            words = re.findall(r'[^\W_]{3,}', clean_text(result.title))
-            site_text = clean_text(' '.join(
-                ' '.join(page.get(field, '') or '' for field in ('name', 'title', 'organization_text'))
-                for page in pages))
-            if not words or not all(re.search(r'(?<!\w)' + re.escape(word) + r'(?!\w)', site_text) for word in words):
-                pages.clear()
-                homepage = None
-                log_market('buyer_website_unverified', getattr(self, '_active_run_id', None),
-                           provider='ted', country=result.country)
-        if ted_title and not pages:
-            official_url = ''
         site_name = (homepage or {}).get('name', '')
         name = (result.title if meta.get('source_url') else
                 site_name if site_name and site_name != domain_of(official_url) else next(
@@ -3496,14 +3676,6 @@ class ResearchService:
                               and street in clean_text(page['text']) and re.search(
                                   r'(?<!\w)' + re.escape(number) + r'(?!\w)', clean_text(page['text']))]
         decision = evaluate_fit(product['name'], evidence_pages, meta, result.country)
-        if ted_title and decision['status'] != 'NOT_FIT':
-            profile = decision['profile']
-            profile.update(rule='documented_purchase', relationship='организация публиковала закупку товара',
-                           ted_publication=meta['ted_date'])
-            profile['activities'].append({'code': 'documented_purchase', 'label': 'публичная закупка',
-                'quote': ted_title[:350], 'source_id': meta['structured_source_id'], 'source_url': meta['source_url']})
-            decision = {**decision, 'status': 'FIT', 'potential': False,
-                        'reason': f'Факт: {meta["ted_date"]} заказчик опубликовал объявление «{ted_title[:300]}».'}
         if not manual and getattr(self, '_active_run_id', None) is not None and getattr(self, '_active_kind', None) == 'companies':
             decision = self._finish_potential(decision)
         status, reason = decision['status'], decision['reason']
@@ -3558,7 +3730,7 @@ class ResearchService:
         candidate_domain = domain_of(official_url or result.url) if not is_directory(official_url or result.url) else ''
         branch_name = ''
         address = ''
-        region = meta.get('ted_region', '') if ted_title else ''
+        region = ''
         if meta.get('provider') == 'overpass':
             tags = meta.get('tags', {})
             address = ', '.join(str(tags.get(k, '')) for k in ('addr:city', 'addr:street', 'addr:housenumber') if tags.get(k))
@@ -3570,10 +3742,6 @@ class ResearchService:
                                         address=address, branch_name=branch_name,
                                         source_url=meta.get('source_url', ''), country=profile['country'],
                                         legal_id=legal_id)
-        if ted_title:
-            if not official_url:
-                candidate_domain = ''
-            identity = 'ted-buyer:' + _key('', [country, meta['ted_buyer_identity']])
         self._check_cancelled()
         company_id = target_company_id or self._save_company(name, candidate_domain, official_url, profile['country'], legal_id, manual,
                                         meta.get('source_url', ''), failed_fetch=bool(errors and not pages),
@@ -3640,17 +3808,6 @@ class ResearchService:
             existing = db.execute('SELECT * FROM company_fit WHERE product_id=? AND company_id=?',
                                   (product_id, company_id)).fetchone()
             manual_decision = bool(existing and existing['fit_key'].startswith('manual:'))
-            previous_profile = {}
-            if existing and existing['status'] == 'FIT' and '"ted_publication"' in (existing['activity_profile'] or ''):
-                try:
-                    candidate_profile = json.loads(existing['activity_profile'])
-                    previous_profile = candidate_profile if isinstance(candidate_profile, dict) else {}
-                except ValueError:
-                    pass
-            previous_date = previous_profile.get('ted_publication')
-            keep_purchase = (isinstance(previous_date, str) and status != 'NOT_FIT'
-                             and profile.get('rule') != 'documented_purchase'
-                             and TEDProvider.notice_cutoff() <= previous_date <= datetime.now(timezone.utc).date().isoformat())
             # Reuse a decision only while its evidence is still current.
             stable_ai = (status != 'NOT_FIT' and existing and existing['fit_key'] != fit_key
                          and self._same_ai_evidence(product['name'], existing, pages, meta, country))
@@ -3660,10 +3817,6 @@ class ResearchService:
                     profile = json.loads(existing['activity_profile'] or '{}')
                 else:
                     fit_key = existing['fit_key']
-                source_ids = list(source_ids) + json.loads(existing['source_ids'])
-            elif keep_purchase:
-                status, reason, potential = existing['status'], existing['reason'], existing['potential']
-                fit_key, profile = existing['fit_key'], previous_profile
                 source_ids = list(source_ids) + json.loads(existing['source_ids'])
             elif status != 'NOT_FIT' and existing and (existing['fit_key'] == fit_key or
                     (errors and not rejected_urls and not pages and not profile['activities'] and

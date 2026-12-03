@@ -46,12 +46,9 @@ $manifestJson=ConvertTo-Json -InputObject $manifestFiles -Compress
 $manifestHasher=[Security.Cryptography.SHA256]::Create()
 $manifestHash=([BitConverter]::ToString($manifestHasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($manifestJson)))).Replace('-','').ToLowerInvariant()
 $manifestHasher.Dispose()
-$manifestModule="SOURCE_MANIFEST_SHA256 = '$manifestHash'`nSOURCE_MANIFEST = $manifestJson`n"
+$manifestModule="SOURCE_MANIFEST_SHA256 = '$manifestHash'"
 $manifestModulePath=Join-Path $stageSource '_release_manifest.py'
 Set-Content -LiteralPath $manifestModulePath -Value $manifestModule -Encoding UTF8
-$manifestDirectory=Join-Path $repo 'build\release-manifests'
-New-Item -ItemType Directory -Path $manifestDirectory -Force | Out-Null
-Set-Content -LiteralPath (Join-Path $manifestDirectory ($manifestHash+'.json')) -Value $manifestJson -Encoding UTF8
 Push-Location $stage
 $savedTemp=$env:TEMP
 $savedTmp=$env:TMP

@@ -588,7 +588,7 @@ def test_restore_optout_requires_new_confirmed_consent_for_selected_email(window
     assert 'info@buyer.ru' in window.store.one("SELECT details FROM audit_events WHERE event='mail.opt_out_removed'")['details']
 
 
-def test_manual_usage_reconciliation_requires_confirmation(window, monkeypatch):
+def test_manual_usage_reconciliation_requires_confirmation(window, monkeypatch, qtbot):
     from sales_manager.ai import AIService
     window.ai = AIService(window.store, window.secrets)
     window.store.set_setting('ai.unconfirmed_tokens', 400)
@@ -599,6 +599,7 @@ def test_manual_usage_reconciliation_requires_confirmation(window, monkeypatch):
     assert window.store.get_setting('ai.unconfirmed_tokens') == 400
     monkeypatch.setattr(app.QMessageBox, 'question', lambda *args: app.QMessageBox.StandardButton.Yes)
     window.reconcile_ai_usage()
+    qtbot.waitUntil(lambda: not window.workers)
     assert window.store.get_setting('ai.unconfirmed_tokens') == 0
     assert window.store.one("SELECT input_tokens FROM usage_log WHERE operation='manual_reconciliation'")['input_tokens'] == 70
 
@@ -610,6 +611,8 @@ def test_balance_and_unconfirmed_usage_are_distinct(window):
     assert window.tabs.count() == 3
     # The balance widget lives on the Settings tab, which is hidden by default.
     window.tabs.setCurrentIndex(2)
+    window.giga_key.setText('test-key')
+    assert window.save_settings()
     app.QApplication.processEvents()
     assert window.ai_status.isVisible()
     window.store.set_setting('ai.checked_at', now())
@@ -618,10 +621,9 @@ def test_balance_and_unconfirmed_usage_are_distinct(window):
     window.store.set_setting('ai.unconfirmed_tokens', 400)
     window.update_ai_status()
     status = window.ai_status.text()
-    assert 'Остаток: 12345 токенов' in status
-    assert 'Подтверждённый расход: 0 токенов' in status
-    assert 'Неподтверждённый расход' in status
-    assert '400 токенов' in status
+    assert status == 'Работает'
+    assert '12 345' in window.ai_budget_status.text()
+    assert window.ai_reconcile.isVisible()
 
 
 def test_gmail_default_and_credentials_saved_only_to_secret_store(window):
@@ -692,32 +694,55 @@ def test_manual_offer_draft_without_giga_and_mail_explain_next_step(window, monk
 
 
 def test_each_source_test_calls_selected_provider_outside_ui(window, qtbot, monkeypatch):
+    from sales_manager.research.service import ResearchService
+
+    window.research = ResearchService(window.store, window.secrets)
     calls = []
     gate = threading.Event()
     main_thread = threading.get_ident()
     def test_source(self, name, *, cancel=None):
         calls.append((name, threading.get_ident()))
-        gate.wait(1)
-        return 'GDELT: Работает'
+        gate.wait(3)
+        return {'settings': {f'search.{name}_status': {'status': 'Работает', 'checked_at': now()}}}
     monkeypatch.setattr(app.ResearchService, 'test_provider', test_source, raising=False)
+    monkeypatch.setattr(window.ai, 'test', lambda **_: gate.wait(3) and
+                        {'models': ['GigaChat-2'], 'balance': None, 'checked_at': now()}, raising=False)
+    monkeypatch.setattr(window.mail, 'verify_connection', lambda *_: gate.wait(3) and '', raising=False)
     window.tabs.setCurrentIndex(2)
-    qtbot.mouseClick(window.source_checks['gdelt'], Qt.MouseButton.LeftButton)
-    assert window.search_check_busy
-    assert not window.source_checks['gdelt'].isEnabled()
-    window.tabs.setCurrentIndex(1)
-    assert window.tabs.currentIndex() == 1
-    gate.set()
+    window.giga_key.setText('test-key')
+    window.mail_email.setText('test@gmail.com')
+    window.mail_password.setText('app-password')
+    try:
+        window.source_checks['gdelt'].click()
+        assert not window.source_checks['gdelt'].isEnabled()
+        assert window.source_checks['rss'].isEnabled()
+        window.source_checks['rss'].click()
+        window.ai_test.click()
+        window.mail_test.click()
+        qtbot.waitUntil(lambda: len(calls) == 2)
+        assert window.source_status['rss'].text() == window.source_status['gdelt'].text() == 'Проверяется…'
+        assert window.source_checks['overpass'].isEnabled() and window.tabs.isEnabled()
+        assert not window.ai_test.isEnabled() and not window.mail_test.isEnabled()
+        assert window.busy_overlay.isHidden()
+        window.tabs.setCurrentIndex(1)
+        assert window.tabs.currentIndex() == 1
+    finally:
+        gate.set()
     qtbot.waitUntil(lambda: not window.workers, timeout=3000)
-    assert calls == [('gdelt', calls[0][1])]
-    assert calls[0][1] != main_thread
-    assert window.source_checks['gdelt'].isEnabled()
-    assert 'Работает' in window.action_notice.text()
+    assert {name for name, _ in calls} == {'gdelt', 'rss'}
+    assert all(ident != main_thread for _, ident in calls)
+    assert window.source_checks['gdelt'].isEnabled() and window.source_checks['rss'].isEnabled()
+    assert window.source_status['gdelt'].text() == 'Работает'
+    assert window.ai_status.text() == 'Работает' and window.mail_status.text() == 'Подключено'
+    assert window.ai_test.isEnabled() and window.mail_test.isEnabled()
+    assert not window.action_notice.text()
 
 
 def test_unavailable_keyed_source_does_not_offer_a_checkbox_activation(window):
     window.test_search('tavily')
     assert not window.workers
-    assert 'Введите API-ключ' in window.action_notice.text()
+    assert 'Введите API-ключ' in window.source_status['tavily'].text()
+    assert not window.action_notice.text()
     assert window.source_checks['tavily'].isEnabled()
     assert not hasattr(window, 'free_confirmed')
 
@@ -730,19 +755,20 @@ def test_cancelled_source_check_discards_late_status(window, monkeypatch, qtbot)
         started.set()
         assert release.wait(3)
         assert cancel.is_set()
-        return {'message': 'Поздний ответ', 'settings': {'search.gdelt_status': {'status': 'Работает'}}}
+        return {'settings': {'search.tavily_status': {'status': 'Работает', 'checked_at': now()}}}
 
     monkeypatch.setattr(app.ResearchService, 'test_provider', probe, raising=False)
-    window.test_search('gdelt')
+    window.source_keys['tavily'].setText('first-test-key')
+    window.test_search('tavily')
     qtbot.waitUntil(started.is_set)
-    assert window.source_status['gdelt'].text() == 'Проверяется…'
-    window.busy_overlay.cancel_button.click()
-    assert window.busy_overlay.isHidden() and not window.search_check_busy
-    assert window.source_status['gdelt'].text() == 'Неактивен'
+    assert window.source_status['tavily'].text() == 'Проверяется…'
+    window.source_keys['tavily'].setText('new-test-key')
+    assert window.busy_overlay.isHidden()
     release.set()
     qtbot.waitUntil(lambda: not window.workers)
-    assert not window.store.get_setting('search.gdelt_status')
-    assert 'Поздний ответ' not in window.action_notice.text()
+    assert window.source_checks['tavily'].isEnabled()
+    assert window.source_status['tavily'].text().startswith('Не работает')
+    assert not window.store.get_setting('search.tavily_status')
 
 
 def test_source_list_keeps_unsaved_keys_and_shows_all_checks(window, qtbot):
@@ -928,7 +954,7 @@ def test_connecting_gigachat_fills_only_an_untouched_blank_draft(window, qtbot, 
     reopened.close()
 
 
-def test_budget_details_include_names_reconciliation_and_new_operations(window):
+def test_budget_diagnostics_retain_accounting_outside_connection_card(window):
     from sales_manager.ai import AIService
     window.ai = AIService(window.store, window.secrets)
     for operation, tokens in [('product_names', 12), ('manual_reconciliation', 20), ('new_review', 3)]:
@@ -936,12 +962,13 @@ def test_budget_details_include_names_reconciliation_and_new_operations(window):
             VALUES('gigachat',?,?,0,?)""", (operation, tokens, now()))
     window.store.set_setting('ai.unconfirmed_tokens', 8)
     window.update_ai_budget()
-    lines = window.ai_budget_status.toolTip().splitlines()
-    assert 'Проверка названий товаров · 12 токенов / 1 запросов' in lines
-    assert 'Ручная сверка · 20 токенов' in lines
-    assert 'new_review · 3 токенов / 1 запросов' in lines
-    assert 'Неподтверждённый расход · 8 токенов зарезервировано' in lines
-    assert str(30000 - 12 - 20 - 3 - 8) in window.ai_budget_status.text()
+    operations = window.ai.usage_by_operation()
+    assert operations['product_names']['tokens'] == 12
+    assert operations['manual_reconciliation']['tokens'] == 20
+    assert operations['new_review']['tokens'] == 3
+    assert window.store.get_setting('ai.unconfirmed_tokens') == 8
+    assert window.ai_budget_status.isHidden()
+    assert not window.ai_reconcile.isHidden()
 
 
 def test_manual_contact_is_saved_with_user_provided_source(window, qtbot, monkeypatch):
@@ -1178,8 +1205,8 @@ def test_async_mail_error_is_visible_and_connect_button_becomes_reusable(window,
     assert window.tabs.currentIndex() == 1
     gate.set()
     qtbot.waitUntil(lambda: not window.workers, timeout=3000)
-    assert 'неверный пароль приложения' in window.mail_status.text()
-    assert window.action_notice.text() == window.mail_status.text()
+    assert 'Проверьте пароль приложения' in window.mail_status.text()
+    assert window.action_notice.text() != window.mail_status.text()
     assert window.mail_test.isEnabled()
     assert not window.mail_busy
     assert window.store.one('SELECT * FROM mail_accounts') == previous

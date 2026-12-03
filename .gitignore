@@ -20,7 +20,6 @@ __pycache__/
 .env*
 build/
 /dist/
-TEST_REPORT.md
 *.build/
 *.dist/
 *.onefile-build/

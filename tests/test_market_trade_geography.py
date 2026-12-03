@@ -45,3 +45,32 @@ def test_typed_measurement_requires_country_evidence_in_its_excerpt():
     metadata = {'measurements': [dict(metric='sales', value=500, unit='units', period='2026-11',
                                       country='Россия', excerpt=claim)]}
     assert extract_observations('ноутбук', claim, country='Россия', metadata=metadata) == []
+
+
+@pytest.mark.parametrize('claim', [
+    'In Russia, sales of smartphones rose by 20% in 2025.',
+    'Smartphone sales in Russia grew 20% in 2025.',
+])
+def test_english_sales_change_retains_product_and_market_in_both_word_orders(claim):
+    fact, = [item for item in extract_observations('смартфон', claim) if item['measured']]
+    assert (fact['country'], fact['period'], fact['metric'], fact['value']) == ('Россия', '2025', 'sales_growth', 20)
+    assert not extract_observations('смартфон', 'Smartphone sales in Russia did not grow 20% in 2025.')
+
+
+@pytest.mark.parametrize(('product', 'claim', 'unit', 'expected'), [
+    ('смартфон', 'В России продано смартфонов в 2024 году 100 тыс. штук, в 2025 году — 150 тыс. штук.',
+     'units', {'2024': 100000, '2025': 150000}),
+    ('плитка', 'В Беларуси в 2025 году продажи плитки составили 30 млн BYN, в 2024 году — 25 млн BYN.',
+     'BYN', {'2024': 25000000, '2025': 30000000}),
+    ('мука', 'В Туркменистане в 2026 году закупили муку на общую сумму 51 млн 430 тыс. манатов.',
+     'TMT', {'2026': 51430000}),
+])
+def test_measured_facts_keep_the_amount_in_its_own_reporting_period(product, claim, unit, expected):
+    assert {item['period']: item['value'] for item in extract_observations(product, claim)
+            if item['measured'] and item['unit'] == unit} == expected
+
+
+def test_comparison_does_not_inherit_measurement_across_goods_or_units():
+    text = 'В России продано смартфонов в 2024 году 100 тыс. штук, в 2025 году — 150 тыс. ноутбуков.'
+    facts = extract_observations('смартфон', text)
+    assert [(item['period'], item['value']) for item in facts if item['measured']] == [('2024', 100000)]

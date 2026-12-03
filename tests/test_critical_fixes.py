@@ -1,5 +1,6 @@
 """Regression coverage for the five observed defects; no real keys/network."""
 import json
+import sqlite3
 from unittest.mock import Mock, patch
 
 import httpx
@@ -106,6 +107,42 @@ def test_successful_settings_commit_changes_together(case):
     assert secrets.get('gigachat_key') == 'new'
     assert secrets.get('mail_password') == 'pass'
     assert store.one('SELECT email,connected FROM mail_accounts') == {'email': 'owner@gmail.com', 'connected': 0}
+
+
+def test_settings_writer_holds_sqlite_lock_through_credential_recovery(case, monkeypatch):
+    store, secrets = case
+    original_get = secrets.get
+    original_set = secrets.set
+    competing = sqlite3.connect(store.path, timeout=0)
+    lock_checks = []
+
+    def assert_locked(stage):
+        with pytest.raises(sqlite3.OperationalError, match='locked'):
+            competing.execute('BEGIN IMMEDIATE')
+        lock_checks.append(stage)
+
+    def snapshot(key):
+        assert_locked('snapshot')
+        return original_get(key)
+
+    def update(key, value):
+        if value == 'test-key':
+            assert_locked('recover')
+        original_set(key, value)
+
+    monkeypatch.setattr(secrets, 'get', snapshot)
+    monkeypatch.setattr(secrets, 'set', update)
+    secrets.break_on = 'gigachat_key'
+    try:
+        with pytest.raises(RuntimeError, match='Credential Manager'):
+            apply_settings(store, secrets, {'sender.name': 'Новое'}, {'gigachat_key': 'changed'})
+        with competing:
+            competing.execute('BEGIN IMMEDIATE')
+    finally:
+        competing.close()
+    assert lock_checks == ['snapshot', 'recover']
+    assert original_get('gigachat_key') == 'test-key'
+    assert store.get_setting('sender.name') is None
 
 
 @pytest.mark.parametrize('at', ['ehlo', 'starttls', 'login'])

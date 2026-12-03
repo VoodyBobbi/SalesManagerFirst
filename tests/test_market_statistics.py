@@ -10,40 +10,11 @@ from openpyxl import Workbook
 from sales_manager.research.safe_http import DnsFetchError, FetchError, FetchResult, SafeFetcher
 from sales_manager.research.service import ResearchService
 from sales_manager.research.statistics import (
-    EUROSTAT_SERIES, RETAIL_TABLES, STATISTICS_SOURCES, ContractRegister, ExchangeRegister, RetailIndexReport, PublishedSalesReport,
-    household_expenditure_facts,
+    RETAIL_TABLES, STATISTICS_SOURCES, ContractRegister, ExchangeRegister, RetailIndexReport, PublishedSalesReport,
     _retail_index_rows, exchange_trades, retail_index_snapshot_facts, retail_table_facts, statistics_facts,
     TradeWorkbookRegister, trade_workbook_facts, validate_retail_excerpt,
 )
 from sales_manager.storage import Store
-from sales_manager.research.geography import canonical_countries
-
-
-def test_eurostat_run_scores_only_verified_domestic_goods(tmp_path, monkeypatch):
-    germany = canonical_countries(('DE',))[0]
-    series = EUROSTAT_SERIES[germany]
-    year = str(datetime.now(timezone.utc).year - 1)
-    axes = {'freq': {'A': 0}, 'unit': {'CP_MEUR': 0}, 'coicop18': {'CP011': 0, 'CP012': 1, 'CP053': 2},
-            'geo': {'DE': 0}, 'time': {year: 0}}
-    data = {'class': 'dataset', 'id': list(axes), 'size': [1, 1, 3, 1, 1],
-            'dimension': {axis: {'category': {'index': values}} for axis, values in axes.items()},
-            'value': {'0': 20, '1': 40, '2': 5000}, 'status': {'1': 'p'}}
-    assert 'бытовая техника' not in household_expenditure_facts(data, series, date(int(year) + 1, 12, 1))
-    wrong_market = {**data, 'dimension': {**data['dimension'], 'geo': {'category': {'index': {'FR': 0}}}}}
-    assert not household_expenditure_facts(wrong_market, series, date(int(year) + 1, 12, 1))
-    with closing(Store(tmp_path / 'eurostat.sqlite3')) as store:
-        service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
-        provider = service._providers()['eurostat']
-        monkeypatch.setattr(provider, 'request', lambda method, url, **_: data if url == series.url else {})
-        monkeypatch.setattr(service, '_research_providers', lambda: {'eurostat': provider})
-        result = service.research_market([germany, 'Россия'])
-        assert result['status'] == 'complete' and result['count'] == 2
-        assert result['live_sources'] == ['eurostat']
-        highest, lowest = result['ranking']['rows']
-        assert [highest['name'], lowest['name']] == ['безалкогольный напиток', 'продукт питания']
-        assert highest['country_coverage'] == .5
-        assert highest['measurements'][0]['metric'] == 'household_expenditure'
-        assert 'предварительно' in highest['measurements'][0]['excerpt']
 
 
 def _workbook(year, *, heading='Structure of retail trade turnover, by types of goods',
@@ -154,9 +125,12 @@ def test_statistical_dns_failure_uses_same_publisher_then_current_snapshot(tmp_p
 
 
 def test_exchange_stores_reconciled_domestic_turnover_over_complete_sessions(tmp_path, monkeypatch):
+    from sales_manager.research.statistics import exchange_market_date
+
     source = next(source for source in STATISTICS_SOURCES.values() if isinstance(source, ExchangeRegister))
-    today = datetime.now(timezone.utc).date()
-    sessions = [(today, 80), (today - timedelta(days=2), 70)]
+    today = exchange_market_date(datetime.now(timezone.utc))
+    sessions = [(today, 90), (today - timedelta(days=1), 80),
+                (today - timedelta(days=2), 75), (today - timedelta(days=3), 70)]
     downloads = []
 
     def fetch(url):
@@ -164,6 +138,9 @@ def test_exchange_stores_reconciled_domestic_turnover_over_complete_sessions(tmp
         if url == source.sessions_url:
             return [dict(id=identity, type='trading', title=day.strftime('%d.%m.%Y')) for day, identity in sessions]
         session = int(parse_qs(urlsplit(url).query)['group'][0])
+        assert session != 90
+        if session == 75:
+            return [{'invalid': True}]
         rows = [dict(id=session * 100 + index, subgroup_id=9, group_id=session, type='internal',
                      buyer_country=source.country, seller_country=source.country, currency='TMT',
                      title=title, amount=2, price=total / 2, total=total)
@@ -182,12 +159,12 @@ def test_exchange_stores_reconciled_domestic_turnover_over_complete_sessions(tmp
         task = service._market_feed_task(source.url, 'retail_table', source.country, countries)
         result = service._run('market', None, countries, [task], {'rss': provider}, lambda _message: None, None)
         assert result['count'] == 2
-        assert len(downloads) == 3
+        assert len(downloads) == 4
         rows = store.query('''SELECT p.name,o.value,o.unit,o.period FROM market_observations o
                               JOIN products p ON p.id=o.product_id ORDER BY o.value DESC''')
         assert [(r['name'], r['value'], r['unit'], r['period']) for r in rows] == [
-            ('полипропилен', 150, 'TMT', f'{sessions[1][0]}/{today}'),
-            ('габардин', 40, 'TMT', f'{sessions[1][0]}/{today}'),
+            ('полипропилен', 150, 'TMT', f'{sessions[-1][0]}/{sessions[1][0]}'),
+            ('габардин', 40, 'TMT', f'{sessions[-1][0]}/{sessions[1][0]}'),
         ]
         payload = fetch(downloads[-1])
         payload[0]['tradings'].pop()

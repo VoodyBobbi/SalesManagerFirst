@@ -3,6 +3,7 @@ $ErrorActionPreference='Stop'
 $repo=Split-Path -Parent $PSScriptRoot
 if(-not $Exe){$Exe=Join-Path $repo 'dist\SalesManagerFirst.exe'}
 if(-not (Test-Path -LiteralPath $Exe)){throw 'EXE not found. Run build.ps1 first.'}
+$Exe=(Resolve-Path -LiteralPath $Exe).Path
 $versionText=Get-Content -LiteralPath (Join-Path $repo 'sales_manager\__init__.py') -Raw -Encoding UTF8
 if($versionText -notmatch "__version__\s*=\s*'([^']+)'"){throw 'Application version missing.'}
 $expectedVersion=$Matches[1]
@@ -30,9 +31,6 @@ $verificationId=[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[Guid]::NewGu
 $results=Join-Path $repo ('build\smoke-exe\'+$verificationId)
 $portable=Join-Path $results 'standalone'
 New-Item -ItemType Directory -Path $portable -Force | Out-Null
-$copy=Join-Path $portable 'SalesManagerFirst.exe'
-Copy-Item -LiteralPath $Exe -Destination $copy
-New-Item -ItemType Directory -Path $results -Force | Out-Null
 $savedPath=$env:PATH
 $savedPythonPath=$env:PYTHONPATH
 $savedPythonHome=$env:PYTHONHOME
@@ -52,7 +50,7 @@ try {
     $env:QT_QPA_PLATFORM='offscreen'
     $env:QT_QPA_FONTDIR=Join-Path $env:WINDIR 'Fonts'
     foreach($launch in 1..2){
-        $process=Start-Process -FilePath $copy -ArgumentList ('--smoke-test "'+$results+'"') -WorkingDirectory $portable -WindowStyle Hidden -PassThru
+        $process=Start-Process -FilePath $Exe -ArgumentList ('--smoke-test "'+$results+'"') -WorkingDirectory $portable -WindowStyle Hidden -PassThru
         if(-not $process.WaitForExit(30000)){throw 'EXE did not finish diagnostics within 30 seconds.'}
         $process.WaitForExit()
         if($process.ExitCode -ne 0){throw ('EXE diagnostic exit code: '+$process.ExitCode)}

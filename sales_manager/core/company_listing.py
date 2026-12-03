@@ -4,7 +4,6 @@ import re
 from collections import defaultdict
 
 from sales_manager.research.normalization import clean_text, company_identity
-from sales_manager.research.providers import TEDProvider
 
 from .contacts import company_emails, is_service_mailbox
 from .diagnostics import log_market
@@ -63,9 +62,7 @@ def visible_companies(store, product_id, include_rejected=False, include_history
       EXISTS(SELECT 1 FROM mail_messages m WHERE m.product_id=f.product_id AND m.company_id=c.id AND m.is_reply=1) AS replied,
       EXISTS(SELECT 1 FROM mail_messages m WHERE m.product_id=f.product_id AND m.company_id=c.id) AS has_history,
       CASE WHEN json_valid(f.activity_profile) AND json_extract(f.activity_profile,'$.location_evidence')='mapped_location'
-           THEN 1 ELSE 0 END AS mapped_location,
-      CASE WHEN json_valid(f.activity_profile) THEN json_extract(f.activity_profile,'$.ted_publication')
-           END AS ted_publication
+           THEN 1 ELSE 0 END AS mapped_location
       FROM companies c JOIN company_fit f ON f.company_id=c.id WHERE f.product_id=? AND
       (f.manual=1 OR (? AND has_history) OR (? AND f.status='NOT_FIT') OR f.status='FIT'
        OR (f.status='INSUFFICIENT_EVIDENCE' AND f.potential=1)
@@ -85,12 +82,8 @@ def visible_companies(store, product_id, include_rejected=False, include_history
                        (product_id, int(include_history), int(include_rejected),
                         scope, run_id, scope, scope, run_id, run_id))
     if ready_only:
-        notice_cutoff = TEDProvider.notice_cutoff()
         def supported(row):
             if row['fit_status'] != 'FIT' or not row['reason']:
-                return False
-            if row['ted_publication'] and row['ted_publication'] < notice_cutoff and not (
-                    row['fit_manual'] or row['offer_id'] or row['has_history']):
                 return False
             return any(store.one("SELECT 1 FROM sources WHERE id=? AND url<>'' AND text<>''", (sid,))
                        for sid in _source_ids(row))

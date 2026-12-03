@@ -93,7 +93,7 @@ def assert_short_summary(result):
 def test_registry_counts_market_capabilities_and_new_adapter_automatically(market_case, monkeypatch):
     store, research = market_case
     assert set(market_source_names()) == {
-        'tavily', 'serper', 'exa', 'firecrawl', 'jina', 'gdelt', 'rss', 'procurement', 'comtrade', 'eurostat'}
+        'tavily', 'serper', 'exa', 'firecrawl', 'jina', 'gdelt', 'rss', 'procurement', 'comtrade'}
 
     class AddedAdapter:
         def __init__(self, request):
@@ -335,7 +335,8 @@ def test_expired_verified_access_can_be_refreshed_before_background_search(marke
     proof.update(checked_at=time.time() - 1000, expires_at=time.time() - 400)
     store.set_setting('search.tavily_free_access', proof)
     assert 'tavily' not in research._providers()
-    assert 'tavily' in research.available_sources('market')
+    assert 'tavily' not in research.available_sources('market')
+    assert 'tavily' in research.configured_sources('market')
     monkeypatch.setattr(research, '_access_request', Mock(return_value=account))
     search = Mock(return_value={'results': []})
     monkeypatch.setattr(research, '_json', search)

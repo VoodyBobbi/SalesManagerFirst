@@ -132,6 +132,40 @@ def test_existing_rss_queue_is_screened_and_resumed(market, monkeypatch):
     assert visited == [url]
 
 
+def test_market_reads_bounded_reserve_after_strong_publications(market, monkeypatch):
+    _, research = market
+    countries = ['Молдова']
+    stamp = now()
+    publisher = 'https://publisher.test'
+    hidden, strong, spare, excess, outdated = [f'{publisher}/{page}' for page in (
+        'hidden', 'strong', 'spare', 'excess', 'outdated')]
+    coffee = f'В Молдове за {stamp[:7]} продажи кофе выросли на 15%.'
+    appliances = f'В Молдове за {stamp[:7]} продажи холодильников выросли на 20%.'
+    hits = [SearchResult(hidden, 'Итоги месяца', 'Вышел новый отчёт.'),
+            SearchResult(strong, 'Рынок холодильников', appliances, published_at=stamp),
+            SearchResult(spare, 'Программа мероприятий'),
+            SearchResult(excess, 'Программа следующей недели'),
+            SearchResult(outdated, 'Итоги месяца', published_at='2020-01-01')]
+    bodies = {hidden: coffee, strong: appliances, spare: 'Объявлена программа праздника.'}
+    visited = []
+
+    def page(url, _country):
+        visited.append(url)
+        return {'url': url, 'title': 'Опубликованные данные', 'market_text': bodies[url], 'published_at': stamp}
+
+    monkeypatch.setattr(research, '_search', lambda *_args, **_kwargs: hits)
+    monkeypatch.setattr(research, '_page', page)
+    monkeypatch.setattr(module, 'CATEGORIES', {})
+    tasks = [{'phase': 'search', 'provider': 'exa', 'query': 'спрос Молдова', 'country': countries[0],
+              'market': True, 'selected_countries': countries}]
+    result = research._run('market', None, countries, tasks, {'exa': object()}, lambda _: None, None)
+
+    assert visited == [strong, hidden, spare]
+    assert {row['name'] for row in result['ranking']['rows']} == {'кофе', 'холодильник'}
+    assert result['diagnostic']['reserve_pages_admitted'] == 2
+    assert result['pending'] == 0
+
+
 def test_market_drain_continues_after_discovery_budget(market, monkeypatch):
     store, research = market
     monkeypatch.setattr(module, 'MARKET_PASS_REQUESTS', 1)
@@ -301,7 +335,9 @@ def test_combined_top_ten_does_not_replace_higher_scores_for_country_coverage(ma
     together = market_module.market_ranking(store, countries, as_of=stamp)['rows']
     assert len(alone) == len(together) == 10
     assert [row['name'] for row in together] == [row['name'] for row in alone]
-    assert all(0 < partial['demand_percent'] < full['demand_percent'] for partial, full in zip(together, alone, strict=True))
+    assert [row['demand_percent'] for row in together] == [row['demand_percent'] for row in alone]
+    assert {row['confidence'] for row in alone} == {'средняя'}
+    assert {row['confidence'] for row in together} == {'ограниченная'}
     assert all(row['country_coverage'] == pytest.approx(1 / 3) for row in together)
     assert {market['country'] for row in together for market in row['index_inputs']} == {countries[0]}
 

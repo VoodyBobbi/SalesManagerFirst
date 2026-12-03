@@ -14,33 +14,61 @@ from functools import lru_cache
 
 from bs4 import NavigableString, Tag
 
+from sales_manager.core.diagnostics import log_market
+
 from .demand_index import INDEX_VERSION, market_index
 from .market_numbers import NUMBER, parse_number
 from .localized_market import localized_claims
 from .geography import COUNTRY_NAMES, COUNTRY_PATTERNS, RESIDENT_NAMES, canonical_countries
-from .normalization import (ALIASES, MARKET_ALIASES, clean_text, is_unnamed_model, market_product_candidates,
-                            market_product_kind, normalize_product, product_candidates, product_phrase)
+from .normalization import (ALIASES, MARKET_ALIASES, branch_identity, clean_text, is_unnamed_model,
+                            market_product_candidates, market_product_kind, normalize_product,
+                            product_candidates, product_phrase, validate_product_name)
 from .extraction import domain_of
 from .statistics import is_statistics_url, validate_retail_excerpt
 
 SENTENCE_BOUNDARY = (r'(?<!тыс\.)(?<!млн\.)(?<!млрд\.)(?<!руб\.)(?<!шт\.)'
                      r'(?<!\bг\.)(?<!\bгг\.)(?<!\bкв\.)(?<=[.!?])\s+|[\r\n]+')
-CLAUSE_BOUNDARY = re.compile(r'[,;]\s*(?=[a-zа-яё])', re.I)
+CLAUSE_BOUNDARY = re.compile(r';\s*|,\s*(?=[^\W\d_])|,\s+(?=\d)')
 
 
 METRICS = {
     'sales': 'Продажи', 'purchases': 'Закупки', 'orders': 'Заказы',
-    'household_expenditure': 'Расходы домохозяйств',
     'searches': 'Поисковые запросы', 'mentions': 'Упоминания', 'imports': 'Импорт',
     'sales_growth': 'Изменение продаж', 'purchases_growth': 'Изменение закупок',
     'orders_growth': 'Изменение заказов', 'searches_growth': 'Изменение поисковых запросов',
 }
-UNITS = {'units': 'шт.', 'RUB': 'руб.', 'USD': 'USD', 'EUR': 'EUR', 'AZN': 'AZN', 'KZT': 'KZT', 'KGS': 'KGS', 'kg': 'кг',
+CURRENCY_PATTERNS = {
+    'RUB': r'\bRUB\b|₽|\bроссийск\w*\s+руб\w*',
+    'BYN': r'\bBYN\b|\bбелорусск\w*\s+руб\w*',
+    'KZT': r'\bKZT\b|₸|\bт[еэ]нге\b|\bтеңге\b',
+    'AMD': r'\bAMD\b|֏|\bдрам(?:а|ов|ами|ах|у)?\b',
+    'AZN': r'\bAZN\b|₼|\bазербайджанск\w*\s+манат\w*',
+    'KGS': r'\bKGS\b|\bсом(?:а|ов|ами|ах|у)?\b',
+    'MDL': r'\bMDL\b|\bмолдавск\w*\s+ле(?:й|[ея]в?)\b',
+    'TJS': r'\bTJS\b|\bсомони\b',
+    'TMT': r'\bTMT\b|\bтуркменск\w*\s+манат\w*',
+    'UZS': r"\bUZS\b|\bсум(?:а|ов|ами|ах|у)?\b|\bso['ʻ’]m\b",
+    'USD': r'\bUSD\b|\$|\bдоллар\w*(?:\s+США\b)?|\b(?:US\s+)?dollars?\b',
+    'EUR': r'\bEUR\b|€|\bевро\b|\beuros?\b',
+}
+LOCAL_CURRENCY_PATTERNS = {
+    'Россия': {'RUB': r'\bруб(?:ль|ля|лей|лями|лях|лю)?\b\.?'},
+    'Беларусь': {'BYN': r'\bруб(?:ль|ля|лей|лями|лях|лю)?\b\.?'},
+    'Азербайджан': {'AZN': r'\bманат(?:а|ов|ами|ах)?\b|\bmanats?\b'},
+    'Туркменистан': {'TMT': r'\bманат(?:а|ов|ами|ах)?\b|\bmanats?\b'},
+    'Молдова': {'MDL': r'\b(?:лей|леев|lei)\b'},
+}
+_CURRENCY = '|'.join((*CURRENCY_PATTERNS.values(), *(pattern for patterns in LOCAL_CURRENCY_PATTERNS.values()
+                                                    for pattern in patterns.values())))
+UNITS = {'units': 'шт.', 'kg': 'кг',
+         **{currency: currency for currency in CURRENCY_PATTERNS}, 'RUB': 'руб.',
          'orders': 'заказов', 'queries': 'запросов', 'mentions': 'упоминаний',
          'contracts': 'контрактов', 'percent': '%'}
-METRIC_UNITS = {'sales': {'units', 'RUB', 'USD', 'EUR'}, 'purchases': {'units', 'RUB', 'USD', 'EUR', 'contracts'},
+METRIC_UNITS = {'sales': {'units', 'kg', *CURRENCY_PATTERNS},
+                'purchases': {'units', 'kg', 'contracts', *CURRENCY_PATTERNS},
                 'orders': {'orders'}, 'searches': {'queries'}, 'mentions': {'mentions'},
-                'imports': {'USD', 'kg', 'units'}}
+                'imports': {'USD', 'kg', 'units'},
+                **{metric: {'percent'} for metric in METRICS if metric.endswith('_growth')}}
 MONTHS = ['январ', 'феврал', 'март', 'апрел', 'ма(?:й|я|е|ю|ем)', 'июн', 'июл',
           'август', 'сентябр', 'октябр', 'ноябр', 'декабр']
 MONTH_WORD = '(?:' + '|'.join(MONTHS) + r')\w*'
@@ -49,6 +77,9 @@ NEGATIVE = re.compile(r'\b(?:сниж\w*|сниз\w*|сократ\w*|сокра�
     r'на\s+\d+(?:[.,]\d+)?\s*%\s+(?:меньше|хуже)|'
     r'(?<!\w)(?:-\d|−\s*\d)|\b(?:fell|declined|decreased|dropped)\b|'
     r'\bне\s+(?:вырос|раст|увелич|подтвержд)|\bнет\s+спрос|\bотсутств\w*\s+спрос', re.I)
+NEGATED_CLAIM = re.compile(r'\bне\s+(?:был[оаи]?\s+)?(?:продан\w*|закуплен\w*|куплен\w*|вырос\w*|увелич\w*)\b|'
+                           r"\b(?:not|never|no longer|didn't|weren't|wasn't)\b|"
+                           r'\bno\s+(?:sales|purchases|demand|growth|orders)\b', re.I)
 FORECAST = re.compile(r'\b(?:прогноз\w*|ожида\w*|может|могут|предполож\w*|гипотез\w*|планиру\w*|вырастет|вырастут|'
     r'увеличится|увеличатся|снизится|снизятся|сократится|сократятся|упад[её]т|упадут|'
     r'будет|будут|будущ\w*|предстоящ\w*|предсказыва\w*|потенциальн\w*|forecast\w*|expected|may(?!\s+20\d{2}\b)|might|could|will)\b', re.I)
@@ -83,12 +114,29 @@ SEPARATE_BASELINE = re.compile(r'[.!?]\s+для\s+сравнения\s*:|'
 HYPOTHETICAL_PURCHASE = re.compile(r'\b(?:вместо\s+того\s+чтобы|в\s+случае\s+(?:покупки|приобретения))\b', re.I)
 MARKET_START = date(2025, 1, 1)
 MARKET_PERIOD_LABEL = f'с {MARKET_START.year} года по настоящее время'
-MARKET_RULES_VERSION = 'market-facts-v22'
+MARKET_RULES_VERSION = 'market-facts-v24'
 MARKET_ACTIVITY_DAYS = 400
 YEAR_RANGE = re.compile(r'\b(20\d{2})\s*(?:[-–—]|\s+(?:до|по)\s+)\s*(20\d{2})\b', re.I)
-SCALE_UNIT = re.compile(r'^\s*(?P<scale>тыс\.?|млн\.?|миллион\w*|млрд\.?|миллиард\w*|thousand\b|million\b|billion\b|tausend\b|millionen?\b|milliarden?\b|mille\b|millions?\b|milliards?\b|mil\b|millones?\b)?\s*'
-    r'(?P<unit>%|процент\w*|штук\w*|шт\.?\b|единиц\w*|units?\b|руб\w*\.?|₽|доллар\w*|USD\b|\$|евро\b|EUR\b|€|заказ\w*|'
-    r'поисков\w*\s+запрос\w*|запрос\w*|упоминан\w*|контракт\w*)?', re.I)
+_TONNE = r'\b(?:тонн(?:[ауые]|ами|ах)?|tonnes?)\b'
+_MASS_UNIT = r'\b(?:кг|kg|килограмм\w*|kilograms?)\b|' + _TONNE
+_SCALE = (r'тысяч\w*|тыс\.?(?!\w)|млн\.?(?!\w)|миллион\w*|млрд\.?(?!\w)|миллиард\w*|'
+          r'thousand\b|million\b|billion\b|tausend\b|millionen?\b|milliarden?\b|mille\b|millions?\b|'
+          r'milliards?\b|mil\b|millones?\b')
+SCALE_UNIT = re.compile(r'^\s*(?P<scale>' + _SCALE + r')?\s*'
+    r'(?P<unit>%|процент\w*|percent\b|штук\w*|шт\b\.?|единиц\w*|units?\b|заказ\w*|orders?\b|'
+    r'поисков\w*\s+запрос\w*|запрос\w*|упоминан\w*|контракт\w*|' + _MASS_UNIT + '|' + _CURRENCY + r')?', re.I)
+
+
+def _currency(raw_unit, country):
+    for code, pattern in CURRENCY_PATTERNS.items():
+        if re.fullmatch(pattern, raw_unit, re.I):
+            return code
+    for code, pattern in LOCAL_CURRENCY_PATTERNS.get(country, LOCAL_CURRENCY_PATTERNS['Россия']).items():
+        if re.fullmatch(pattern, raw_unit, re.I):
+            return code
+    return ''
+
+
 def _scale_multiplier(scale):
     scale = (scale or '').casefold()
     if scale.startswith(('тыс', 'thousand', 'tausend')) or scale in ('mille', 'mil'):
@@ -98,6 +146,55 @@ def _scale_multiplier(scale):
     return 1_000_000 if scale else 1
 
 
+def _amounts(text):
+    """Keep contiguous descending denominations as one amount."""
+    numbers = iter(NUMBER.finditer(text))
+    match = next(numbers, None)
+    while match:
+        start = last = match
+        suffix = SCALE_UNIT.match(text[last.end():])
+        multiplier = _scale_multiplier(suffix['scale'])
+        value = parse_number(match[0], text)
+        if value is not None:
+            value *= multiplier
+        match = next(numbers, None)
+        while (value is not None and match and multiplier > 1 and not suffix['unit']
+               and 0 <= match.start() - last.end() - suffix.end() <= 1
+               and re.fullmatch(r'\d{1,3}', match[0])):
+            following = SCALE_UNIT.match(text[match.end():])
+            smaller = _scale_multiplier(following['scale'])
+            if not (1 < smaller < multiplier or (smaller == 1 and following['unit'])):
+                break
+            value += int(match[0]) * smaller
+            suffix, last, multiplier = following, match, smaller
+            match = next(numbers, None)
+        yield start, last.end(), suffix, value
+
+
+_CURRENCY_PREFIX = re.compile(r'(?:' + _CURRENCY + r')\s*$', re.I)
+
+
+def _amount_unit(product, text, amount, end, suffix, country):
+    raw = (suffix['unit'] or '').casefold()
+    if not raw and (prefix := _CURRENCY_PREFIX.search(text[:amount.start()])):
+        raw = prefix[0].strip()
+    if currency := _currency(raw, country):
+        return currency
+    if re.fullmatch(_MASS_UNIT, raw, re.I):
+        return 'kg'
+    if raw.startswith(('%', 'процент', 'percent')):
+        return 'percent'
+    if 'запрос' in raw:
+        return 'queries'
+    if raw.startswith(('заказ', 'order')):
+        return 'orders'
+    if raw.startswith('упомин'):
+        return 'mentions'
+    if raw.startswith('контракт'):
+        return 'contracts'
+    return 'units' if _counted_quantity(product, text[end:]) else ''
+
+
 # These dimensions and containers cannot be compared as individual goods.
 # Unsupported quantities remain publication signals until a typed metric exists.
 NON_COUNT_UNIT = re.compile(
@@ -105,8 +202,8 @@ NON_COUNT_UNIT = re.compile(
     r'квадратн\w*|кубическ\w*|упаков\w*|пач\w*|пакет\w*|короб\w*|банок|банки|'
     r'бутыл\w*|комплект\w*|набор\w*|kg|кг|г|мг|т|л|мл|м|мм|см|км|m[23²³]?)(?!\w)', re.I)
 METRIC_WORDS = {
-    'sales': re.compile(r'\b(?:продаж\w*|продан\w*|продал\w*|реализован\w*|sales\b|sold\b)', re.I),
-    'purchases': re.compile(r'\b(?:закуп\w*|приобрет[её]н\w*|куплен\w*|купил[аи]?\b|приобр[её]л[аи]?\b|purchases?\b|procurement\b)', re.I),
+    'sales': re.compile(r'\b(?:продаж\w*|продан\w*|продал\w*|реализован\w*|sales\b|sold\b|retail turnover\b)', re.I),
+    'purchases': re.compile(r'\b(?:закуп\w*|приобрет[её]н\w*|куплен\w*|купил[аи]?\b|приобр[её]л[аи]?\b|purchases?\b|purchased\b|bought\b|procurement\b)', re.I),
     'orders': re.compile(r'\b(?:заказ\w*|orders?)\b', re.I),
     'searches': re.compile(r'поисков\w*\s+запрос\w*|частотност\w*|запрос\w*\s+в\s+поиск\w*|\bsearch\s+(?:queries|interest|volume)\b', re.I),
     'mentions': re.compile(r'упоминан\w*', re.I),
@@ -145,7 +242,7 @@ TRADE_VENUE_NAME = re.compile(r'\s+(?:(?:товарн\w*|международн\
 # Conventional names of venues, used only to anchor explicitly domestic deals.
 TRADE_VENUE_ALIASES = {'гтсбт': 'Туркменистан'}
 TRADE_VENUE_ALIAS = re.compile(r'\b(?:' + '|'.join(TRADE_VENUE_ALIASES) + r')\b', re.I)
-DOMESTIC_TRADE = re.compile(r'\bна\s+внутренн\w*\s+рын(?:ок|к\w*)\b|'
+DOMESTIC_TRADE = re.compile(r'\b(?:на|для)\s+внутренн\w*\s+рын(?:ок|к\w*)\b|'
                             r'\b(?:местн|отечественн)\w*\s+(?:предпринимател|покупател|бизнесмен)\w*|'
                             r'\b(?:domestic|local)\s+(?:market|buyers?|customers?)\b', re.I)
 EXPORT_TRADE = re.compile(r'\b(?:на\s+внешн\w*\s+рын(?:ок|к\w*)|на\s+экспортн\w*\s+услови\w*|за\s+рубеж(?:ом)?|'
@@ -177,6 +274,15 @@ _ENGLISH_MONTHS = ('January', 'February', 'March', 'April', 'May', 'June',
 _ENGLISH_MONTH = {alias.casefold(): index for index, name in enumerate(_ENGLISH_MONTHS, 1)
                   for alias in (name, name[:3])}
 _EXPLICIT_YEAR = re.compile(r'\b(?:в|за|in|for|итогам|период\w*)\s+(20\d{2})\b', re.I)
+_YEAR_CLAUSE = r'(?:в|за|in|for)\s+20\d{2}(?:\s+г(?:од[ауе]?\b|\.))?'
+_YEAR_LEAD = re.compile(r'\s*(?:(?:а|и|and|while)\s+)?' + _YEAR_CLAUSE + r'\s*[—–:-]?\s*', re.I)
+_YEAR_TAIL = re.compile(r'\s*' + _YEAR_CLAUSE + r'\s*[.!]?\s*', re.I)
+_MONEY_TOTAL = re.compile(r'(?:составил\w*|достиг\w*|на\s+(?:общую\s+)?сумм\w*|'
+                          r'об[ъь][её]м\w*[^.!?]{0,90}|'
+                          r'(?:продан\w*|закуплен\w*|куплен\w*)[^.!?]{0,70}\bна|'
+                          r'\b(?:totaled|totalled|amounted to|reached))'
+                          r'(?:\s+' + _YEAR_CLAUSE + r')?\s*$', re.I)
+_REPORTED_INCREASE = re.compile(r'\s*(?:больше|выше)\s*,?\s*(?:чем|по\s+сравнению\s+с)\b', re.I)
 _DAY_RANGE = r'\bс\s+(\d{1,2})\s+(' + MONTH_WORD + r')\s+по\s+(\d{1,2})\s+(' + MONTH_WORD + r')'
 _DATED_RANGE = re.compile(_DAY_RANGE + r'\s+(20\d{2})\b', re.I)
 _YEAR_COMPARISON = re.compile(r'\b(?:по\s+сравнению\s+с|compared\s+(?:to|with))\b', re.I)
@@ -194,6 +300,37 @@ _REPORT_PRODUCT_CHANGE = re.compile(
 _REPORT_PRODUCT_LEAD = re.compile(
     r'\b(?:показал\w*|оказал\w*|продемонстрировал\w*|продажи(?!\s+котор\w*))\s+', re.I)
 _MARKETPLACES = r'(?:wildberries|ozon|uzum(?:\s+market)?|kaspi(?:\.kz)?)'
+_MEASUREMENT_PLATFORM = (
+    r'(?:маркетплейс\w*|marketplaces?|' + _MARKETPLACES +
+    r'|озон\w*|вайлдберриз|яндекс[ .-]маркет|yandex[ .-]market|aliexpress|алиэкспресс)')
+_PLATFORM_SALES = re.compile(
+    r'\b(?:на|через|on|via)\s+(?:площадк\w*\s+|the\s+)?' + _MEASUREMENT_PLATFORM + r'\b', re.I)
+_PLATFORM_REPORT = re.compile(
+    r'\b(?:(?:по\s+)?данн(?:ые|ым)\s+(?:аналитик\w*\s+)?|'
+    r'(?:аналитик\w*|представител\w*|пресс-служб\w*)\s+)' + _MEASUREMENT_PLATFORM + r'\b', re.I)
+_WHOLE_MARKET = re.compile(
+    r'\b(?:весь\s+рынок|всего\s+рынка|по\s+всему\s+рынку|рын(?:ок|к\w*)\s+в\s+целом|'
+    r'все\s+каналы\s+продаж|(?:entire|whole)\s+market|market\s+as\s+a\s+whole)\b', re.I)
+_SELLER = (r'(?:продав(?:ец|ц[аеу])|р[ие]тейлер[аеу]?|магазин[аеу]?|торгов(?:ая|ой|ую)\s+сет[ьи]|'
+           r'компани[яию]|производител[ьяюе]|seller|retailer|manufacturer)')
+_SELLER_SCOPE = re.compile(
+    r'\b' + _SELLER + r'\b[^,.!?;]{0,80}\b(?:продал[аи]?|реализовал[аи]?|отгрузил[аи]?|'
+    r'поставил[аи]?|закупил[аи]?|купил[аи]?|заказал[аи]?|sold|shipped|bought|ordered)\b|'
+    r'\b(?:продаж\w*|заказ\w*|закупк\w*)\s+(?:одн\w*\s+)?' + _SELLER + r'\b|'
+    r'\b(?:в|у|через)\s+(?:магазин[аеу]?|торгов(?:ая|ой|ую)\s+сет[ьи]|продавц[аеу])\b', re.I)
+_SELLER_REPORT = re.compile(
+    r'^\s*' + _SELLER + r'\b[^.!?;]{0,65}\b(?:сообщил\w*|представил\w*|опубликовал\w*|подв[её]л\w*)'
+    r'\s+(?:сво\w*\s+)?(?:результат\w*|итог\w*|отч[её]т\w*)\b'
+    r'(?!\s+(?:исследован\w*|опрос\w*|мониторинг\w*))|'
+    r'^\s*(?:по\s+)?данн(?:ые|ым)\s+(?:продавц[аеу]|торговой\s+сети|р[ие]тейлера)\b', re.I)
+_MODEL_SCOPE = re.compile(
+    r'(?i:\b(?:модел(?:ь|и)|сери[ия]|линейк[аи]|бренд[а]?|марк[аи]|model|brand)\s+)'
+    r'(?:[«"][^»"\n]{1,60}[»"]|[A-ZА-ЯЁ0-9][\w-]*)|'
+    r'(?i:\b(?:iphone\w*|айфон\w*|ipad\w*|айпад\w*|airpods\w*|macbook\w*|макбук\w*|'
+    r'samsung\s+galaxy|xiaomi|redmi|pocophone|apple\s+watch|galaxy\s+(?:tab|watch|buds|book)|'
+    r'(?:смартфон|телефон|ноутбук|телевизор|планшет)\w*\s+(?:samsung|huawei|honor|lenovo|apple))\b)')
+_SINGLE_TRANSACTION = re.compile(r'\b(?:тендер\w*|контракт\w*|аукцион\w*)\b', re.I)
+_PRODUCT_SEGMENT = re.compile(r'\b(?:восстановлен|складн|премиальн)\w*\b', re.I)
 _MARKETPLACE_COMPARISON = re.compile(
     r'\b(?:аналитик\w*|представител\w*|пресс-служб\w*)\s+(?:маркетплейс\w*\s+)?' + _MARKETPLACES +
     r'\b[^.!?]{0,100}\bсравнил\w*\s+продаж\w*[^.!?]{0,100}\b(?:прошлого\s+года|годом\s+ранее)\b', re.I)
@@ -336,7 +473,7 @@ def current_market_fact(text):
     """Reject declines and projected demand, including inside whole words."""
     fact = market_fact_clause(text)
     return bool(fact.strip()) and not (NEGATIVE.search(YEAR_RANGE.sub(' ', fact)) or FORECAST.search(fact)
-                                       or HYPOTHETICAL_PURCHASE.search(fact))
+                                       or NEGATED_CLAIM.search(fact) or HYPOTHETICAL_PURCHASE.search(fact))
 
 
 def _comparison_baseline(text):
@@ -625,6 +762,7 @@ def _counted_quantity(product, tail):
             return True
         if re.match(r'(?:и\s+за|and\s+(?:in|for))\s+20\d{2}\b', remainder, re.I):
             return True
+        remainder = re.sub(r'^(?:товара|товаров)\s+', '', remainder, flags=re.I)
         return _direct_count_subject(product, remainder)
     if NON_COUNT_UNIT.match(remainder):
         # The container can itself be the researched good (e.g. a cardboard box).
@@ -1058,7 +1196,8 @@ def _structured(product, entry, text, published_at):
         return None
     metric, unit, value = entry.get('metric'), entry.get('unit'), entry.get('value')
     period, country = str(entry.get('period', '')).strip(), str(entry.get('country', '')).strip()
-    if metric not in METRICS or unit not in UNITS or not period or not country:
+    if (not isinstance(metric, str) or not isinstance(unit, str)
+            or unit not in METRIC_UNITS.get(metric, ()) or not period or country not in COUNTRY_NAMES):
         return None
     if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
         return None
@@ -1066,33 +1205,20 @@ def _structured(product, entry, text, published_at):
         period = period_from('за ' + period)
         if not period:
             return None
-    if metric.endswith('_growth') != (unit == 'percent'):
-        return None
-    if not metric.endswith('_growth') and unit not in METRIC_UNITS.get(metric, set()):
-        return None
     excerpt = str(entry.get('excerpt') or text).strip()[:1000]
-    if not usable_market_excerpt(excerpt) or not _has_product(product, excerpt):
+    if (not usable_market_excerpt(excerpt) or not _has_product(product, excerpt)
+            or metric != 'imports' and not current_market_fact(excerpt)):
         return None
     # The adapter's typed fields must agree with the preserved source excerpt.
-    numbers, counted_numbers = [], []
-    for match in NUMBER.finditer(excerpt):
-        parsed = parse_number(match[0], excerpt)
+    for match, end, suffix, parsed in _amounts(excerpt):
         if parsed is None:
             continue
-        scale = (SCALE_UNIT.match(excerpt[match.end():]).group('scale') or '').casefold()
-        parsed *= _scale_multiplier(scale)
-        numbers.append(parsed)
-        if _counted_quantity(product, excerpt[match.end():]):
-            counted_numbers.append(parsed)
-    if not any(math.isclose(value, parsed, rel_tol=1e-12, abs_tol=1e-6) for parsed in numbers):
-        return None
-    unit_patterns = {'USD': r'\bUSD\b|\$|доллар', 'EUR': r'\bEUR\b|€|евро', 'RUB': r'руб|₽', 'kg': r'\bкг\b|\bkg\b|килограмм',
-                     'orders': r'заказ', 'queries': r'запрос', 'mentions': r'упомин',
-                     'contracts': r'контракт', 'percent': r'%|процент'}
-    if unit != 'units' and not re.search(unit_patterns[unit], excerpt, re.I):
-        return None
-    if unit == 'units' and not any(math.isclose(value, parsed, rel_tol=1e-12, abs_tol=1e-6)
-                                   for parsed in counted_numbers):
+        if unit == 'kg' and re.fullmatch(_TONNE, suffix['unit'] or '', re.I):
+            parsed *= 1000
+        if math.isclose(value, parsed, rel_tol=1e-12, abs_tol=1e-6) and (
+                unit == _amount_unit(product, excerpt, match, end, suffix, country)):
+            break
+    else:
         return None
     if period != period_from(excerpt) and period not in excerpt:
         return None
@@ -1138,7 +1264,7 @@ def extract_observations(product, text, country='', published_at='', metadata=No
             continue
         current = current_market_fact(sentence)
         declining = (not current and NEGATIVE.search(sentence) and not FORECAST.search(sentence)
-                     and not HYPOTHETICAL_PURCHASE.search(sentence))
+                     and not NEGATED_CLAIM.search(sentence) and not HYPOTHETICAL_PURCHASE.search(sentence))
         if (not usable_market_excerpt(sentence) or _comparison_baseline(sentence)
                 or not (current or declining)):
             if reject is not None:
@@ -1165,89 +1291,84 @@ def extract_observations(product, text, country='', published_at='', metadata=No
         trailing_years = len(years) > 1 and any(
             SCALE_UNIT.match(sentence[amount.end():])['unit']
             for amount in NUMBER.finditer(sentence, 0, years[0].start()))
-        for match in NUMBER.finditer(sentence):
+        for match, end, suffix, value in _amounts(sentence):
             if any(start <= match.start() and match.end() <= end for start, end in date_spans):
                 continue
             if re.fullmatch(r'20\d{2}', match[0]) and (re.match(r'\s*г(?:од|\.)', sentence[match.end():], re.I)
                     or any(year.start(1) == match.start() for year in years)):
                 continue
             local, offset = _number_context(sentence, match)
-            if _comparison_baseline(local) or not _number_belongs(product, sentence, match, offset, len(local)):
+            if _comparison_baseline(local):
                 continue
-            actual_period = _claim_period(local) or period
-            if len(years) > 1:
+            local_period = _claim_period(local)
+            actual_period = local_period or period
+            if len(years) > 1 and (not local_period or sum(
+                    offset <= year.start() < offset + len(local) for year in years) > 1):
                 if trailing_years:
                     year = next((year for year in years if year.start() >= match.end()), None)
                 else:
                     year = next((year for year in reversed(years) if year.end() <= match.start()), None)
                 actual_period = year[1] if year else ''
-            suffix = SCALE_UNIT.match(sentence[match.end():])
-            scale, raw_unit = suffix.group('scale') or '', (suffix.group('unit') or '').casefold()
-            prefix_currency = re.search(r'([$€])\s*$', sentence[:match.start()])
-            if not raw_unit and prefix_currency:
-                raw_unit = prefix_currency[1]
-            value = parse_number(match[0], sentence)
-            if value is None:
+            if value is None or value <= 0:
                 continue
-            value *= _scale_multiplier(scale)
-            if not math.isfinite(value) or value <= 0:
+            local_at = match.start() - offset
+            tail = local[end + suffix.end() - offset:]
+            unit = _amount_unit(product, sentence, match, end, suffix, actual_country)
+            # Unstructured mass can describe a package or batch size. Only a
+            # typed measurement or an explicit localized volume qualifies.
+            if unit == 'kg':
                 continue
-            factor = (not raw_unit and value > 1 and not scale
-                      and re.match(r'\s+раз(?:а)?\b', sentence[match.end():], re.I)
+            prior = sentence_measures[-1] if sentence_measures else None
+            reported_increase = (unit == 'percent' and prior and prior['metric'] in ('sales', 'purchases')
+                                 and re.search(r'[,—–]\s*(?:что\s+)?на\s*$', sentence[:match.start()], re.I)
+                                 and _REPORTED_INCREASE.match(sentence[end + suffix.end():]))
+            inherited = None
+            if not _number_belongs(product, sentence, match, offset, len(local)):
+                # Only a period-only parallel clause may borrow an already
+                # established product, market and metric with the same unit.
+                prefix = _CURRENCY_PREFIX.sub('', local[:local_at])
+                parallel = (_YEAR_LEAD.fullmatch(prefix) and not tail.strip(' .!') or
+                            (not prefix.strip() and _YEAR_TAIL.fullmatch(tail)))
+                single_product = (offset and prior and len(_country_mentions(original_sentence)) <= 1
+                                  and len({name for _, _, name in _sentence_products(sentence[:offset])}) == 1
+                                  and not _sentence_products(local))
+                if single_product and parallel and unit == prior['unit'] and actual_period != prior['period']:
+                    inherited = prior['metric']
+                elif not (single_product and reported_increase):
+                    continue
+            if reported_increase:
+                inherited = prior['metric'] + '_growth'
+                actual_period = prior['period']
+            factor = (not unit and value > 1 and not suffix['scale']
+                      and re.match(r'\s+раз(?:а)?\b', sentence[end:], re.I)
                       and re.search(r'\bв\s*$', sentence[:match.start()], re.I)
                       and GROWTH.search(local))
             if factor:
                 unit, value = 'percent', (value - 1) * 100
-            elif raw_unit.startswith(('%', 'процент')):
-                unit = 'percent'
-            elif raw_unit.startswith(('руб', '₽')):
-                unit = 'RUB'
-            elif raw_unit.startswith(('доллар', 'usd', '$')):
-                unit = 'USD'
-            elif raw_unit.startswith(('евро', 'eur', '€')):
-                unit = 'EUR'
-            elif 'запрос' in raw_unit:
-                unit = 'queries'
-            elif raw_unit.startswith('заказ'):
-                unit = 'orders'
-            elif raw_unit.startswith('упомин'):
-                unit = 'mentions'
-            elif raw_unit.startswith('контракт'):
-                unit = 'contracts'
-            elif raw_unit:
-                unit = 'units'
-                if not _counted_quantity(product, sentence[match.end():]):
-                    continue
-            else:
-                # An explicit counted product, e.g. "продано 500 смартфонов".
-                if not _counted_quantity(product, sentence[match.end():]):
-                    continue
-                unit = 'units'
             metric_context, metric_position = _metric_context(sentence, local, offset, match.start())
-            metric = _metric_for(metric_context, metric_position, unit)
-            if declining and (unit == 'percent' or not re.search(r'\b(?:до|to)\s*$', local[:match.start() - offset], re.I)):
+            metric = inherited or _metric_for(metric_context, metric_position, unit)
+            if declining and (unit == 'percent' or not re.search(r'\b(?:до|to)\s*$', local[:local_at], re.I)):
+                continue
+            if not unit:
                 continue
             if not metric or not actual_period:
                 if reject is not None:
                     reject('period_unproven' if metric else 'metric_unproven')
                 continue
-            if unit in ('RUB', 'USD', 'EUR'):
+            if unit not in METRIC_UNITS.get(metric, ()):
+                continue
+            if unit in CURRENCY_PATTERNS:
                 # Unit prices are not the total value of a market's sales.
-                after_currency = sentence[match.end() + suffix.end():]
-                if re.match(r'\s*(?:за|/|на\s+од\w*)\s*', after_currency, re.I):
+                if re.match(r'\s*(?:за(?!\s+20\d{2}\b)|/|на\s+од\w*|per\b)\s*', tail, re.I):
                     continue
-                before_number = sentence[:match.start()].rstrip('$€ \t')
-                if not re.search(r'(?:составил\w*|достиг\w*|на\s+сумм\w*|'
-                                 r'об[ъь][её]м\w*[^.!?]{0,90}|'
-                                 r'(?:продан\w*|закуплен\w*|куплен\w*)[^.!?]{0,70}\bна)\s*$',
-                                 before_number, re.I):
+                if not inherited and not _MONEY_TOTAL.search(_CURRENCY_PREFIX.sub('', sentence[:match.start()])):
                     continue
             if bundle_budget(sentence, match, unit):
                 continue
             if unit in ('units', 'orders', 'queries', 'mentions', 'contracts') and not value.is_integer():
                 continue
-            if metric.endswith('_growth') and not factor and not _percentage_change(
-                    local, match.start() - offset, sentence[match.end() + suffix.end():], metric_context):
+            if metric.endswith('_growth') and not (factor or inherited) and not _percentage_change(
+                    local, local_at, tail, metric_context):
                 continue
             sentence_measures.append(dict(metric=metric, value=value, unit=unit, period=actual_period,
                 country=actual_country, published_at=published_at, excerpt=sentence[:1000],
@@ -1275,23 +1396,60 @@ def _format_number(value):
     return f'{value:,.6f}'.rstrip('0').rstrip('.').replace(',', ' ').replace('.', ',')
 
 
+def _measurement_scope(item):
+    """Return a known restriction on the reported sample."""
+    excerpt = item.get('excerpt') or ''
+    if _PLATFORM_SALES.search(excerpt):
+        return 'выборка маркетплейса'
+    if _SELLER_SCOPE.search(excerpt):
+        return 'выборка отдельной компании'
+    if _MODEL_SCOPE.search(excerpt):
+        return 'отдельная модель или бренд'
+    if _SINGLE_TRANSACTION.search(excerpt):
+        return 'отдельная закупка или сделка'
+    if _PRODUCT_SEGMENT.search(excerpt):
+        return 'отдельный сегмент'
+    if _WHOLE_MARKET.search(excerpt):
+        return ''
+    if _PLATFORM_REPORT.search(excerpt):
+        return 'выборка маркетплейса'
+    if _SELLER_REPORT.search(excerpt):
+        return 'выборка отдельной компании'
+    reported = item.get('reported_product')
+    if (reported and reported != item['name'] and branch_identity(reported).startswith('branch:')
+            and re.search(r'(?<!\w)' + re.escape(clean_text(reported)) + r'(?!\w)', clean_text(excerpt))):
+        return 'отдельная модель или бренд'
+    source = item.get('text') or ''
+    if excerpt and (position := source.find(excerpt)) > 0:
+        before = source[max(0, position - 300):position].rstrip(' \t')
+        # A separate paragraph can introduce a different report.
+        if not before.endswith(('\r', '\n')):
+            previous = re.split(SENTENCE_BOUNDARY, before.rstrip(' .!?'))[-1]
+            if _WHOLE_MARKET.search(previous):
+                return ''
+            if _PLATFORM_REPORT.search(previous) and _fact_market_country(previous) in ('', item['country']):
+                return 'выборка маркетплейса'
+            if _SELLER_REPORT.search(previous) and _fact_market_country(previous) in ('', item['country']):
+                return 'выборка отдельной компании'
+    return ''
+
+
 def measurement_basis(item):
-    scope = ''
-    if re.search(r'\b(?:аналитик\w*|пресс-служб\w*)\s+' + _MARKETPLACES, item.get('excerpt') or '', re.I):
-        scope = ' · выборка маркетплейса'
-    elif item['unit'] == 'percent':
+    scope = item['scope'] if 'scope' in item else _measurement_scope(item)
+    if not scope and item['unit'] == 'percent':
         for match in NUMBER.finditer(item.get('excerpt') or ''):
             value = parse_number(match[0], item.get('excerpt') or '')
             if value is not None and math.isclose(value, item['value'], rel_tol=1e-12):
                 local, _ = _number_context(item['excerpt'], match)
                 gender = re.search(r'\b(?:женск|мужск)\w*\s+[а-яё ]+', local, re.I)
                 if gender:
-                    scope = ' · ' + gender[0].strip()
+                    scope = gender[0].strip()
                 break
     period = item['period']
     if window := re.fullmatch(r'P(\d{1,3})D/(20\d{2}-\d{2}-\d{2})', period):
         period = f'{window[1]} дн. к {window[2]}'
-    return f"{METRICS.get(item['metric'], item['metric'])}: {_format_number(item['value'])} {UNITS.get(item['unit'], item['unit'])}{scope} · {period} · {item['country']}"
+    measure = f"{METRICS.get(item['metric'], item['metric'])}: {_format_number(item['value'])} {UNITS.get(item['unit'], item['unit'])}"
+    return ' · '.join(part for part in (measure, scope, period, item['country']) if part)
 
 
 DEMAND_METRICS = {'sales', 'purchases', 'orders', 'searches',
@@ -1430,27 +1588,50 @@ def market_assessment_facts(store, countries, *, facts=None, as_of=None):
     groups = list(products.values())
     fields = ('product_id', 'source_id', 'excerpt', 'metric', 'value', 'unit', 'period', 'country', 'published_at',
               'measured', 'url')
-    return [dict({key: row[key] for key in fields}, product=row['name'])
+    return [dict({key: row[key] for key in fields}, product=row['name'],
+                 **({'scope': row['scope']} if row['scope'] else {}))
             for position in range(5) for group in groups if position < len(group)
             for row in [group[position]]]
 
 
 def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
     """One source-of-truth selection for ranking and its source preview."""
+    countries = canonical_countries(countries)
     if not countries:
         return []
     placeholders = ','.join('?' for _ in countries)
-    products = store.query('SELECT id,name FROM products ORDER BY id')
+    product_kinds = {}
+    representative = {}
+
+    def valid_name(saved_id, name, field):
+        try:
+            validate_product_name(name)
+        except ValueError as exc:
+            log_market('saved_product_skipped', None, product_id=saved_id, field=field, reason=str(exc))
+            return False
+        return True
+
+    for row in store.query('SELECT id,name FROM products ORDER BY id'):
+        saved_id, name = row['id'], row['name']
+        if not isinstance(name, str):
+            log_market('saved_product_skipped', None, product_id=saved_id, field='name', reason='invalid_type')
+            continue
+        if not valid_name(saved_id, name, 'name'):
+            continue
+        kind = market_product_kind(name)
+        if not kind or (kind != name and not valid_name(saved_id, kind, 'kind')):
+            continue
+        product_kinds[saved_id] = kind
+        canonical = clean_text(name) == kind
+        if kind not in representative or (canonical and not representative[kind][1]):
+            representative[kind] = (saved_id, canonical, name if canonical else kind)
     params = tuple(countries)
     selected_ids = ''
     if product_id is not None:
-        product = next((row for row in products if row['id'] == product_id), None)
-        if not product:
-            return []
-        kind = market_product_kind(product['name'])
+        kind = product_kinds.get(product_id)
         if not kind:
             return []
-        ids = [row['id'] for row in products if market_product_kind(row['name']) == kind]
+        ids = [saved_id for saved_id, saved_kind in product_kinds.items() if saved_kind == kind]
         selected_ids = ' AND {alias}.product_id IN (' + ','.join('?' for _ in ids) + ')'
         params += tuple(ids)
     scope_clause = ''
@@ -1471,10 +1652,10 @@ def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
              COALESCE(NULLIF(l.published_at,''),NULLIF(s.published_at,''),o.published_at) = '' OR
              LENGTH(COALESCE(NULLIF(l.published_at,''),NULLIF(s.published_at,''),o.published_at)) < 10)
         ORDER BY o.published_at DESC,o.created_at DESC,o.id DESC''',
-                               params + (json.dumps(canonical_countries(countries), ensure_ascii=False),) if scoped else params)
+                               params + (json.dumps(countries, ensure_ascii=False),) if scoped else params)
     output = []
     for item in observations:
-        if not market_product_kind(item['name']):
+        if item['product_id'] not in product_kinds:
             continue
         excerpt = _validated_excerpt(item, as_of, store=store)
         if excerpt:
@@ -1491,7 +1672,7 @@ def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
             WHERE o.product_id=ms.product_id AND (o.source_id=ms.source_id OR l.source_id=ms.source_id))
         ORDER BY ms.created_at DESC,ms.id DESC''', params)
     for source in legacy:
-        if not market_product_kind(source['name']):
+        if source['product_id'] not in product_kinds:
             continue
         text = source['text'] or source['description'] or source['title'] or ''
         for extracted in _parsed_market_text(source['name'], text, source['country'], source['published_at'], source['title']):
@@ -1500,30 +1681,20 @@ def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
                 excerpt = _validated_excerpt(item, as_of, store=store)
                 if excerpt:
                     output.append({**item, 'excerpt': excerpt})
-    # Re-evaluate legacy identities without deleting any source link.
-    for item in output:
-        context = (item['excerpt'] if is_statistics_url(item['url']) else
-                   _event_context(item.get('text') or '', item.get('title') or '', item['excerpt']))
-        item['event_key'] = event_key(market_product_kind(item['name']), item['metric'], item['value'], item['unit'],
-                                      item['period'], item['country'], item['excerpt'], context)
-    # Aggregate old model-specific observations into the product kind without
-    # changing or splitting any existing workspace.
-    product_ids = {}
-    for row in products:
-        kind = market_product_kind(row['name'])
-        if not kind:
-            continue
-        existing = product_ids.get(kind)
-        if existing is None or (clean_text(row['name']) == kind and not existing[1]):
-            product_ids[kind] = (row['id'], clean_text(row['name']) == kind, row['name'])
-    for item in output:
-        kind = market_product_kind(item['name'])
-        selected = product_ids[kind]
-        item['name'] = selected[2] if selected[1] else kind
-        item['product_id'] = selected[0]
+    # Re-evaluate legacy identities and group old model rows without changing saved workspaces.
     unique = {}
     for item in output:
-        unique.setdefault((item['product_id'], item['event_key'], item['url']), item)
+        kind = product_kinds[item['product_id']]
+        context = (item['excerpt'] if is_statistics_url(item['url']) else
+                   _event_context(item.get('text') or '', item.get('title') or '', item['excerpt']))
+        item['event_key'] = event_key(kind, item['metric'], item['value'], item['unit'],
+                                     item['period'], item['country'], item['excerpt'], context)
+        item['reported_product'] = item['name']
+        item['product_id'], _, item['name'] = representative[kind]
+        key = (item['product_id'], item['event_key'], item['url'])
+        if key not in unique:
+            item['scope'] = _measurement_scope(item) if item['measured'] or item['metric'] == 'demand_decline' else ''
+            unique[key] = item
     return list(unique.values())
 
 
@@ -1577,6 +1748,7 @@ def market_evidence(store, product_id, countries, as_of=None, *, review=None, sc
 
 def import_statistics(store, countries):
     """Historical imports are separate statistics, never current demand."""
+    countries = canonical_countries(countries)
     if not countries:
         return []
     placeholders = ','.join('?' for _ in countries)
@@ -1593,6 +1765,7 @@ def import_statistics(store, countries):
 
 def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, scoped=False):
     """Calculate a common 0–100 index from validated observations."""
+    countries = canonical_countries(countries)
     as_of = as_of or datetime.now(timezone.utc)
     facts = _accepted_facts(store, countries, as_of, scoped=True) if scoped else _accepted_facts(store, countries, as_of)
     by_product = defaultdict(list)
@@ -1608,17 +1781,10 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, s
         change = (item['value'] if item['measured'] else -1 if metric == 'demand_decline' else
                   1 if GROWTH.search(item['excerpt']) else None) if (
                       metric.endswith('_growth') or metric in ('public_signal', 'demand_decline')) else None
-        # A tender or a seller's narrow assortment has a different scope from
-        # a market-level sales series. Keep it as activity and exclude its value
-        # from cross-product volume comparisons.
-        limited_scope = bool(re.search(
-            r'\b(?:тендер\w*|контракт\w*|аукцион\w*|на\s+маркетплейс\w*|'
-            r'(?:(?:по\s+)?данн(?:ые|ым)\s+|на\s+|аналитик\w*\s+|пресс-служб\w*\s+)'
-            r'(?:аналитик\w*\s+)?' + _MARKETPLACES + r'|на\s+сумм\w*|'
-            r'(?:восстановлен|складн|премиальн)\w*|(?:серия|модель)\s+[a-z])\b', item['excerpt'], re.I))
-        comparable = bool(item['measured'] and item['period'] and not limited_scope)
+        scope = item['scope']
+        comparable = bool(item['measured'] and item['period'] and not scope)
         normalized = {**item, 'fact_date': fact_date, 'change': change, 'comparable': comparable,
-                      'limited_scope': limited_scope, 'publisher': domain_of(item['url'])}
+                      'scope': scope, 'limited_scope': bool(scope), 'publisher': domain_of(item['url'])}
         indexed_facts.append(normalized)
         by_product[item['product_id']].append(normalized)
     indices = market_index(indexed_facts, countries, as_of.date())
@@ -1641,10 +1807,12 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, s
     for pid in selected:
         evidence = by_product[pid]
         direct = [row for row in evidence if row['metric'] not in ('imports', 'demand_decline')]
-        detail = max(direct, key=lambda row: (row['measured'], row['fact_date'], -row['source_id']))
+        detail = max(direct, key=lambda row: (row['measured'], row['fact_date'],
+                                             not row['limited_scope'], -row['source_id']))
         basis = measurement_basis(detail) if detail['measured'] else _public_basis(detail)
         measures = {row['event_key']: {key: row[key] for key in (
-            'observation_id', 'source_id', 'metric', 'value', 'unit', 'period', 'country', 'excerpt', 'url', 'published_at')}
+            'observation_id', 'source_id', 'metric', 'value', 'unit', 'period', 'country', 'excerpt', 'url',
+            'published_at', 'scope')}
                     for row in direct if row['measured']}
         originals = {}
         for row in direct:
@@ -1655,8 +1823,7 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, s
         rank_reason = (f'Сопоставимые данные — {", ".join(scored_markets)}. Уверенность — {scored["confidence"]}. '
                        'Уровень спроса, динамика и импорт учитываются по сопоставимым данным.')
         if missing:
-            rank_reason += (f' Для {", ".join(missing)} данных для оценки недостаточно. '
-                            f'Коэффициент охвата — {scored["coverage_factor"]:.2f}.')
+            rank_reason += f' Для {", ".join(missing)} данных для оценки недостаточно.'
         row = {'id': pid, 'name': detail['name'], 'basis': basis, 'descriptions': basis, **scored,
                'measured': detail['measured'], 'measurements': list(measures.values()), 'rank_reason': rank_reason,
                'percent_basis': f'Индекс востребованности {scored["demand_percent"]:g}%\n{basis}',
@@ -1668,8 +1835,8 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, s
     caption = ('Индекс востребованности — сравнительная оценка по наблюдаемым рыночным данным. '
                '50% соответствует измеренной нейтральной динамике или середине сопоставимой выборки. '
                'При отсутствии измеримого основания индекс не рассчитывается. '
-               'Индекс учитывает долю рынков с сопоставимыми наблюдениями. '
-               'Уверенность указана отдельно для каждой группы.')
+               'Общий индекс — среднее по рынкам с сопоставимыми данными. '
+               'Охват рынков учитывается в оценке уверенности.')
     ranked_ids = {row['id'] for row in result}
     publication_days = (_stamp(item['published_at'] or '') for item in facts if item['product_id'] in ranked_ids)
     newest = max((stamp.date() for stamp in publication_days if stamp), default=None)

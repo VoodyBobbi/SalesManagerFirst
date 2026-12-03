@@ -62,12 +62,13 @@ def main():
             result = service.resume_market(result['run_id'], args.countries, progress, cancel)
             passes += 1
         ranking = result.pop('ranking', None) or service.market_ranking(args.countries)
-        represented = {item['country'] for row in ranking['rows'] for item in row.get('index_inputs', ())}
+        represented = {item['country'] for row in ranking['rows'] for item in row.get('index_inputs', ())
+                       if item.get('index') is not None}
         result.update(elapsed_seconds=round(time.monotonic() - started, 2),
                       scope='live public sources only', countries=args.countries, diagnostic_timeout=args.timeout,
                       passes=passes, countries_with_ranked_evidence=sorted(represented),
                       positive_control_passed=bool(result['status'] == 'complete' and ranking['rows']
-                          and len(represented) > 1 and len(result.get('live_sources', ())) > 1),
+                          and set(args.countries) <= represented and len(result.get('live_sources', ())) > 1),
                       rows=ranking['rows'], caption=ranking['caption'],
                       pending_sources=store.query("SELECT json_extract(payload,'$.provider') provider,COUNT(*) tasks FROM job_queue WHERE run_id=? AND status!='done' GROUP BY provider", (result['run_id'],)),
                       source_statuses={name: {key: value for key, value in status.items() if key != 'key_hash'}

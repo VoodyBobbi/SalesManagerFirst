@@ -53,15 +53,84 @@ def test_windows_dpapi_fallback_preserves_multiple_keys_and_overrides_a_legacy_v
     file_for_second, _ = keys._local_entry('mail_password')
     original = file_for_first.read_bytes()
     file_for_first.write_bytes(file_for_second.read_bytes())
-    with pytest.raises(RuntimeError, match='Не удалось прочитать'):
-        restarted.get('tavily_key')
-    file_for_first.write_bytes(original)
-    restarted.set('tavily_key', 'rotated-test-key')
+    assert restarted.get('tavily_key') == ''
+    assert 'не расшифрован' in restarted.problem('tavily_key')
+
+    from sales_manager.storage import Store
+    from sales_manager.storage.settings_save import apply_settings
+
+    store = Store(tmp_path / 'settings.sqlite3')
+    damaged = file_for_first.read_bytes()
+    set_secret = restarted.set
+
+    def failed_save(key, value):
+        if key == 'mail_password' and value == 'fail':
+            raise RuntimeError('controlled second write failure')
+        set_secret(key, value)
+
+    monkeypatch.setattr(restarted, 'set', failed_save)
+    with pytest.raises(RuntimeError, match='controlled'):
+        apply_settings(store, restarted, {'sender.name': 'Новая компания'},
+                       {'tavily_key': 'replacement', 'mail_password': 'fail'})
+    assert store.get_setting('sender.name') is None
+    assert file_for_first.read_bytes() == damaged and damaged != original
+    assert restarted.get('tavily_key') == ''
+
+    apply_settings(store, restarted, {'sender.name': 'Новая компания'}, {'tavily_key': 'rotated-test-key'})
+    assert store.get_setting('sender.name') == 'Новая компания'
+    assert not restarted.problem('tavily_key')
     assert keys.get('tavily_key') == 'rotated-test-key'
     restarted.delete('tavily_key')
     assert not keys.get('tavily_key')
     assert not file_for_first.exists()
     assert restarted.get('mail_password') == second
+    store.close()
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows file sharing and DPAPI')
+def test_locked_dpapi_file_allows_startup_and_unrelated_settings(tmp_path, monkeypatch, qtbot):
+    import ctypes
+    from ctypes import wintypes
+    from sales_manager.storage import Secrets, Store
+    from sales_manager.storage.settings_save import apply_settings
+    from sales_manager.ui import app
+
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    keys = Secrets(service='Argon.SalesManagerFirst.Tests.' + uuid.uuid4().hex)
+    key = 'gigachat_key'
+    path, entropy = keys._local_entry(key)
+    from sales_manager.storage.secrets import _protect
+
+    original = _protect(b'isolated-locked-test', entropy)
+    keys._write_local(path, original)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x80, None)
+    assert handle != ctypes.c_void_p(-1).value
+    store = Store(tmp_path / 'settings.sqlite3')
+    try:
+        assert keys.get(key) == ''
+        assert 'недоступен' in keys.problem(key)
+        monkeypatch.setattr(app.Window, 'check_startup_sources', lambda self: None)
+        window = app.Window(store=store, secrets=keys)
+        qtbot.addWidget(window)
+        window.tabs.setCurrentIndex(2)
+        assert window.giga_key.text() == '' and 'недоступен' in window.giga_key.toolTip()
+        window.sender_name.setText('Новая компания')
+        window.save_settings_button.click()
+        assert store.get_setting('sender.name') == 'Новая компания'
+        with pytest.raises(RuntimeError, match='недоступен'):
+            apply_settings(store, keys, {'sender.name': 'Ошибка'}, {key: 'replacement'})
+        assert store.get_setting('sender.name') == 'Новая компания'
+        window.close()
+    finally:
+        kernel.CloseHandle(handle)
+        store.close()
+    assert path.read_bytes() == original
+    assert keys.get(key) == 'isolated-locked-test'
 
 
 def test_legacy_read_failure_does_not_prevent_later_credentials(monkeypatch):

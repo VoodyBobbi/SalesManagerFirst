@@ -1,12 +1,14 @@
 """Reproducible index of observed demand on the selected markets."""
 from collections import defaultdict
-from math import exp, log, isfinite, sqrt
+from math import exp, log, isfinite
 from statistics import median
 
+from .geography import canonical_countries
 
-INDEX_VERSION = 'demand-index-v4'
+
+INDEX_VERSION = 'demand-index-v6'
 WEIGHTS = {'level': .65, 'change': .25, 'trade': .10}
-LEVEL_METRICS = frozenset({'sales', 'purchases', 'orders', 'household_expenditure', 'searches'})
+LEVEL_METRICS = frozenset({'sales', 'purchases', 'orders', 'searches'})
 CHANGE_SCALE = 25
 HALF_LIFE_DAYS = 180
 
@@ -38,7 +40,7 @@ def market_index(facts, countries, as_of):
     strata = defaultdict(lambda: defaultdict(list))
     # Duplicate editions retain their references, but cannot skew a median.
     events = {}
-    selected_countries = set(countries)
+    selected_countries = set(canonical_countries(countries))
     for fact in facts:
         if fact['country'] not in selected_countries:
             continue
@@ -83,7 +85,7 @@ def market_index(facts, countries, as_of):
             else:
                 level.setdefault(comparison['metric'], comparison)
         # Search interest is an indirect measure. Prefer actual transactions.
-        realized = [level[metric] for metric in ('sales', 'purchases', 'orders', 'household_expenditure') if metric in level]
+        realized = [level[metric] for metric in ('sales', 'purchases', 'orders') if metric in level]
         level_inputs = realized or list(level.values())
         level_signal = median(item['signal'] for item in level_inputs) if level_inputs else 0
         changes = [item for item in items if item['change'] is not None and isfinite(item['change'])
@@ -99,7 +101,9 @@ def market_index(facts, countries, as_of):
         for item in changes:
             identity = (item['metric'], item['period'] or item['fact_date'].isoformat(),
                         item['change'], item['measured'])
-            unique_changes.setdefault(identity, item)
+            existing = unique_changes.get(identity)
+            if existing is None or (existing['limited_scope'] and not item['limited_scope']):
+                unique_changes[identity] = item
         changes = list(unique_changes.values())
         signals = []
         for item in changes:
@@ -125,7 +129,8 @@ def market_index(facts, countries, as_of):
             'country': country, 'index': index, 'dimensions': dimensions,
             'level': level_inputs,
             'change': [{'source_id': item['source_id'], 'metric': item['metric'], 'period': item['period'],
-                        'value': item['value'], 'direction': item['change'], 'signal': signal}
+                        'value': item['value'], 'direction': item['change'], 'signal': signal,
+                        'scope': item.get('scope', '')}
                        for item, signal in zip(changes, signals)],
             'trade': trade, 'activity_sources': _evidence_ids(observed),
             'independent_publishers': len({item['publisher'] for item in observed}),
@@ -136,7 +141,7 @@ def market_index(facts, countries, as_of):
     for pid, markets in by_product.items():
         markets.sort(key=lambda item: item['country'])
         contradicts = any(item['contradictory'] for item in markets)
-        covered = len(markets) == len(set(countries))
+        covered = len(markets) == len(selected_countries)
         corroborated = all(item['independent_publishers'] >= 2 and item['measured'] for item in markets)
         confidence = ('высокая' if covered and corroborated and not contradicts
                       and all(item['level'] for item in markets)
@@ -144,12 +149,11 @@ def market_index(facts, countries, as_of):
                       and all(item['measured'] for item in markets) else 'ограниченная')
         quantified = [item['index'] for item in markets if item['index'] is not None]
         coverage = len(quantified) / len(selected_countries)
-        coverage_factor = sqrt(coverage)
-        score = sum(quantified) / len(quantified) * coverage_factor if quantified else None
+        score = sum(quantified) / len(quantified) if quantified else None
         if len(quantified) != len(markets):
             confidence = 'ограниченная'
         results[pid] = {'demand_percent': round(max(0, min(100, score)), 1) if score is not None else None,
                         'confidence': confidence,
                         'index_inputs': markets, 'index_version': INDEX_VERSION,
-                        'country_coverage': coverage, 'coverage_factor': coverage_factor}
+                        'country_coverage': coverage}
     return results

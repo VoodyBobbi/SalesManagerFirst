@@ -31,10 +31,15 @@ WITH protected(id) AS (
           WHERE ref.key='source_id'
     UNION SELECT json_extract(value,'$.source_id') FROM cache
           WHERE key LIKE 'page:%' AND json_valid(value)
-    UNION SELECT json_extract(payload,'$.result.metadata.discovery_source_id') FROM job_queue
-          WHERE json_valid(payload)
-    UNION SELECT json_extract(payload,'$.result.metadata.structured_source_id') FROM job_queue
-          WHERE json_valid(payload)
+    UNION SELECT CAST(ref.atom AS INTEGER) FROM job_queue q JOIN job_runs r ON r.id=q.run_id,
+           json_tree(CASE WHEN json_valid(q.payload) THEN q.payload END) ref
+          WHERE (r.reason!='user' AND (r.status IN ('running','paused','interrupted','failed','complete_partial')
+                 OR q.status IN ('pending','deferred','running'))
+                 OR ref.key IN ('discovery_source_id','structured_source_id'))
+            AND (ref.key IN ('source_id','discovery_source_id','structured_source_id','market_source_id')
+                 OR ((ref.path LIKE '%.source_ids' OR ref.path LIKE '%.previous_source_ids')
+                     AND typeof(ref.key)='integer'))
+            AND (ref.type='integer' OR (ref.type='text' AND ref.atom<>'' AND ref.atom NOT GLOB '*[^0-9]*'))
     UNION SELECT json_extract(details,'$.source_id') FROM audit_events
           WHERE event='contact_retired' AND json_valid(details)
     UNION SELECT CAST(ref.value AS INTEGER) FROM audit_events,
@@ -368,5 +373,6 @@ class Store:
 
     def close(self):
         if hasattr(self._local, 'connection'):
-            self._local.connection.close()
+            connection = self._local.connection
             del self._local.connection
+            connection.close()

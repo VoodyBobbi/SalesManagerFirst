@@ -42,6 +42,64 @@ def test_partial_tavily_account_is_unknown():
     assert fetch_quota('tavily', 'key', request) is None
 
 
+@pytest.mark.parametrize(('outcome', 'remaining'), [
+    ('cancel_before_send', 10), ('connect_failure', 10), ('rate_limit', 10),
+    ('timeout_after_send', 9), ('successful', 9), ('server_exhausted', 0),
+])
+def test_tavily_only_returns_credits_for_known_unbilled_outcomes(tmp_path, monkeypatch, outcome, remaining):
+    import time
+    from sales_manager.research import service as module
+    from sales_manager.research.access import verify_free_access
+    from sales_manager.research.providers import QuotaError, RateLimitError, TavilyProvider, TransientProviderError
+    from sales_manager.storage import Store
+
+    store = Store(tmp_path / 'quota.sqlite3')
+    service = module.ResearchService(store, Mock(get=lambda _name: 'test-key'))
+    account = {'key': {'usage': 0, 'limit': 10}, 'account': {'current_plan': 'Researcher',
+               'plan_usage': 0, 'plan_limit': 1000, 'paygo_usage': 0, 'paygo_limit': 0}}
+    setting = 'search.tavily_free_access'
+    store.set_setting(setting, verify_free_access('tavily', 'test-key', Mock(return_value=account)))
+    provider = TavilyProvider('test-key', service._json)
+
+    error = None
+    if outcome == 'cancel_before_send':
+        error = module.Paused('Отменено')
+        monkeypatch.setattr(service, '_provider_request', Mock(side_effect=error))
+    elif outcome == 'connect_failure':
+        error = TransientProviderError('Не подключено')
+        error.request_not_sent = True
+    elif outcome == 'rate_limit':
+        error = RateLimitError('Слишком много запросов')
+        error.http_status = 429
+    elif outcome == 'timeout_after_send':
+        error = TransientProviderError('Время ожидания истекло')
+    elif outcome == 'server_exhausted':
+        error = QuotaError('Квота исчерпана')
+        error.http_status = 432
+
+    request = Mock(side_effect=error, return_value={'results': []})
+    monkeypatch.setattr(module, 'json_http', request)
+    if error is not None:
+        with pytest.raises(type(error)):
+            provider.search('ноутбуки', 'Россия')
+    else:
+        assert provider.search('ноутбуки', 'Россия') == []
+        assert store.one("SELECT credits FROM usage_log WHERE provider='tavily'")['credits'] == 1
+    proof = store.get_setting(setting)
+    assert proof['remaining'] == remaining
+
+    if outcome == 'timeout_after_send':
+        with pytest.raises(module.ProviderError, match='ещё не подтверждён'):
+            provider.search('ноутбуки', 'Россия')
+        request.assert_called_once()
+        store.set_setting(setting, {**proof, 'recheck_after': time.time() - 1})
+        request.side_effect = None
+        request.return_value = account
+        assert service._verify_access('tavily', 'test-key')['remaining'] == 9
+        assert request.call_args.args == ('GET', 'https://api.tavily.com/usage')
+    store.close()
+
+
 @pytest.mark.parametrize('balance', [None, 0, 980])
 def test_unproven_billing_blocks_source_regardless_of_quota(tmp_path, balance):
     from sales_manager.research.service import ResearchService

@@ -54,6 +54,27 @@ def test_old_model_workspace_remains_and_market_uses_generic_kind(service_for_ma
     assert service.store.one('SELECT name FROM products WHERE id=?', (old['id'],))['name'] == 'iPhone 15'
 
 
+def test_invalid_saved_product_does_not_interrupt_market_ranking(service_for_market):
+    service = service_for_market
+    stamp = datetime.now(timezone.utc).isoformat()
+    for path, goods in [('phones', 'смартфонов'), ('coffee', 'кофе')]:
+        text = f'В России за {stamp[:7]} продажи {goods} выросли на 15%.'
+        service._market_evidence(SearchResult(f'https://example.org/{path}', 'Отчёт', text, 'Россия', stamp,
+            {'official_statistics': True}), lambda _: None)
+    product = service.store.one("SELECT id FROM products WHERE name='смартфон'")
+    assert service.store.one('SELECT id FROM market_observations WHERE product_id=? AND measured=1', (product['id'],))
+    invalid_name = 'iPhone ' + '1' * 170
+    service.store.execute('UPDATE products SET name=? WHERE id=?', (invalid_name, product['id']))
+
+    with patch('sales_manager.research.market.log_market') as diagnostic:
+        result = service.market_ranking(['Россия'])
+
+    assert [row['name'] for row in result['rows']] == ['кофе']
+    diagnostic.assert_called_once_with('saved_product_skipped', None, product_id=product['id'], field='name',
+                                       reason='Введите название товара до 160 символов.')
+    assert service.store.one('SELECT name FROM products WHERE id=?', (product['id'],))['name'] == invalid_name
+
+
 def test_sellers_in_preceding_article_context_are_distinct_but_reprints_merge(service_for_market):
     service = service_for_market
     stamp = datetime.now(timezone.utc).isoformat()

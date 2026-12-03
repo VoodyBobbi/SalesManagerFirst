@@ -35,10 +35,11 @@ def test_comparable_sales_order_and_partial_country_coverage():
     alone = market_index(facts, ['Россия'], DAY)
     together = market_index(facts, ['Россия', 'Казахстан'], DAY)
     assert alone[2]['demand_percent'] > alone[1]['demand_percent']
-    assert all(0 < together[pid]['demand_percent'] < alone[pid]['demand_percent'] for pid in alone)
+    assert all(together[pid]['demand_percent'] == alone[pid]['demand_percent'] for pid in alone)
     assert all(together[pid]['country_coverage'] == .5 for pid in alone)
     assert together[2]['demand_percent'] > together[1]['demand_percent']
     assert market_index(facts, ['Казахстан'], DAY) == {}
+    assert market_index([fact(1, 'Германия', metric='sales_growth', change=5)], ['DE'], DAY) == {}
 
 
 def test_imports_alone_or_with_qualitative_claim_are_not_demand():

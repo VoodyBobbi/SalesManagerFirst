@@ -257,6 +257,30 @@ def test_incompatible_measures_are_unscored_without_a_cohort(service):
     assert all(not row['index_inputs'][0]['level'] for row in ranking['unscored_groups'])
 
 
+def test_sales_samples_keep_their_scope_in_the_group_ranking(service):
+    period = datetime.now(timezone.utc).strftime('%Y-%m')
+    claims = {
+        'market': f'В России за {period} продажи смартфонов составили 100 штук.',
+        'laptops': f'В России за {period} продажи ноутбуков составили 200 штук.',
+        'brand': f'В России за {period} продажи iPhone составили 700 штук.',
+        'manufacturer': f'В России за {period} продажи смартфонов Samsung составили 600 штук.',
+        'platform': f'В России за {period} на Ozon продано 800 смартфонов.',
+        'seller': f'Продавец Альфа сообщил результаты. В России за {period} продано 900 смартфонов.',
+    }
+    for path, claim in claims.items():
+        ingest(service, claim, f'https://source.example/{path}')
+
+    ranking = service.market_ranking(['Россия'])
+    assert [row['name'] for row in ranking['rows']] == ['ноутбук', 'смартфон']
+    smartphone = ranking['rows'][1]
+    assert [level['value'] for level in smartphone['index_inputs'][0]['level']] == [100]
+    assert {item['value']: item['scope'] for item in smartphone['measurements']} == {
+        100: '', 600: 'отдельная модель или бренд', 700: 'отдельная модель или бренд',
+        800: 'выборка маркетплейса',
+        900: 'выборка отдельной компании',
+    }
+
+
 def test_brand_mentions_share_one_type_and_empty_is_not_artificial_top(service):
     assert service.market_ranking(['Россия'])['rows'] == []
     for name in ('iPhone', 'Samsung Galaxy', 'Xiaomi'):

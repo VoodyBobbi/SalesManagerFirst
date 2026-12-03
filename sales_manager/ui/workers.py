@@ -29,7 +29,11 @@ class Worker(QRunnable):
                 # Thread-local SQLite connections must be closed on their own
                 # worker thread, before completion is reported to the UI.
                 if self.cleanup:
-                    self.cleanup()
+                    try:
+                        self.cleanup()
+                    except Exception as exc:
+                        log_exception(f'{self.context}: освобождение ресурсов', exc,
+                                      run_id=self.run_id, company_id=self.company_id)
             self.signals.succeeded.emit(result)
         except Exception as exc:
             error_id = log_exception(self.context, exc, run_id=self.run_id, company_id=self.company_id)

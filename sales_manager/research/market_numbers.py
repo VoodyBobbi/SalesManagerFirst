@@ -14,7 +14,7 @@ _ENGLISH = re.compile(r'\b(?:sales|sold|bought|purchased|purchases|orders?|deman
 _CONTINENTAL = re.compile(r'\b(?:verkauf|verkäufe|verkauft|nachfrage|stück|umsatz|ventes|vendus?|demande|commandes|ventas|vendid[oa]s?|demanda|pedidos|vendas|vendid[oa]s?|vendite|verkoop|verkocht|vraag)\b', re.I)
 
 
-def parse_number(raw, context=''):
+def parse_number(raw, context='', *, language=None):
     """Return a finite value, or None for malformed/ambiguous notation."""
     token = _SPACE.sub('', str(raw))
     if not re.fullmatch(r'\d+(?:[.,]\d+)*', token, re.ASCII):
@@ -37,6 +37,12 @@ def parse_number(raw, context=''):
             if not grouped:
                 return None
             token = ''.join(parts)
+        elif grouped and language in ('de', 'es', 'it', 'nl', 'pt', 'ro'):
+            token = ''.join(parts) if sep == '.' else '.'.join(parts)
+        elif grouped and language == 'en':
+            token = ''.join(parts) if sep == ',' else '.'.join(parts)
+        elif grouped and language in ('be', 'kk', 'hy', 'az', 'ky', 'tg', 'tk', 'uz', 'fr'):
+            token = '.'.join(parts)
         elif grouped and _CONTINENTAL.search(context) and not (_RUSSIAN.search(context) or _ENGLISH.search(context)):
             token = ''.join(parts) if sep == '.' else '.'.join(parts)
         elif grouped and _ENGLISH.search(context) and not (_RUSSIAN.search(context) or _CONTINENTAL.search(context)):

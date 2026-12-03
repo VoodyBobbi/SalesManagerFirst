@@ -11,12 +11,12 @@ $runId=[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[Guid]::NewGuid().ToSt
 $root=Join-Path $repo ('build\release-acceptance\'+$runId)
 $portable=Join-Path $root 'standalone'
 New-Item -ItemType Directory -Path $portable -Force | Out-Null
-$copy=Join-Path $portable 'SalesManagerFirst.exe'
-Copy-Item -LiteralPath $source -Destination $copy
-$hash=(Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
+$runtimeTemp=Join-Path $root 'runtime-temp'
+New-Item -ItemType Directory -Path $runtimeTemp -Force | Out-Null
+$hash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
 $geography=Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $repo 'sales_manager\research\geography.py')
 $countries=@([regex]::Matches($geography, "(?m)^    '([^']+)': Region\(") | ForEach-Object {$_.Groups[1].Value})
-if($countries.Count -lt 3){throw 'Cannot build matrix from the supported regions.'}
+if($countries.Count -ne 10){throw 'Expected ten supported regions.'}
 
 $cases=@([pscustomobject]@{name='all'; args=''})
 for($i=0; $i -lt $countries.Count; $i++){
@@ -30,6 +30,8 @@ $environment=@{
     PATH=$env:WINDIR+'\System32;'+$env:WINDIR
     PYTHONPATH=''
     PYTHONHOME=''
+    TEMP=$runtimeTemp
+    TMP=$runtimeTemp
     QT_QPA_PLATFORM='offscreen'
     QT_QPA_FONTDIR=(Join-Path $env:WINDIR 'Fonts')
 }
@@ -71,7 +73,7 @@ try {
         $directory=Join-Path $root $case.name
         $arguments='--market-smoke-test "'+$directory+'" '+$case.args
         if(-not $Legacy){$arguments+=' --profile-layout'}
-        $process=Start-Process -FilePath $copy -ArgumentList $arguments -WorkingDirectory $portable -WindowStyle Hidden -PassThru
+        $process=Start-Process -FilePath $source -ArgumentList $arguments -WorkingDirectory $portable -WindowStyle Hidden -PassThru
         $active+=[pscustomobject]@{name=$case.name;directory=$directory;process=$process}
     }
     $active=@(Receive-Runs $active -Wait)
@@ -82,7 +84,7 @@ try {
         Copy-Item -LiteralPath $cold -Destination (Join-Path $all 'cold.json')
         $arguments='--market-smoke-test "'+$all+'"'
         if(-not $Legacy){$arguments+=' --profile-layout'}
-        $process=Start-Process -FilePath $copy -ArgumentList $arguments -WorkingDirectory $portable -WindowStyle Hidden -PassThru
+        $process=Start-Process -FilePath $source -ArgumentList $arguments -WorkingDirectory $portable -WindowStyle Hidden -PassThru
         $active=@(Receive-Runs @([pscustomobject]@{name='warm';directory=$all;process=$process}) -Wait)
     }
     $completedCases=@($report.Keys | Where-Object {$_ -ne 'cancel'} | Sort-Object)
@@ -101,8 +103,9 @@ try {
     if($report.Values | Where-Object {$_.exit_code -ne 0 -or -not $_.result.ok}){
         throw 'Windows diagnostics returned failures. See matrix.json.'
     }
-    if($RequireComplete -and ($report.Count -ne ($cases.Count+1) -or $incomplete.Count -or $missingCoverage.Count)){
-        throw 'Market acceptance requires ten rows in each completed run and evidence for each selected country. See matrix.json.'
+    $missingSingleCountry=@($missingCoverage.Keys | Where-Object {$_ -like 'country-*'})
+    if($RequireComplete -and ($report.Count -ne ($cases.Count+1) -or $incomplete.Count -or $missingSingleCountry.Count)){
+        throw 'Market acceptance requires ten rows per run and evidence in each single-country case. See matrix.json.'
     }
 } finally {
     foreach($name in $saved.Keys){[Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')}

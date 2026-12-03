@@ -85,11 +85,13 @@ def verify_free_access(name, key, request):
         plan = account.get('current_plan')
         if not isinstance(plan, str) or plan.strip().casefold() != 'researcher':
             result['reason'] = 'Tavily: бесплатный тариф Researcher не подтверждён. Проверьте тариф в кабинете.'
+            result['action'] = 'Проверьте бесплатный тариф Researcher'
             return result
         paygo_limit = _number(account.get('paygo_limit'))
         paygo_usage = _number(account.get('paygo_usage'))
         if paygo_limit != 0 or paygo_usage != 0:
             result['reason'] = 'Tavily: платный Pay-as-you-go не подтверждён как отключённый. Отключите его в кабинете и повторите проверку.'
+            result['action'] = 'Проверьте, что Pay-as-you-go отключён'
             return result
         plan_limit = _number(account.get('plan_limit'))
         plan_usage = _number(account.get('plan_usage'))
@@ -106,6 +108,8 @@ def verify_free_access(name, key, request):
         if not unlimited_key:
             available = min(available, key_limit - key_usage)
         result['remaining'] = max(0, available)
+        result['reported_key_usage'] = key_usage
+        result['reported_plan_usage'] = plan_usage
         result['allowed'] = result['remaining'] >= 1
         result['reason'] = ('Tavily: подтверждён бесплатный Researcher, Pay-as-you-go отключён.'
                             if result['allowed'] else 'Tavily: бесплатная квота исчерпана. Используются остальные источники.')
@@ -125,7 +129,31 @@ def verify_free_access(name, key, request):
     reasons = {
         'exa': 'Exa: API остатка не подтверждает происхождение бесплатных кредитов и запрет автосписаний. Поиск с ключом не включён.',
         'serper': 'Serper: нет документированной проверки, отличающей бесплатные запросы от купленных кредитов. Поиск с ключом не включён.',
-        'jina': 'Jina: опубликованный API не подтверждает бесплатный баланс и отключённое автопополнение. Поиск с ключом не включён.',
+        'jina': ('Jina: бесплатный тариф предназначен для некоммерческого использования. '
+                 'Опубликованный API не подтверждает условия коммерческого доступа без списаний. Поиск с ключом не включён.'),
     }
     result['reason'] = reasons.get(name, 'Для этого источника нет проверки бесплатного доступа.')
     return result
+
+
+def reconcile_tavily_allowance(record, previous):
+    """Keep debits not yet reflected in Tavily's aggregate account counters."""
+    reported = record.get('reported_key_usage')
+    if record.get('key_hash') != previous.get('key_hash'):
+        return record
+    floor = previous.get('key_usage_floor')
+    if floor is None:
+        return record
+    if reported is None:
+        # A failed billing check must not discard outstanding reservations.
+        return {**record, **{key: previous[key] for key in
+                            ('key_usage_floor', 'reported_key_usage', 'reported_plan_usage') if key in previous}}
+    if (reported < previous.get('reported_key_usage', 0)
+            and record['reported_plan_usage'] < previous.get('reported_plan_usage', 0)):
+        return record
+    outstanding = max(0, floor - reported)
+    if not outstanding:
+        return record
+    remaining = max(0, record['remaining'] - outstanding)
+    return {**record, 'key_usage_floor': floor, 'remaining': remaining, 'allowed': remaining >= 1,
+            'reason': record['reason'] if remaining else 'Tavily: ожидается подтверждение остатка кредитов.'}

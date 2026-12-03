@@ -29,17 +29,18 @@ def test_forecasts_exports_missing_geography_and_other_metrics_do_not_qualify():
 
 
 def test_localized_claim_passes_actual_market_parser():
-    from sales_manager.research.geography import canonical_countries
+    from sales_manager.research.geography import canonical_countries, recognized_countries
     from sales_manager.research.market import extract_observations
     text = 'In Deutschland stiegen die Verkäufe von Fahrrädern 2026 um 15 %.'
     facts = extract_observations('велосипед', text, published_at='2026-11-30')
     assert any(item['metric'] == 'sales_growth' and item['value'] == 15 and
-               item['country'] == canonical_countries(['DE'])[0] for item in facts)
+               item['country'] == recognized_countries(['DE'])[0] for item in facts)
+    assert not canonical_countries(['DE'])
 
 
 def test_additional_language_queries_and_claims():
     from sales_manager.research.localized_market import local_product_name
-    from sales_manager.research.geography import COUNTRY_NAMES, canonical_countries
+    from sales_manager.research.geography import COUNTRY_NAMES, recognized_countries
     assert local_product_name('мука', 'de') == 'Mehl'
     assert local_product_name('велосипед', 'nl') == 'fiets'
     assert local_product_name('пшеничная мука', 'de') == ''
@@ -51,7 +52,7 @@ def test_additional_language_queries_and_claims():
         ('Em Portugal, as vendas de bicicletas aumentaram em 15 % em 2026.', 'PT'),
     ):
         (product, fact), = localized_claims(text, COUNTRY_NAMES)
-        assert product == 'велосипед' and fact['country'] == canonical_countries([iso])[0]
+        assert product == 'велосипед' and fact['country'] == recognized_countries([iso])[0]
         assert fact['value'] == 15 and fact['excerpt'] == text
     assert not list(localized_claims('In Germany, sales of bicycle parts increased by 15 % in 2026.', COUNTRY_NAMES))
     assert not list(localized_claims('In Germany, sales of bicycles will increase by 15 % in 2026.', COUNTRY_NAMES))
@@ -70,3 +71,25 @@ def test_localized_sales_keep_the_observed_market_and_scale():
         assert product == 'велосипед' and fact['metric'] == 'sales'
         assert (fact['value'], fact['unit'], fact['period'], fact['country']) == (value, 'units', '2025', market)
     assert not list(localized_claims('2025 sollen in Deutschland 3,8 Mio. Fahrräder verkauft werden.', NAMES))
+
+
+def test_target_languages_preserve_sales_amounts_in_saved_text():
+    from sales_manager.research.geography import COUNTRY_NAMES
+    from sales_manager.research.market import extract_observations
+
+    for text, value, market, unit, expected_product in (
+        ('У Беларусі ў 2025 годзе было прададзена 1 200 смартфонаў.', 1200, 'Беларусь', 'units', 'смартфон'),
+        ('Қазақстанда 2025 жылы 1,2 млн смартфон сатылды.', 1_200_000, 'Казахстан', 'units', 'смартфон'),
+        ('Հայաստանում 2025 թվականին վաճառվել է 1 200 սմարթֆոն։', 1200, 'Армения', 'units', 'смартфон'),
+        ('Azərbaycanda 2025-ci ildə 1,2 milyon smartfon satılıb.', 1_200_000, 'Азербайджан', 'units', 'смартфон'),
+        ('Кыргызстанда 2025-жылы 1 200 смартфон сатылды.', 1200, 'Кыргызстан', 'units', 'смартфон'),
+        ('În Moldova, în 2025 au fost vândute 1.200 de smartphone-uri.', 1200, 'Молдова', 'units', 'смартфон'),
+        ('Дар Тоҷикистон соли 2025 1 200 смартфон фурӯхта шуд.', 1200, 'Таджикистан', 'units', 'смартфон'),
+        ('Türkmenistanda 2025-nji ýylda 1,2 million smartfon satyldy.', 1_200_000, 'Туркменистан', 'units', 'смартфон'),
+        ('O‘zbekistonda 2025-yilda 1,2 ming tonna un sotildi.', 1_200_000, 'Узбекистан', 'kg', 'мука'),
+    ):
+        (product, fact), = localized_claims(text, COUNTRY_NAMES)
+        assert product == expected_product
+        assert (fact['value'], fact['unit'], fact['period'], fact['country']) == (value, unit, '2025', market)
+        assert any(row['excerpt'] == text and row['country'] == market
+                   for row in extract_observations(product, text, published_at='2026-04-15'))

@@ -128,7 +128,6 @@ def test_market_history_does_not_populate_a_reopened_window(window, monkeypatch,
     reopened = app.Window(store=Store(window.store.path), secrets=MemorySecrets())
     reopened.timer.stop()
     reopened.startup_mail_timer.stop()
-    reopened.refresh_timer.stop()
     qtbot.addWidget(reopened)
     assert reopened.market_research_notice.text() == expected == ''
     assert reopened.market_table.rowCount() == 0
@@ -200,7 +199,7 @@ def test_keyed_provider_controls_match_billing_policy(window, name):
     window.update_search_usage()
     assert window.source_checks[name].isEnabled()
     assert not window.source_keys[name].isReadOnly()
-    assert window.source_status[name].text() == 'Неактивен'
+    assert window.source_status[name].text().startswith('Не работает')
     assert 'бесплатного' in window.source_checks[name].toolTip()
 
 

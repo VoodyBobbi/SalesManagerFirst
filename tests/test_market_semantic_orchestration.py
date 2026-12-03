@@ -170,23 +170,31 @@ def test_provider_retry_is_bounded_and_does_not_block_other_sources(tmp_path, er
         store.close()
 
 
-def test_same_publication_is_extracted_once_across_market_scopes(tmp_path, monkeypatch):
+@pytest.mark.parametrize('fetched_page', [False, True])
+def test_same_publication_is_extracted_once_across_market_scopes(tmp_path, monkeypatch, fetched_page):
     store = Store(tmp_path / 'scopes.sqlite3')
     research = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
     text = (f'В Казахстане за {now()[:7]} продажи кондиционеров выросли на 15%. '
             f'В Молдове за {now()[:7]} продажи холодильников выросли на 20%.')
+    url = 'https://publisher.test/report'
+    metadata = {} if fetched_page else {'official_statistics': True}
+    search_title = 'Анализ торговли'
     provider = Mock(search=Mock(side_effect=lambda *args, **kwargs: [
-        SearchResult('https://publisher.test/report', 'Анализ торговли', text, published_at=now(),
-                     metadata={'official_statistics': True})]))
+        SearchResult(url, search_title, text, published_at=now(), metadata=metadata.copy())]))
+    fetch = Mock(return_value=SimpleNamespace(url=url, text=f'<article><h1>Отчёт</h1><p>{text}</p></article>'))
+    monkeypatch.setattr(research.fetcher, 'fetch', fetch)
     monkeypatch.setattr(research, '_providers', lambda: {'gdelt': provider})
     monkeypatch.setattr('sales_manager.research.service.CATEGORIES', {'бытовая техника': ['холодильник']})
     try:
         first = research.research_market(['Казахстан'])
+        if fetched_page:
+            search_title = 'Данные о продажах'
         second = research.research_market(['Молдова'])
         assert [row['name'] for row in first['ranking']['rows']] == ['кондиционер']
         assert [row['name'] for row in second['ranking']['rows']] == ['холодильник']
         assert second['diagnostic']['extraction_cache_hits'] == 1
         assert [row['country'] for row in store.query('SELECT country FROM market_observations ORDER BY id')] == [
             'Казахстан', 'Молдова']
+        assert fetch.call_count == int(fetched_page)
     finally:
         store.close()

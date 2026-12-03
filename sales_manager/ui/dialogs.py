@@ -267,11 +267,6 @@ class CompanyDialog(QDialog):
                     parent.guide('Для оценки применимости введите ключ GigaChat в настройках и нажмите «Проверить».', settings=True)
                     self.reject()
                     return
-                assess.setEnabled(False)
-                self.fit_save.setEnabled(False)
-                self.fit_status.setEnabled(False)
-                self.fit_reason.setEnabled(False)
-                text.setPlainText('GigaChat оценивает сохранённые факты. Дождитесь результата…')
                 def done(result):
                     updated = store.one('SELECT status,reason FROM company_fit WHERE product_id=? AND company_id=?', (product_id, company_id)) or {}
                     self._show_fit(updated.get('status'), updated.get('reason', 'Оценка завершена.'))
@@ -291,10 +286,15 @@ class CompanyDialog(QDialog):
                         current = store.one('SELECT status,fit_key FROM company_fit WHERE product_id=? AND company_id=?', (product_id, company_id)) or {}
                         assess.setEnabled(current.get('status') == 'INSUFFICIENT_EVIDENCE'
                                           and not (current.get('fit_key') or '').startswith('manual:'))
-                parent.submit(lambda emit: parent.ai.assess_fit(product_id, company_id, force=True), done,
-                              owner=self, failed=failed,
-                              finished=finished, busy_message='GigaChat оценивает применимость товара',
-                              company_id=company_id)
+                worker = parent.submit(lambda emit: parent.ai.assess_fit(product_id, company_id, force=True), done,
+                                       owner=self, failed=failed, finished=finished,
+                                       busy_message='GigaChat оценивает применимость товара', company_id=company_id)
+                if worker is None:
+                    failed('Дождитесь окончания другой операции и повторите оценку.')
+                    return
+                for control in (assess, self.fit_save, self.fit_status, self.fit_reason):
+                    control.setEnabled(False)
+                text.setPlainText('GigaChat оценивает сохранённые факты…')
             assess.clicked.connect(evaluate)
             layout.addWidget(assess)
         row = QHBoxLayout()
@@ -788,7 +788,7 @@ class OfferDialog(QDialog):
             return self.window.ai.generate_offer(self.product_id, self.company_id, force=True)
         return self.window.ai.generate_offer(self.product_id, self.company_id)
 
-    def create_local_draft(self):
+    def create_local_draft(self, *, automatic=False):
         if not self.offer or self.delivery_locked():
             return
         read_card = getattr(self.window.ai, '_card', None)
@@ -801,7 +801,7 @@ class OfferDialog(QDialog):
             for quote in dict.fromkeys(quotes):
                 for source in card['sources']:
                     parsed = urlsplit(source['url'])
-                    if (quote in source['text'] and parsed.scheme in ('http', 'https')
+                    if (source.get('role') != 'market_context' and quote in source['text'] and parsed.scheme in ('http', 'https')
                             and parsed.hostname and not parsed.username):
                         excerpts.append(f'«{" ".join(quote.split())}» ({source["url"]})')
                         source_ids.append(source['id'])
@@ -814,22 +814,25 @@ class OfferDialog(QDialog):
                     and not confirm(self, 'Заменить черновик?', 'Текущий текст будет заменён.', 'Заменить')):
                 return
             product = ' '.join(card['product'].split())
+            company = ' '.join(card['company'].split())
             subject = ('Предложение: ' + product)[:MAX_SUBJECT_LENGTH]
             facts = '\n'.join(excerpts)
-            body = (f'Здравствуйте!\n\nПредлагаю обсудить, пригодится ли вашей компании товар «{product}». '
+            body = (f'Здравствуйте!\n\nПредлагаю обсудить, пригодится ли компании «{company}» товар «{product}». '
                     f'Повод для обращения — опубликованные сведения о вашей деятельности:\n{facts}'
                     '\n\nЕсли предложение актуально, готов обсудить детали.')
             if card['signature'].strip():
                 body += '\n\n' + card['signature'].strip()
             save_offer(self.store, self.offer['id'], subject, body, self.recipient,
                        source_ids=json.dumps(list(dict.fromkeys(source_ids))),
-                       reason='Черновик из сохранённых фактов без ИИ.')
+                       reason='Черновик из сохранённых фактов без ИИ.', only_blank=automatic)
         except ValueError as exc:
-            self.notice.setText(str(exc))
+            if not automatic:
+                self.notice.setText(str(exc))
             return
         self.loaded(self.store.one('SELECT * FROM offers WHERE id=?', (self.offer['id'],)))
         self.notice.setText('Черновик из сохранённых фактов без ИИ. Проверьте текст перед отправкой.')
         self.local_draft_button.hide()
+        return True
 
     def load_offer(self):
         row = self.store.one('SELECT * FROM offers WHERE product_id=? AND company_id=?', (self.product_id, self.company_id))
@@ -840,13 +843,10 @@ class OfferDialog(QDialog):
             self.loaded(row)
         elif not self.window.secrets.get('gigachat_key'):
             self.open_manual_draft()
-            self.notice.setText('Пустой черновик создан. Заполните тему и текст вручную; для УТП из источников подключите GigaChat.')
-            self.local_draft_button.setVisible(callable(getattr(self.window.ai, '_card', None)))
+            if not self.create_local_draft(automatic=True):
+                self.notice.setText('Заполните черновик вручную или найдите подтверждение применимости товара для компании. GigaChat можно подключить в настройках.')
         else:
-            self.set_busy(True)
-            self.window.submit(lambda emit: self.generate_from_evidence(), self.loaded,
-                               owner=self, failed=self.generation_error, busy_message='GigaChat составляет коммерческое предложение',
-                               company_id=self.company_id)
+            self._submit_generation(lambda emit: self.generate_from_evidence())
 
     def open_manual_draft(self):
         timestamp = now()
@@ -901,6 +901,8 @@ class OfferDialog(QDialog):
     def generation_error(self, message):
         if self.offer is None:
             self.open_manual_draft()
+            if self.create_local_draft(automatic=True):
+                return
         self.set_busy(False)
         notice_tone(self.notice, 'error')
         self.notice.setText(message + ' Черновик можно заполнить или исправить вручную.')
@@ -912,12 +914,17 @@ class OfferDialog(QDialog):
             return
         if not confirm(self, 'Переписать УТП?', 'Текущий текст будет заменён. Продолжить?', 'Переписать'):
             return
-        self.set_busy(True)
         # Explicit regeneration never silently overwrites an approved or edited offer.
-        def task(emit):
-            return self.generate_from_evidence(force=True)
-        self.window.submit(task, self.loaded, owner=self, failed=self.generation_error,
-                           busy_message='GigaChat составляет коммерческое предложение', company_id=self.company_id)
+        self._submit_generation(lambda emit: self.generate_from_evidence(force=True))
+
+    def _submit_generation(self, task):
+        worker = self.window.submit(task, self.loaded, owner=self, failed=self.generation_error,
+                                    busy_message='GigaChat составляет коммерческое предложение',
+                                    company_id=self.company_id)
+        if worker is None:
+            self.generation_error('Дождитесь окончания другой операции и повторите подготовку УТП.')
+        else:
+            self.set_busy(True)
 
     def save(self, approved=False):
         if not self.offer:
@@ -939,8 +946,8 @@ class OfferDialog(QDialog):
         return True
 
     def send(self):
-        if self.window.mail_busy:
-            self.notice.setText('Дождитесь проверки почты.')
+        if self.window.mail_busy or getattr(self.window, 'mail_review_pending', False):
+            self.notice.setText('Дождитесь окончания работы с почтой.')
             return
         fit = self.store.one('SELECT status FROM company_fit WHERE product_id=? AND company_id=?',
                              (self.product_id, self.company_id))
@@ -982,6 +989,9 @@ class OfferDialog(QDialog):
         if not confirm(self, 'Отправить письмо?', message, 'Отправить'):
             return
         if selected_recipient != self.recipient:
+            return
+        if self.window.mail_busy or getattr(self.window, 'mail_review_pending', False):
+            self.notice.setText('Дождитесь окончания работы с почтой и подтвердите отправку ещё раз.')
             return
         if not permission and not self.save_permission():
             return

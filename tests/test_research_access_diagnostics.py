@@ -127,7 +127,7 @@ def test_transient_tavily_access_retries_after_cooldown_and_rechecks_free_mode(r
     assert all(call.args == ('GET', 'https://api.tavily.com/usage') for call in request.call_args_list)
 
 
-def test_replacement_tavily_key_cannot_inherit_account_retry(research, monkeypatch):
+def test_replacement_tavily_key_is_checked_without_inheriting_old_proof(research, monkeypatch):
     request = Mock(side_effect=RateLimitError('Временное ограничение запросов'))
     monkeypatch.setattr(research_module, 'json_http', request)
     assert research.research_market(['Россия'])['status'] == 'paused'
@@ -137,9 +137,21 @@ def test_replacement_tavily_key_cannot_inherit_account_retry(research, monkeypat
     monkeypatch.setattr(research.secrets, 'get',
                         lambda name, default='': 'replacement-key' if name == 'tavily_key' else default)
 
-    assert 'tavily' not in research.configured_sources('market')
-    assert research.research_market(['Россия'])['status'] == 'paused'
-    request.assert_called_once()
+    assert 'tavily' in research.configured_sources('market')
+    assert research.research_market(['Казахстан'])['status'] == 'paused'
+    assert request.call_count == 2
+    assert request.call_args.args == ('GET', 'https://api.tavily.com/usage')
+    assert request.call_args.kwargs['headers']['Authorization'] == 'Bearer replacement-key'
+
+
+def test_tavily_ineligible_plan_is_rechecked_after_proof_expiry(research):
+    proof = research.store.get_setting('search.tavily_free_access')
+    proof.update(allowed=False, remaining=None, checked_at=time.time())
+    research.store.set_setting('search.tavily_free_access', proof)
+    assert 'tavily' not in research.configured_sources('companies')
+    proof['checked_at'] -= 601
+    research.store.set_setting('search.tavily_free_access', proof)
+    assert 'tavily' in research.configured_sources('companies')
 
 
 @pytest.mark.parametrize('status, reason, marker, should_retry', [

@@ -34,7 +34,17 @@ _UNSUBSCRIBE_FOOTER = 'Чтобы отказаться от писем, отве
 _OPT_OUT_REQUEST = re.compile(r'(?im)^ *(?:пожалуйста[ ,]+)?(?:(?:больше\s+)?не пишите\b|отпишите\b|отпишитесь\b|'
                               r'прошу отписать\b|прошу больше не писать\b|unsubscribe\b|'
                               r'please (?:unsubscribe\b|remove me\b|stop (?:emailing|writing)\b))')
-_MAILBOX_WIRE = re.compile(r'"(?:[^"\\\x00-\x1f]|\\["\\])*"|[^\s"{}\\\x00-\x1f]+')
+_SUBJECT_PREFIX = re.compile(r'^(?:(?:re|fw|fwd|ответ|отв|пересл):\s*)+', re.I)
+_QUOTE_BOUNDARY = re.compile(
+    r'(?im)^[ \t]*(?:--[ \t]*$|_{5,}[ \t]*$|'
+    r'(?:[-_]{2,}[ \t]*)?(?:original message|forwarded message|begin forwarded message|'
+    r'исходное сообщение|первоначальное сообщение|пересылаемое сообщение|пересланное сообщение)'
+    r'(?:[ \t]*[-_]{2,})?[ \t]*:?[ \t]*$|'
+    r'on [^\n]{1,250}(?:\n[^\n]{1,150})? wrote:[ \t]*$|'
+    r'(?:[^\n]{1,250}[ \t])?(?:написал(?:а|\(а\))?|пишет|вы писали):[ \t]*$|'
+    r'(?:from|от|от кого):[^\n]{1,250}(?:\n[ \t]*){1,3}(?:sent|отправлено|дата|date|to|кому|subject|тема):)')
+_QUOTE_LINE = re.compile(r'(?m)^[ \t]*>')
+_MAILBOX_WIRE = re.compile(r'"(?:[^"\\\x00-\x1f\x7f]|\\["\\])*"|[^\s"{}\\\x00-\x1f\x7f]+')
 _IMAP_MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
                 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 _CONNECTION_SLOTS = threading.BoundedSemaphore(4)
@@ -46,7 +56,8 @@ MAIL_PROVIDERS = (
 )
 
 
-def save_offer(store, offer_id, subject, body, recipient, approved=False, *, source_ids=None, reason=None):
+def save_offer(store, offer_id, subject, body, recipient, approved=False, *, source_ids=None, reason=None,
+               only_blank=False):
     """Update a draft only while no delivery has started or completed."""
     if len(subject) > MAX_SUBJECT_LENGTH:
         raise ValueError(f'Тема письма — не больше {MAX_SUBJECT_LENGTH} символов.')
@@ -55,11 +66,14 @@ def save_offer(store, offer_id, subject, body, recipient, approved=False, *, sou
     with store.db as connection:
         result = connection.execute('''UPDATE offers SET subject=?,body=?,recipient=?,
             approved=?,edited=1,updated_at=?,source_ids=COALESCE(?,source_ids),reason=COALESCE(?,reason)
-            WHERE id=? AND NOT EXISTS
+            WHERE id=? AND (NOT ? OR (trim(subject)='' AND trim(body)='' AND approved=0 AND edited=0 AND cache_key=''))
+            AND NOT EXISTS
             (SELECT 1 FROM outbound_attempts WHERE offer_id=offers.id
              AND status IN ('sending','uncertain','sent'))''',
-            (subject, body, recipient, int(approved), now(), source_ids, reason, offer_id))
+            (subject, body, recipient, int(approved), now(), source_ids, reason, offer_id, only_blank))
         if result.rowcount != 1:
+            if only_blank:
+                raise ValueError('Черновик уже изменился. Откройте его заново.')
             raise ValueError('Письмо уже отправлено или его отправка проверяется. Текст сохранён в истории.')
 
 
@@ -216,15 +230,28 @@ def message_text(message):
         return _html_text(html) if html is not None else ''
 
 
-def _html_text(part):
+def _html_text(part, *, reply_only=False):
     from bs4 import BeautifulSoup
     try:
         soup = BeautifulSoup(part.get_content(), 'html.parser')
         for tag in soup(['script', 'style', 'img', 'iframe', 'object']):
             tag.decompose()
+        if reply_only:
+            for tag in soup.select('blockquote, .gmail_quote, .yahoo_quoted, .moz-cite-prefix, '
+                                   '.mailru-quote, .mailru_quote, [data-marker="__QUOTED_TEXT__"]'):
+                tag.decompose()
+            divider = soup.select_one('[id$="divRplyFwdMsg"], #replyForwardMessage, #isForwardContent')
+            if divider:
+                divider.insert_before('\n-----Original Message-----\n')
+            for tag in soup(['div', 'p', 'li', 'tr']):
+                tag.insert_before('\n')
+                tag.append('\n')
+            for tag in soup('br'):
+                tag.replace_with('\n')
+            return soup.get_text()[:50000]
         return soup.get_text(' ', strip=True)[:50000]
     except (LookupError, UnicodeError):
-        return ''
+        return None if reply_only else ''
 
 
 def is_automatic(message, *, matched_reply=False):
@@ -258,10 +285,20 @@ def _mailbox_name(folder):
             return match[0]
     if folder.startswith('"') and folder.endswith('"'):
         folder = re.sub(r'\\(["\\])', r'\1', folder[1:-1])
-    return re.sub(r'&([A-Za-z0-9+,]*)-', decode, folder)
+    return re.sub(r'&([A-Za-z0-9+,]*)-', decode, folder) if folder.isascii() else folder
 
 
-def _mailbox_argument(folder):
+def _quote_mailbox(name):
+    return '"' + name.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def _mailbox_argument(folder, connection):
+    if not _MAILBOX_WIRE.fullmatch(folder):
+        raise ValueError('Некорректное имя почтовой папки.')
+    if getattr(connection, 'utf8_enabled', False) is True and '&' in folder:
+        folder = _quote_mailbox(_mailbox_name(folder))
+    elif not folder.startswith('"') and (not folder.isascii() or any(char in folder for char in '()%*]')):
+        folder = _quote_mailbox(folder)
     return folder if folder.isascii() else folder.encode('utf-8')
 
 
@@ -497,14 +534,18 @@ class MailService:
                 row, literal = row
             if not isinstance(row, (bytes, str)) or (literal is not None and not isinstance(literal, bytes)):
                 continue
-            decoded = row.decode('utf-8', errors='replace') if isinstance(row, bytes) else row
+            try:
+                decoded = row.decode('utf-8') if isinstance(row, bytes) else row
+                literal_name = literal.decode('utf-8') if literal is not None else ''
+            except UnicodeError:
+                continue
             match = re.fullmatch(r'\(([^)]*)\)\s+(?:"([^"]*)"|NIL)\s+(.+)', decoded)
             if not match:
                 continue
             flags = match[1].casefold().split()
             folder = match[3].strip()
             if literal is not None and re.fullmatch(r'\{\d+\}', folder):
-                folder = '"' + literal.decode('utf-8', errors='replace').replace('\\', '\\\\').replace('"', '\\"') + '"'
+                folder = _quote_mailbox(literal_name)
             if '\\noselect' in flags or '\\nonexistent' in flags or not _MAILBOX_WIRE.fullmatch(folder):
                 continue
             label = _mailbox_name(folder)
@@ -600,7 +641,7 @@ class MailService:
         imap = smtp = None
         try:
             imap = self._imap(account, password)
-            status, _ = imap.select('INBOX', readonly=True)
+            status, _ = imap.select(_mailbox_argument('INBOX', imap), readonly=True)
             self._check_cancelled()
             if status != 'OK':
                 raise RuntimeError('Нет права читать входящие письма.')
@@ -827,7 +868,7 @@ class MailService:
                     self._check_cancelled()
                     if not can_append:
                         raise SentReconciliationError('IMAP-сервер не принимает копии писем с адресами UTF-8.')
-                    status, _ = connection.append(_mailbox_argument(folder), '\\Seen',
+                    status, _ = connection.append(_mailbox_argument(folder, connection), '\\Seen',
                                                   imaplib.Time2Internaldate(time.time()), message.as_bytes())
                     if status != 'OK':
                         raise SentReconciliationError('Сервер отклонил сохранение копии письма.')
@@ -850,10 +891,10 @@ class MailService:
         if check_cancelled:
             check_cancelled()
         try:
-            status, _ = connection.select(_mailbox_argument(folder), readonly=True)
+            status, _ = connection.select(_mailbox_argument(folder, connection), readonly=True)
         except imaplib.IMAP4.abort:
             raise
-        except imaplib.IMAP4.error as exc:
+        except (imaplib.IMAP4.error, ValueError) as exc:
             raise SentReconciliationError('Не удалось открыть папку отправленных для проверки копии.') from exc
         if check_cancelled:
             check_cancelled()
@@ -1090,12 +1131,25 @@ class MailService:
                                      'mail.opt_out_confirmed')
 
     @staticmethod
-    def _possible_opt_out(message, body):
-        subject = re.sub(r'^(?:(?:re|fw|fwd|ответ):\s*)+', '', str(message.get('Subject', '')).strip(), flags=re.I)
-        # Stop at usual quote boundaries so our own footer cannot flag a reply.
-        reply = re.split(r'(?im)^\s*(?:>|--\s*$|on .{1,250} wrote:\s*$|.{1,250}(?:написал[аи]?|пишет):\s*$)',
-                         body[:4000], maxsplit=1)[0]
-        return bool(_OPT_OUT_REQUEST.search(subject) or _OPT_OUT_REQUEST.search(reply))
+    def _opt_out_request(message, body):
+        subject = str(message.get('Subject', '')).strip()
+        original_subject = _SUBJECT_PREFIX.sub('', subject)
+        html = message.get_body(preferencelist=('html',)) if body else None
+        if html is not None:
+            # Inspect the structured MIME alternative even when plain text
+            # is preferred for the saved conversation history.
+            new_text = _html_text(html, reply_only=True)
+            if new_text is not None:
+                body = new_text
+        text = '\n'.join(body[:50000].splitlines()).replace('\xa0', ' ')
+        reply = _QUOTE_BOUNDARY.split(text, maxsplit=1)[0]
+        top, *inline = _QUOTE_LINE.split(reply, maxsplit=1)
+        if _OPT_OUT_REQUEST.search(top) or (subject == original_subject and _OPT_OUT_REQUEST.search(subject)):
+            return 'explicit'
+        if ((inline and _OPT_OUT_REQUEST.search(inline[0].partition('\n')[2]))
+                or (_OPT_OUT_REQUEST.search(original_subject) and subject != original_subject and not top.strip())):
+            return 'review'
+        return ''
 
     def sync(self, cancel=None):
         with self._lock, self._cancellable(cancel):
@@ -1135,9 +1189,9 @@ class MailService:
                     'tous les messages', 'alle nachrichten', 'archiv'}
         all_mail = next((folder for folder, _, name, flags in options if '\\all' in flags
                          or (account['provider'] == 'gmail' and name in ('all mail', 'вся почта'))), None)
-        selected = set(self.get_reply_folders(account))
+        selected = {_mailbox_name(folder) for folder in self.get_reply_folders(account)}
         extra = [folder for folder, _, name, flags in options
-                 if '\\archive' in flags or name in archives or folder in selected]
+                 if '\\archive' in flags or name in archives or _mailbox_name(folder) in selected]
         targets = ([all_mail] if all_mail else []) + ['INBOX'] + extra
         failures, completed = [], 0
         matched = unsubscribed = possible = 0
@@ -1147,8 +1201,9 @@ class MailService:
                 count, opt_outs, reviews = self._sync_reply_folder(connection, account, folder)
             except MailCancelled:
                 raise
-            except (RuntimeError, imaplib.IMAP4.error, OSError) as exc:
+            except (RuntimeError, imaplib.IMAP4.error, OSError, ValueError) as exc:
                 self._check_cancelled()
+                log_exception('Синхронизация почтовой папки', exc)
                 failures.append(exc)
                 continue
             matched += count
@@ -1196,7 +1251,7 @@ class MailService:
             'SELECT uidvalidity,last_uid FROM mail_folder_cursors WHERE email=? AND imap_host=? AND imap_port=? AND folder=?',
             self._cursor_identity(account, folder)) or {}
         matched = unsubscribed = possible = 0
-        status, _ = connection.select(folder, readonly=True)
+        status, _ = connection.select(_mailbox_argument(folder, connection), readonly=True)
         self._check_cancelled()
         if status != 'OK':
             raise RuntimeError('Папка входящих ответов недоступна.')
@@ -1257,9 +1312,9 @@ class MailService:
                 auto = is_automatic(message, matched_reply=matched_reply)
                 peer = normalize_email(parseaddr(str(message.get('From', '')))[1])
                 body = 'Текст не загружен: письмо больше 2 МБ.' if large else message_text(message)
-                review = (is_contact_email(peer) and not auto and self._possible_opt_out(message, body)
-                          and not self.store.one('SELECT email FROM opt_out WHERE normalize_email(email)=?', (peer,)))
-                if source and review and self.store.one("""SELECT 1 FROM mail_messages m
+                request = self._opt_out_request(message, body if not large else '') if is_contact_email(peer) and not auto else ''
+                review = bool(request and not self.store.one('SELECT email FROM opt_out WHERE normalize_email(email)=?', (peer,)))
+                if source and review and request == 'explicit' and self.store.one("""SELECT 1 FROM mail_messages m
                         JOIN outbound_attempts a ON a.message_id=m.message_id
                         WHERE m.direction='outgoing' AND lower(m.sender)=? AND normalize_email(m.recipient)=?
                         AND m.product_id=? AND m.company_id=? AND a.status IN ('sent','uncertain') LIMIT 1""",
@@ -1313,7 +1368,8 @@ class MailService:
         return matched, unsubscribed, possible
 
     def disconnect(self):
+        from sales_manager.storage.settings_save import apply_settings
+
         with self._lock:
-            self.store.execute('UPDATE mail_accounts SET connected=0,updated_at=? WHERE id=1', (now(),))
-            self.secrets.delete('mail_password')
+            apply_settings(self.store, self.secrets, {}, {}, disconnect_mail=True)
             return 'Почта отключена'

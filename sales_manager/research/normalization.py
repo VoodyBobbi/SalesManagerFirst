@@ -111,7 +111,7 @@ _UNNAMED_MODEL = re.compile(
 _PRODUCT_LEAD = re.compile(
     r'\b(?:(?:спрос|интерес)[а-я]*\s+на\s+|(?:продаж|закупк|поставк|заказ)[а-я]*\s+|'
     r'(?:закупил|закуплен|приобрел|приобретен|купил|продал|продан|'
-    r'закупаем|покупаем|продаем|поставляем|используем|эксплуатируем)[а-я]*\s+|'
+    r'реализован|закупаем|покупаем|продаем|поставляем|используем|эксплуатируем)[а-я]*\s+|'
     r'(?:тендер|аукцион)[а-я]*\s+на\s+|(?:выпустил|представил|выпускает)[а-я]*\s+)',
     re.I)
 _PRODUCT_END = re.compile(
@@ -342,12 +342,18 @@ def _broad_kind(text):
     return ''
 
 
-def normalize_product(name):
+def validate_product_name(name):
+    """Clean a name and enforce the input limits shared by normalization and ranking."""
     text = clean_text(name).strip(' .,;:!?')
     if not text or len(text) > 160:
         raise ValueError('Введите название товара до 160 символов.')
     if UNSAFE.search(text):
         raise ValueError('Эта категория не поддерживается: выберите обычный гражданский товар.')
+    return text
+
+
+def normalize_product(name):
+    text = validate_product_name(name)
     if exact := _exact_kind(text):
         return exact
     precise = _product_noun_phrase(text) if ' ' in text else ''
@@ -424,7 +430,9 @@ def _discovered_products(value, *, demand_only=False):
         if demand_only and re.search(r'представ|выпуст|выпуска', match[0]):
             continue
         fragment = value[match.end():match.end() + 160].lstrip(' «"')
-        fragment = re.sub(r'^\d+(?:\s+\d{3})*\s+(?:штук\s+|единиц\s+)?', '', fragment)
+        fragment = re.sub(r'^\d+(?:\s+\d{3})*(?:[.,]\d+)?\s+'
+                          r'(?:(?:тыс\.?|млн\.?|млрд\.?|тысяч\w*|миллион\w*|миллиард\w*)\s+)?'
+                          r'(?:(?:штук\w*|шт\.?|единиц\w*|кг|тонн\w*|килограмм\w*)\s+)?', '', fragment)
         end = _PRODUCT_END.search(fragment)
         name = fragment[:end.start() if end else None].strip(' -—–"')
         if end and end[0] == ',' and any(' ' + word + ' ' in name for word in _PURPOSE):

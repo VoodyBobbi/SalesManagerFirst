@@ -8,6 +8,8 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
+from .geography import canonical_countries
+
 # Published portals, not a promise that an individual request succeeds.
 PUBLIC_SEEDS = {
     'procurement': {
@@ -15,11 +17,24 @@ PUBLIC_SEEDS = {
         'Казахстан': ('https://procurement.gov.kz/', 'https://goszakup.gov.kz/ru/'),
         'Кыргызстан': ('https://zakupki.gov.kg/popp/?lang=ru',),
         'Беларусь': ('https://goszakupki.by/', 'https://zakupki.butb.by/'),
+        'Армения': ('https://procurement.minfin.am/en/',),
+        'Азербайджан': ('https://etender.gov.az/', 'https://fed.az/az/tenderler'),
+        'Молдова': ('https://achizitii.md/ro/',),
+        'Таджикистан': ('https://eprocurement.gov.tj/en/searchanno', 'https://www.tenders.tj/'),
+        'Туркменистан': ('https://business.com.tm/ru/info/tendery',),
+        'Узбекистан': ('https://xarid.uzex.uz/',),
     },
     'catalog': {
         'Россия': ('https://gisp.gov.ru/goods/',),
         'Казахстан': ('https://qazindustry.gov.kz/v2/ru/ktp-register',),
         'Кыргызстан': ('https://export.gov.kg/index.php/ru/for-importers/exporters',),
+        'Беларусь': ('https://exportbelarus.by/',),
+        'Армения': ('https://www.spyur.am/en/', 'https://www.brand.am/'),
+        'Азербайджан': ('https://azexport.az/istehsalci',),
+        'Молдова': ('https://topexporters.invest.gov.md/en/bringing-moldovas-pride-to-the-world/',),
+        'Таджикистан': ('https://tajtrade.tj/menu/40?l=en',),
+        'Туркменистан': ('https://www.turkmenexporters.com.tm/en/',),
+        'Узбекистан': ('https://www.goldenpages.uz/',),
     },
 }
 
@@ -49,12 +64,18 @@ def _origin(url):
 # Reject session/account, actions and non-document downloads during discovery.
 _DENIED = re.compile(r'(?:^|[/_?&=.-])(?:login|logout|register|signup|signin|auth|oauth|password|account|cart|checkout|delete|edit|admin|captcha|session|token|payment)(?:$|[/_?&=.-])', re.I)
 _LISTING = re.compile(r'закуп|тендер|конкурс|поставщик|производител|предприят|каталог|реестр|экспорт[её]р|товар|объявлен|лот|procurement|tender|supplier|manufacturer|company|companies|catalog|register|registry|exporter|notice|contract|award|product|business|ausschreibung|lieferant|hersteller|unternehmen|verzeichnis|marchés publics|fournisseur|entreprise|annuaire|licitación|proveedor|fabricante|empresa|registro', re.I)
+_LOCAL_LISTING = re.compile(
+    r'закупк|пастаўшчык|вытворц|сатып ал|жеткізуш|өндіруш|өндіріс|сатып алуу|жеткирүүч|өндүрүүч|'
+    r'գնումներ|մրցույթ|մատակարար|արտադրող|ապրանք|satınalma|satın alma|təchizatçı|istehsalçı|istehsalci|'
+    r'məhsul|achiziți|achiziti|licitați|licitati|furnizor|producător|producator|compani|'
+    r'харид|ширкат|истеҳсол|молрасон|satyn al|bäsleşik|üpjün ediji|önüm|haryt|'
+    r'xarid|yetkazib beruv|ishlab chiqaruv|mahsulot|korxona|kompaniya', re.I)
 _DOCUMENT = re.compile(r'\.(?:pdf|zip|rar|exe|docx?|xlsx?|png|jpe?g|svg|css|js|mp4)(?:$|\?)', re.I)
 
 
 def source_urls(name, countries=None, configured=()):
     mapping = PUBLIC_SEEDS.get(name, {})
-    scope = mapping if countries is None else countries
+    scope = mapping if countries is None else canonical_countries(countries, preserve_order=True)
     values = [url for url in configured if isinstance(url, str) and _origin(url)] if isinstance(configured, (list, tuple)) else []
     values.extend(url for country in scope for url in mapping.get(country, ()))
     if name == 'catalog' and countries is None:
@@ -174,7 +195,8 @@ def navigation_links(html, page_url, limit=40):
                 or _DOCUMENT.search(target.path)):
             continue
         label = ' '.join(node.get_text(' ', strip=True).split())[:240]
-        if not _LISTING.search(label + ' ' + target.path):
+        keywords = label + ' ' + target.path
+        if not (_LISTING.search(keywords) or _LOCAL_LISTING.search(keywords)):
             continue
         result.setdefault(url, label)
         if len(result) >= limit:

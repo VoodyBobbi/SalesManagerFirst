@@ -55,10 +55,13 @@ def check(product_name, countries, timeout):
                     if source and source['url'] and clean_text(quote) in clean_text(source['text']):
                         evidence.append({'source': source['url'], 'passage': quote})
                 buyers.append({**{k: card[k] for k in ('name', 'url', 'country', 'reason')},
-                               'rule': profile.get('rule'), 'evidence': evidence})
+                               'rule': profile.get('rule'), 'evidence': evidence,
+                               'has_email': bool(card['sendable_email']), 'has_phone': bool(card['phone'])})
             result['buyers'] = buyers
+            result['buyers_with_contacts'] = sum(buyer['has_email'] or buyer['has_phone'] for buyer in buyers)
             result['ai_usage'] = store.one("SELECT COUNT(*) n FROM usage_log WHERE provider='gigachat'")['n']
-            result['positive_control_passed'] = bool(result['status'] == 'complete' and len(buyers) >= 2
+            result['positive_control_passed'] = bool(result['status'] in ('complete', 'complete_partial')
+                and len(buyers) >= 2 and result['buyers_with_contacts'] >= 2
                 and all(row['country'] in countries and row['evidence'] for row in buyers) and not result['ai_usage'])
         except Exception as exc:
             result = {'status': 'error', 'error': type(exc).__name__ + ': ' + str(exc),
