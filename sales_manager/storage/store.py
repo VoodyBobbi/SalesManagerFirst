@@ -37,8 +37,9 @@ WITH protected(id) AS (
                  OR q.status IN ('pending','deferred','running'))
                  OR ref.key IN ('discovery_source_id','structured_source_id'))
             AND (ref.key IN ('source_id','discovery_source_id','structured_source_id','market_source_id')
-                 OR ((ref.path LIKE '%.source_ids' OR ref.path LIKE '%.previous_source_ids')
-                     AND typeof(ref.key)='integer'))
+                 OR (typeof(ref.key)='integer' AND ref.parent IN (
+                     SELECT ids.id FROM json_tree(CASE WHEN json_valid(q.payload) THEN q.payload END) ids
+                     WHERE ids.type='array' AND ids.key IN ('source_ids','previous_source_ids'))))
             AND (ref.type='integer' OR (ref.type='text' AND ref.atom<>'' AND ref.atom NOT GLOB '*[^0-9]*'))
     UNION SELECT json_extract(details,'$.source_id') FROM audit_events
           WHERE event='contact_retired' AND json_valid(details)

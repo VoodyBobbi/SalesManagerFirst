@@ -380,6 +380,40 @@ def test_mediawiki_references_not_claimed_official():
     result = MediaWikiProvider(request).search('кофе', 'Россия')[0]
     assert result.metadata['discovery_urls'] == ['https://reference.example/']
     assert 'website' not in result.metadata
+    assert request.call_args.kwargs['params']['exchars'] == 1200
+
+
+@pytest.mark.parametrize('url,status,body,reason,retry_after', [
+    ('https://api.gdeltproject.org/api/v2/doc/doc', 429, 'rate limit', 'gdelt_rate_limit', 180),
+    ('https://api.gdeltproject.org/api/v2/doc/doc', 200, 'Please limit requests to one every 5 seconds',
+     'gdelt_rate_limit', 180),
+    ('https://overpass.private.coffee/api/interpreter', 200, '<p>runtime error: Unix_Socket::7</p>',
+     'overpass_backend_unavailable', 120),
+    ('https://ru.wikipedia.org/w/api.php', 403, 'Scripts should use an informative User-Agent',
+     'user_agent_rejected', 120),
+])
+def test_provider_diagnostics_keep_wire_status_and_safe_reason(monkeypatch, url, status, body, reason, retry_after):
+    from sales_manager.core import diagnostics
+    from sales_manager.research import providers
+
+    def handle(request):
+        if request.url.host == 'ru.wikipedia.org':
+            assert request.headers['User-Agent'] == providers.WIKIMEDIA_USER_AGENT
+            assert 'https://github.com/VoodyBobbi/SalesManagerFirst/issues' in request.headers['User-Agent']
+        return httpx.Response(status, text=body + ' secret-response-value', headers={'Retry-After': '180'})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(providers, '_provider_client', lambda **_: client)
+        with pytest.raises(ProviderError) as error:
+            json_http('GET', url)
+    assert error.value.http_status == status
+    assert error.value.retry_after == retry_after
+    with patch.object(diagnostics.logger, 'info') as write:
+        diagnostics.log_transport(httpx.URL(url).host, 'GET', time.monotonic(), error=error.value)
+    payload = json.loads(write.call_args.args[1])
+    assert payload['http_status'] == status
+    assert payload['reason'] == reason
+    assert 'secret-response-value' not in write.call_args.args[1]
 
 
 def test_rss_atom_parsing_and_cache_safe_content():

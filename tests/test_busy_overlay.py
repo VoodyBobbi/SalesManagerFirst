@@ -125,14 +125,14 @@ def test_mail_review_uses_worker_and_refreshes_after_partial_processing(window, 
     refreshed = []
     monkeypatch.setattr(window, 'refresh_companies', lambda: refreshed.append(list(updates)))
     window.mail_busy = True
-    window._save_mail_review([(1, True), (2, False)], resolve, 'Подтверждение ответов')
+    window._save_mail_review([(1, True), (2, False), (3, True)], resolve, 'Подтверждение ответов')
     try:
         qtbot.waitUntil(entered.is_set)
         assert window.mail_review_pending and window.tabs.isEnabled()
     finally:
         release.set()
     qtbot.waitUntil(lambda: not window.mail_review_pending)
-    assert refreshed == [[(1, True)]]
+    assert refreshed == [[(1, True), (3, True)]]
     window.mail_busy = False
 
 

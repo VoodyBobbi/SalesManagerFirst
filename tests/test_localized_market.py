@@ -93,3 +93,59 @@ def test_target_languages_preserve_sales_amounts_in_saved_text():
         assert (fact['value'], fact['unit'], fact['period'], fact['country']) == (value, unit, '2025', market)
         assert any(row['excerpt'] == text and row['country'] == market
                    for row in extract_observations(product, text, published_at='2026-04-15'))
+
+
+def test_english_claims_bind_market_amount_and_period_in_different_orders():
+    from sales_manager.research.geography import COUNTRY_NAMES
+    from sales_manager.research.market import extract_observations, market_product_kind
+
+    cases = (
+        ('Smartphone sales in Russia grew 20% in 2026.', 'смартфон', 'Россия', '2026', 20, 'percent'),
+        ('In Q1 2026, sales of game consoles in Latvia have risen by 12.5 percent.',
+         'игровая приставка', 'Latvia', '2026-Q1', 12.5, 'percent'),
+        ('In Kazakhstan, 1,250 irrigation valves were sold in March 2026.',
+         'irrigation valve', 'Казахстан', '2026-03', 1250, 'units'),
+        ('Silicone sealant sales reached 2,500 units in Russia during 2026.',
+         'silicone sealant', 'Россия', '2026', 2500, 'units'),
+    )
+    for text, expected, country, period, amount, unit in cases:
+        (product, fact), = localized_claims(text, COUNTRY_NAMES)
+        assert market_product_kind(product) == expected
+        assert (fact['country'], fact['period'], fact['value'], fact['unit']) == (country, period, amount, unit)
+        assert any(row['excerpt'] == text and row['period'] == period
+                   for row in extract_observations(product, text, published_at='2026-07-01'))
+
+    for text in (
+        'In Russia, smartphone sales for export grew 20% in 2026.',
+        'Smartphone sales in Russia and Germany grew 20% in 2026.',
+        'Smartphone sales in Russia did not grow 20% in 2026.',
+        'Smartphone sales in Russia are projected to grow 20% in 2026.',
+        'Smartphone sales in Russia reached 1200 in 2026.',
+        'Sales of smartphones and headphones in Russia grew 20% in 2026.',
+        'Smartphone sales in Russia grew 20% in 2026 and 2027.',
+        'The report was published in Russia, and smartphone sales grew 20% in 2026.',
+        'Sales in Russia in Q1 2026:\nSmartphone sales in Germany grew 20%.',
+        'Sales in Russia in Q1 2026:\nOverview\nSmartphone sales grew 20%.',
+    ):
+        assert not list(localized_claims(text, COUNTRY_NAMES))
+
+    text = 'Sales in Russia in Q1 2026:\nSmartphone sales grew 20%.\nWater pump sales grew 30%.'
+    (product, fact), = localized_claims(text, COUNTRY_NAMES)
+    assert (product, fact['country'], fact['period']) == ('смартфон', 'Россия', '2026-Q1')
+    assert fact['excerpt'] == 'Sales in Russia in Q1 2026:\nSmartphone sales grew 20%.'
+
+
+def test_html_sales_rows_bind_geography_and_units_to_each_product():
+    from sales_manager.research.market import _measurement_scope, article_text, extract_observations
+
+    template = '''<article><table><caption>{}</caption>
+        <tr><th>Market</th><th>Product</th><th>Year</th><th>Units sold</th></tr>
+        <tr><td>Armenia</td><td>Silicone sealants</td><td>2026</td><td>1,500</td></tr>
+        <tr><td>Russia</td><td>Smartphones</td><td>2025</td><td>2,400</td></tr>
+        </table></article>'''
+    article = article_text(template.format('Sales results'))
+    (fact,) = extract_observations('silicone sealant', article)
+    assert (fact['country'], fact['period'], fact['value']) == ('Армения', '2026', 1500)
+    assert _measurement_scope(fact) == 'выборка из таблицы источника'
+    assert not extract_observations('silicone sealant', article_text(template.format('Export sales')))
+    assert not extract_observations('silicone sealant', article_text(template.format('Projected results')))

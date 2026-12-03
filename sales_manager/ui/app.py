@@ -22,14 +22,16 @@ from shiboken6 import isValid
 from sales_manager import __version__
 from sales_manager.ai import AIService
 from sales_manager.mail import GMAIL_APP_PASSWORD_URL, MAIL_PROVIDERS, MailService, provider_settings
+from sales_manager.mail.service import MailReviewStale
 from sales_manager.research import ResearchService
 from sales_manager.research.access import credential_hash
 from sales_manager.research.geography import DEFAULT_COUNTRIES, canonical_countries, saved_research_countries
 from sales_manager.research.market import MARKET_PERIOD_LABEL, import_statistics, market_evidence, market_ranking
 from sales_manager.research.providers import (
-    ANONYMOUS_KEYED_PROVIDERS, InvalidKeyError, QuotaError, close_provider_http,
+    ANONYMOUS_KEYED_PROVIDERS, InvalidKeyError, QuotaError, RateLimitError, close_provider_http,
 )
 from sales_manager.research.reporting import coverage_message, market_summary
+from sales_manager.research.service import SOURCE_PAUSE_RECOVERY_HOURS
 from sales_manager.storage import Secrets, Store
 from sales_manager.storage.settings_save import apply_settings
 from sales_manager.storage.store import app_data_directory
@@ -212,6 +214,7 @@ class Window(QMainWindow):
         self.timer = QTimer(self)
         self.timer.setInterval(180_000)
         self.timer.timeout.connect(self.sync_mail)
+        self.timer.timeout.connect(self.start_maintenance)
         self.timer.start()
         self.close_timer = QTimer(self)
         self.close_timer.setInterval(150)
@@ -997,14 +1000,16 @@ class Window(QMainWindow):
             self.start_maintenance()
 
     def start_maintenance(self, *, startup=False):
-        if self._closing or self._foreground_worker is not None:
+        if self._closing or self._foreground_worker is not None or self.research_cancel is not None:
             return
         if self.store.legacy_review_pending():
             def reviewed(_):
                 self.refresh_companies()
                 self.start_maintenance()
-            self.submit(lambda emit: self.store.review_legacy_fit(), reviewed,
-                        busy_message='Проверяем сохранённые оценки компаний')
+            if self.submit(lambda emit: self.store.review_legacy_fit(), reviewed,
+                           busy_message='Проверяем сохранённые оценки компаний') is None and not self._closing:
+                # The periodic maintenance opportunity will see the pending review.
+                self.statusBar().showMessage('Проверка сохранённых оценок отложена.', 8000)
         elif self.maintenance_cancel is None and self.store.retention_due() and not self.recovery_timer.isActive():
             token = self.maintenance_cancel = threading.Event()
             def finished():
@@ -1057,16 +1062,23 @@ class Window(QMainWindow):
 
     def _recovery_run(self):
         runs = self.store.query("""SELECT r.id,r.kind,r.product_id,r.countries,r.reason,
+            (julianday(r.created_at)<julianday('now', ?)) AS old,
+            MAX(COALESCE(json_extract(q.payload,'$.phase'),'')!='search') AS local_work,
             MIN(CASE WHEN q.status IN ('pending','deferred') THEN MAX(
                 COALESCE(json_extract(q.payload,'$.ready_at'),0),
-                COALESCE(json_extract(q.payload,'$.lane_ready_at'),0)) ELSE 0 END) AS ready_at
-            FROM job_runs r LEFT JOIN job_queue q ON q.run_id=r.id AND q.status IN ('pending','deferred','running')
+                COALESCE(json_extract(q.payload,'$.lane_ready_at'),0),
+                COALESCE(json_extract(g.value,'$.retry_until'),0)) ELSE 0 END) AS ready_at
+            FROM job_runs r JOIN job_queue q ON q.run_id=r.id AND q.status IN ('pending','deferred','running')
                 AND (COALESCE(json_extract(q.payload,'$.phase'),'')!='fit_review' OR r.reason='ai_pending')
-            WHERE r.reason!='user' AND q.id IS NOT NULL AND (
+            LEFT JOIN settings g ON g.key='search.gdelt_pause' AND json_valid(g.value)
+                AND json_extract(q.payload,'$.provider')='gdelt'
+            WHERE r.reason!='user' AND NOT EXISTS (
+                SELECT 1 FROM job_runs newer WHERE newer.id>r.id AND newer.kind=r.kind
+                    AND newer.product_id IS r.product_id AND newer.countries=r.countries) AND (
                 r.status IN ('paused','interrupted','failed','running') OR
                 (r.status='complete_partial' AND r.reason IN ('ai_pending','source_cooldown')) OR
                 (r.status='complete' AND r.kind='market' AND q.status='deferred'))
-            GROUP BY r.id ORDER BY ready_at,r.id""")
+            GROUP BY r.id ORDER BY ready_at,r.id DESC""", (f'-{SOURCE_PAUSE_RECOVERY_HOURS} hours',))
         for run in runs:
             if run['id'] in self._recovery_attempted:
                 continue
@@ -1076,8 +1088,15 @@ class Window(QMainWindow):
                     not self.store.get_setting('ai.auto_assess', True)
                     or not getattr(self.ai, 'research_completions_allowed', lambda: False)()):
                 continue
-            if countries := saved_research_countries(run['countries']):
-                return run, countries
+            countries = saved_research_countries(run['countries'])
+            if not countries:
+                continue
+            if run['reason'] in ('cooldown', 'source_cooldown') and not run['local_work']:
+                active = (run['id'] == self._market_run_id if run['kind'] == 'market'
+                          else run['product_id'] == self.product_id and countries == self.countries)
+                if not active and (run['old'] or countries != self.countries):
+                    continue
+            return run, countries
         return None
 
     def schedule_recovery(self, *, minimum_delay=100):
@@ -1320,10 +1339,9 @@ class Window(QMainWindow):
     def check_startup_sources(self):
         if self._closing:
             return
-        # Open Exa and Firecrawl can be discovered by actual research without
-        # spending a request from their anonymous allowance at each startup.
-        names = iter(name for name in self.source_checks
-                     if name not in KEYED_SOURCES or name == 'tavily')
+        # Research and manual checks verify search without spending an
+        # authenticated credit or anonymous search allowance at startup.
+        names = iter(name for name in self.source_checks if name not in KEYED_SOURCES)
 
         def next_source():
             if self._closing:
@@ -1538,15 +1556,16 @@ class Window(QMainWindow):
     def _source_action(name, state, key):
         status = state.get('status')
         if status == InvalidKeyError.status:
-            return 'Проверьте API-ключ'
+            return 'Неверный API-ключ'
         if status == QuotaError.status:
-            return 'Лимит исчерпан'
-        if action := state.get('action'):
-            return action
-        if name == 'tavily' and not key:
+            return {'tavily': 'Кредиты исчерпаны', 'firecrawl': 'Кредиты исчерпаны',
+                    'exa': 'Кредиты исчерпаны', 'jina': 'Токены закончились'}.get(name, 'Лимит запросов исчерпан')
+        if status == 'Нет ключа' or (name in KEYED_SOURCES and name not in ANONYMOUS_KEYED_PROVIDERS and not key):
             return 'Введите API-ключ'
-        if name in ('serper', 'jina') or status == 'Отключён: оплата не проверена':
+        if status == 'Отключён: оплата не проверена':
             return 'Бесплатный доступ не подтверждён'
+        if status == RateLimitError.status:
+            return 'Временное ограничение запросов'
         if not status or status == 'Не проверен':
             return 'Нажмите «Проверить»'
         return 'Источник недоступен'
@@ -1968,8 +1987,18 @@ class Window(QMainWindow):
         self.mail_review_pending = True
 
         def save(emit):
+            stale = failed = 0
             for message_id, confirmed in decisions:
-                resolve(message_id, confirmed=confirmed)
+                try:
+                    resolve(message_id, confirmed=confirmed)
+                except MailReviewStale:
+                    stale += 1
+                except Exception as exc:
+                    failed += 1
+                    log_exception(context, exc)
+            if stale or failed:
+                return (f'Применено решений: {len(decisions) - stale - failed}. '
+                        f'Устарело: {stale}. Ошибок: {failed}.')
 
         def finished():
             self.mail_review_pending = False

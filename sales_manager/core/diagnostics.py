@@ -3,6 +3,7 @@ import logging
 import json
 import os
 import re
+import ssl
 import sqlite3
 import sys
 import time
@@ -64,9 +65,32 @@ def log_market(event, run_id, **fields):
     logger.info('market.%s %s', event, json.dumps({'run_id': run_id, **fields}, ensure_ascii=False))
 
 
-def log_transport(provider, operation, started, *, status=None, error=None, **fields):
+def log_transport(provider, operation, started, *, status=None, error=None, http_status=None, **fields):
+    if http_status is None:
+        http_status = status if type(status) is int else getattr(error, 'http_status', None)
     payload = {'provider': provider, 'operation': operation, 'seconds': round(time.monotonic() - started, 3),
-               'status': status, 'error': type(error).__name__ if error else None, **fields}
+               'status': status, 'http_status': http_status,
+               'error': type(error).__name__ if error else None, **fields}
+    if error is not None:
+        if reason := getattr(error, 'diagnostic_reason', None):
+            payload['reason'] = reason
+        # Exception messages can echo credentials, URLs, request bodies and
+        # local filenames. Log only exception types and numeric system codes.
+        seen, causes = set(), []
+        cause = error
+        while cause is not None and id(cause) not in seen:
+            seen.add(id(cause))
+            detail = {'type': type(cause).__name__}
+            if isinstance(cause, OSError):
+                for key in ('errno', 'winerror'):
+                    if type(value := getattr(cause, key, None)) is int:
+                        detail[key] = value
+            if isinstance(cause, ssl.SSLCertVerificationError) and type(
+                    code := getattr(cause, 'verify_code', None)) is int:
+                detail['verify_code'] = code
+            causes.append(detail)
+            cause = cause.__cause__ or cause.__context__
+        payload['causes'] = causes
     logger.info('research.transport %s', json.dumps(payload, ensure_ascii=False))
 
 def humanize_error(exc, error_id):

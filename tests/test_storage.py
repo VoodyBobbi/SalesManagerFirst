@@ -129,9 +129,9 @@ def test_retention_reclaims_space_preserves_evidence_and_archives_usage(tmp_path
     old, recent = '2020-01-15T12:00:00+00:00', now()
     product = store.ensure_product('Товар')['id']
     company = store.execute('INSERT INTO companies(name,created_at) VALUES(?,?)', ('Компания', recent))
-    offer_id, fit_id, market_id, cache_id, queued_id, flat_id, result_id, old_id, *latest = [
+    offer_id, fit_id, market_id, cache_id, queued_id, flat_id, result_id, array_id, nested_id, old_id, *latest = [
         store.put_source('https://example.org', text=str(index) + 'x' * 100000)
-        for index in range(10)
+        for index in range(12)
     ]
     store.execute('INSERT INTO offers(product_id,company_id,subject,body,source_ids,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
                   (product, company, 'Тема', 'Письмо', json.dumps([offer_id]), recent, recent))
@@ -151,7 +151,9 @@ def test_retention_reclaims_space_preserves_evidence_and_archives_usage(tmp_path
                   (run_id, 'company', json.dumps({'result': {'metadata': {'discovery_source_id': queued_id}}})))
     store.execute('INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,?)',
                   (run_id, 'discovery', json.dumps({'source_id': flat_id,
-                   'result': {'metadata': {'market_source_id': result_id}}}), 'done'))
+                   'source_ids': [array_id],
+                   'result': {'metadata': {'market_source_id': result_id, 'previous_source_ids': [str(nested_id)]}}}),
+                   'done'))
     store.execute("INSERT INTO audit_events(event,created_at) VALUES('research.failed',?),"
                   "('mail.user_confirmed_not_sent',?),('research.failed',?)", (old, old, recent))
     with store.db as db:
@@ -173,7 +175,7 @@ def test_retention_reclaims_space_preserves_evidence_and_archives_usage(tmp_path
         'month': '2020-01', 'tokens': 23, 'calls': 2}
     assert store.one('SELECT COUNT(*) AS count FROM usage_log')['count'] == 2
     assert {row['id'] for row in store.query('SELECT id FROM sources')} == {
-        offer_id, fit_id, market_id, cache_id, queued_id, flat_id, result_id, *latest}
+        offer_id, fit_id, market_id, cache_id, queued_id, flat_id, result_id, array_id, nested_id, *latest}
     assert store.one('SELECT id FROM sources WHERE id=?', (old_id,)) is None
     assert store.query('SELECT key FROM cache') == [{'key': 'page:v9:live'}]
     assert store.query('SELECT event FROM audit_events') == [

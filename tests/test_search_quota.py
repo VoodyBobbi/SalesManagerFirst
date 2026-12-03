@@ -135,3 +135,71 @@ def test_unproven_billing_blocks_source_regardless_of_quota(tmp_path, balance):
     keys['tavily_key'] = 'rotated-secret'
     assert service.provider_status('tavily')['quota'] is None
     store.close()
+
+
+@pytest.mark.parametrize(('plan_usage', 'key_usage', 'expected'), [(990, 1, 9), (1, 8, 1)])
+def test_tavily_rebases_independent_counter_without_releasing_uncertain_debit(plan_usage, key_usage, expected):
+    from sales_manager.research.access import reconcile_tavily_allowance, verify_free_access
+
+    account = {'current_plan': 'Researcher', 'plan_limit': 1000, 'plan_usage': 990,
+               'paygo_usage': 0, 'paygo_limit': 0}
+    key = {'usage': 8, 'limit': 10}
+    previous = verify_free_access('tavily', 'key', Mock(return_value={'account': account, 'key': key}))
+    previous.update(key_usage_floor=9, plan_usage_floor=991, remaining=1)
+    if key_usage == 1:
+        key['limit'] = 20  # The latest key limit applies to the new counter.
+    key['usage'], account['plan_usage'] = key_usage, plan_usage
+    refreshed = verify_free_access('tavily', 'key', Mock(return_value={'account': account, 'key': key}))
+    resolved = reconcile_tavily_allowance(refreshed, previous)
+    assert resolved['remaining'] == expected
+    assert resolved['key_usage_floor'] == key_usage + 1
+    assert resolved['plan_usage_floor'] == plan_usage + 1
+
+
+def test_tavily_concurrent_rejection_releases_only_its_own_credit(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from sales_manager.research import service as module
+    from sales_manager.research.access import verify_free_access
+    from sales_manager.research.providers import TavilyProvider, TransientProviderError
+    from sales_manager.storage import Store
+
+    store = Store(tmp_path / 'quota.sqlite3')
+    secrets = Mock(get=lambda _name: 'test-key')
+    setting = 'search.tavily_free_access'
+    account = {'key': {'usage': 0, 'limit': 2}, 'account': {'current_plan': 'Researcher',
+               'plan_usage': 0, 'plan_limit': 1000, 'paygo_usage': 0, 'paygo_limit': 0}}
+    store.set_setting(setting, verify_free_access('tavily', 'test-key', Mock(return_value=account)))
+    started, finish = Event(), Event()
+
+    def request(method, url, **kwargs):
+        if kwargs['json']['query'] == 'первый':
+            started.set()
+            assert finish.wait(5)
+            return {'results': []}
+        assert store.get_setting(setting)['remaining'] == 0
+        error = TransientProviderError('Не подключено')
+        error.request_not_sent = True
+        raise error
+
+    def search(query):
+        service = module.ResearchService(store, secrets)
+        try:
+            return TavilyProvider('test-key', service._json).search(query, 'Россия')
+        finally:
+            store.close()
+
+    monkeypatch.setattr(module, 'json_http', request)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(search, 'первый')
+        try:
+            assert started.wait(5)
+            with pytest.raises(TransientProviderError):
+                search('второй')
+            assert store.get_setting(setting)['remaining'] == 1
+        finally:
+            finish.set()
+        assert running.result(timeout=5) == []
+    assert store.get_setting(setting)['remaining'] == 1
+    assert store.one("SELECT SUM(credits) n FROM usage_log WHERE provider='tavily'")['n'] == 1
+    store.close()

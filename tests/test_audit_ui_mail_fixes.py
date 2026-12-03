@@ -320,3 +320,19 @@ def test_startup_recovery_obeys_ready_at_in_saved_context(window, monkeypatch, q
     assert calls == [(old, ['Беларусь'])]
     assert not window.recovery_timer.isActive()
     assert window.store.one('SELECT status FROM job_runs WHERE id=?', (old,))['status'] == 'complete'
+
+
+def test_recovery_ignores_expired_source_work_but_keeps_interrupted_pages(window):
+    history = '2020-01-15T12:00:00+00:00'
+    scope = json.dumps(window.countries, ensure_ascii=False)
+    old = window.store.execute("""INSERT INTO job_runs(kind,status,reason,countries,created_at,updated_at)
+        VALUES('market','paused','cooldown',?,?,?)""", (scope, history, now()))
+    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,'deferred')",
+                         (old, 'old', '{"phase":"search","provider":"gdelt"}'))
+    assert window._recovery_run() is None
+
+    current = window.store.execute("""INSERT INTO job_runs(kind,status,reason,countries,created_at,updated_at)
+        VALUES('market','interrupted','interrupted',?,?,?)""", (scope, now(), now()))
+    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,'running')",
+                         (current, 'page', '{"phase":"market_page"}'))
+    assert window._recovery_run()[0]['id'] == current

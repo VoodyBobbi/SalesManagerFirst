@@ -20,11 +20,15 @@ def fetch_quota(name, key, request):
     headers = {'Authorization': 'Bearer ' + key}
     if name == 'firecrawl':
         response = request('GET', 'https://api.firecrawl.dev/v2/team/credit-usage', headers=headers)
+        if not isinstance(response, dict):
+            return None
         data = response.get('data')
         if response.get('success') is not True or not isinstance(data, dict):
             return None
         return _number(data.get('remainingCredits'))
     response = request('GET', 'https://api.tavily.com/usage', headers=headers)
+    if not isinstance(response, dict):
+        return None
     account, api_key = response.get('account'), response.get('key')
     if not isinstance(account, dict) or not isinstance(api_key, dict):
         return None

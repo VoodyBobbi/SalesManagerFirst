@@ -1,4 +1,4 @@
-# SALES MANAGER FIRST — 1.4.17
+# SALES MANAGER FIRST — 1.4.18
 
 Приложение для Windows 11. Готовая сборка запускается из одного файла SalesManagerFirst.exe. Python 3.12 x64 нужен для разработки и сборки.
 

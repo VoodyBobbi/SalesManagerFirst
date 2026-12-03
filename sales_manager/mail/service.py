@@ -144,6 +144,10 @@ class MailCancelled(RuntimeError):
     """The user cancelled an ongoing mail operation."""
 
 
+class MailReviewStale(ValueError):
+    """A pending review has changed since it was presented."""
+
+
 class _CancellableMailRead(io.RawIOBase):
     """Poll for cancellation without exposing brief socket timeouts to BufferedReader."""
 
@@ -349,6 +353,7 @@ class MailService:
                     sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
+
 
     def _authentication_refused(self, account):
         # A previously verified password can be revoked. Require an explicit
@@ -1047,13 +1052,16 @@ class MailService:
                 AND lower(a.imap_host)=r.imap_host AND a.imap_port=r.imap_port
                 WHERE r.message_id=? AND r.dismissed=0""", (message_id,)).fetchone()
             if row is None:
-                raise ValueError('Письмо уже проверено или относится к другому ящику.')
+                raise MailReviewStale('Письмо уже проверено или относится к другому ящику.')
+            if db.execute('SELECT 1 FROM mail_messages WHERE message_id=?', (message_id,)).fetchone():
+                db.execute('DELETE FROM mail_reply_reviews WHERE message_id=?', (message_id,))
+                return False
             if not confirmed:
                 db.execute("UPDATE mail_reply_reviews SET dismissed=1,sender='',subject='' WHERE message_id=?", (message_id,))
                 return False
             parent = self._known_reply_parent(row['parent_id'], row['mailbox'])
             if not parent or (parent['product_id'], parent['company_id']) != (row['product_id'], row['company_id']):
-                raise ValueError('Цепочка письма изменилась. Проверьте ответ в почтовом ящике.')
+                raise MailReviewStale('Цепочка письма изменилась. Проверьте ответ в почтовом ящике.')
             inserted = db.execute("""INSERT OR IGNORE INTO mail_messages(product_id,company_id,message_id,in_reply_to,
                 direction,sender,recipient,subject,body,sent_at,is_reply) VALUES(?,?,?,?,'incoming',?,?,?,'',?,1)""",
                 (row['product_id'], row['company_id'], message_id, row['parent_id'], row['sender'], row['mailbox'],
@@ -1125,7 +1133,7 @@ class MailService:
                                 "WHERE direction='incoming' AND opt_out_review=1 AND id=? RETURNING sender",
                                 (message_id,)).fetchone()
             if result is None:
-                raise ValueError('Этот запрос на отписку уже проверен.')
+                raise MailReviewStale('Этот запрос на отписку уже проверен или больше недоступен.')
             if confirmed:
                 self._record_opt_out(db, result[0], 'Отказ по письму подтверждён пользователем',
                                      'mail.opt_out_confirmed')

@@ -470,6 +470,38 @@ def _specific_mentions(value):
             yield phrase, canonical
 
 
+_ENGLISH_GOODS_HEADS = frozenset('''
+    actuator adhesive appliance bearing belt bolt cable capacitor cartridge cement coating compressor
+    connector container converter cooler detergent display drill electrode engine fastener fiber fibre
+    filter gasket generator gearbox glass heater hose ink insulation inverter laminate lubricant
+    membrane meter mixer module motor nozzle panel pipe plate polymer powder pump relay resin rope
+    sanitaryware seal sealant sensor sheet solvent spring steel switch textile tile transformer
+    transistor tube turbine valve wire yarn
+'''.split())
+_ENGLISH_PRODUCT_MODIFIERS = re.compile(r'[a-z]+(?:-[a-z]+)*(?: [a-z]+(?:-[a-z]+)*){0,5}')
+_ENGLISH_NON_GOODS = frozenset('''
+    all and another any both each other some the these this those either neither various different
+    although because but nor or when where which who whose owned from made sold supplied
+    fall forecast free future had have has hypothetical if increased lease leasing lower may more
+    next no not only per plan projected rental rented reported rising sales than versus whether
+    assembled company export exported foreign international manufacturer production retailer seller
+    ammunition explosive explosives firearm firearms narcotics tobacco weapons
+'''.split())
+
+
+@lru_cache(maxsize=2048)
+def _english_product_kind(name):
+    """Keep a named physical product's qualifiers and normalize its countable head."""
+    if not _ENGLISH_PRODUCT_MODIFIERS.fullmatch(name):
+        return ''
+    *modifiers, last = name.split()
+    if _ENGLISH_NON_GOODS.intersection(re.split(r'[ -]', name)):
+        return ''
+    head = next((form for form in (last, last.removesuffix('s'), last.removesuffix('es'))
+                 if form in _ENGLISH_GOODS_HEADS), '')
+    return ' '.join((*modifiers, head)) if head else ''
+
+
 @lru_cache(maxsize=4096)
 def market_product_kind(name):
     """Require an identifiable type of good, while allowing new nominal groups."""
@@ -479,6 +511,8 @@ def market_product_kind(name):
     if exact := _exact_kind(value):
         return exact
     if exact := next((name for name, pattern in _MARKET_GROUP_PATTERNS.items() if pattern.fullmatch(value)), ''):
+        return exact
+    if exact := _english_product_kind(value):
         return exact
     # Match the head of a real type, including modifiers for brand or origin.
     # A qualifier for another good must never become that good's category.

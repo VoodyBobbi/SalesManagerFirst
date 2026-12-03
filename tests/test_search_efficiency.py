@@ -6,9 +6,29 @@ from types import SimpleNamespace
 
 import pytest
 
-from sales_manager.research.providers import PublicPagesProvider, SearchResult
+from sales_manager.research.providers import PublicPagesProvider, RateLimitError, SearchResult
 from sales_manager.research.service import MarketPassLimit, RSS_PAGE_BATCH, ResearchService
 from sales_manager.storage import Store, now
+
+
+def test_gdelt_pause_survives_new_service_without_another_request(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'gdelt.sqlite3')
+    try:
+        secrets = SimpleNamespace(get=lambda name, default='': default)
+        url = 'https://api.gdeltproject.org/api/v2/doc/doc'
+        first = ResearchService(store, secrets)
+        second = ResearchService(store, secrets)
+        def limited(*args, **kwargs):
+            raise RateLimitError('Сервер ограничил частоту.', retry_after=600)
+        monkeypatch.setattr(first, '_request_json', limited)
+        monkeypatch.setattr(second, '_request_json', lambda *args, **kwargs: pytest.fail('GDELT call during pause'))
+        with pytest.raises(RateLimitError):
+            first._json('GET', url, params={'query': 'first'})
+        with pytest.raises(RateLimitError) as error:
+            second._json('GET', url, params={'query': 'second'})
+        assert 590 < error.value.retry_after <= 600
+    finally:
+        store.close()
 
 
 def test_category_queries_continue_between_large_feed_batches(tmp_path, monkeypatch):

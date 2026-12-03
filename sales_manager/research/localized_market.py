@@ -1,13 +1,10 @@
-"""Conservative, explicit local-language sales claims.
-
-These grammars are an additional path, not translations inferred by a model.
-Only an entire claim with a named consumption market, product, period and
-reported sales or change in sales qualifies.
-"""
+"""Reported sales with a bound product, consumption market, value and period."""
 import re
 import unicodedata
+from collections import Counter
 from functools import lru_cache
 
+from .geography import COUNTRY_NAMES
 from .market_numbers import NUMBER, parse_number
 from .normalization import market_product_kind
 
@@ -125,7 +122,7 @@ _PRODUCTS_BY_LANGUAGE.update({
 })
 _COUNTRY = r'(?P<country>[^,;:.!?\d]{2,60}?)'
 _YEAR = r'(?P<year>20\d{2})'
-_NUMBER = r'(?P<amount>\d+(?:[.,]\d+)?)\s*%'
+_NUMBER = r'(?P<amount>' + NUMBER.pattern + r')\s*%'
 _THOUSAND = r'thousand|mille|mil|тыс\.?|тысяч\w*|мың|миң|հազար|min|ҳазор|müň|ming|mii'
 _MILLION = r'mio\.|million(?:en|s|es|i)?|mill(?:ió|o)n(?:es)?|млн\.?|mln\.?|мільён\w*|миллион\w*|միլիոն|milyon|milioane?'
 _BILLION = r'billion|млрд\.?|milyard|milliard|miliarde?'
@@ -140,7 +137,6 @@ _GRAMMAR_TEMPLATES = {
     'de': r'in\s+<country>\s+(?:stiegen|erhöhten sich)\s+die\s+verkäufe\s+von\s+<product>\s+(?:im jahr\s+)?<year>\s+um\s+<number>',
     'fr': r"en\s+<country>\s*,\s*les ventes\s+(?:de|d[’'])\s*<product>\s+ont augmenté de\s+<number>\s+en\s+<year>",
     'es': r'en\s+<country>\s*,\s*las ventas de\s+<product>\s+aumentaron\s+(?:un\s+|en\s+)?<number>\s+en\s+<year>',
-    'en': r'in\s+<country>\s*,\s*sales of\s+<product>\s+(?:rose|increased|grew) by\s+<number>\s+in\s+<year>',
     'it': r'in\s+<country>\s*,\s*le vendite di\s+<product>\s+sono aumentate del\s+<number>\s+nel\s+<year>',
     'nl': r'in\s+<country>\s*,\s*de verkoop van\s+<product>\s+steeg met\s+<number>\s+in\s+<year>',
     'pt': r'em\s+<country>\s*,\s*as vendas de\s+<product>\s+aumentaram\s+(?:em\s+)?<number>\s+em\s+<year>',
@@ -156,7 +152,6 @@ _GRAMMAR_TEMPLATES = {
 }
 _VOLUME_TEMPLATES = {
     'de': r'in\s+<country>\s+wurden\s+(?:im jahr\s+)?<year>\s+<units>\s+<product>\s+verkauft',
-    'en': r'in\s+<country>,\s*<units>\s+<product>\s+were sold in\s+<year>',
     'fr': r'en\s+<country>,\s*<units>\s+(?:de\s+)?<product>\s+ont été vendus? en\s+<year>',
     'es': r'en\s+<country>,\s*se vendieron\s+<units>\s+(?:de\s+)?<product>\s+en\s+<year>',
     'it': r'in\s+<country>,\s*sono stat[ie] vendut[ie]\s+<units>\s+(?:di\s+)?<product>\s+nel\s+<year>',
@@ -173,7 +168,7 @@ _VOLUME_TEMPLATES = {
     'uz': r'<country>da\s+<year>[- ]yilda\s+<units>\s+<product>\s+sotildi',
 }
 _VOLUME_GERMAN_YEAR_FIRST = r'<year>\s+wurden\s+in\s+<country>\s+<units>\s+<product>\s+verkauft'
-_PRODUCT = r"(?P<product>[^\W\d_]+(?:[ -][^\W\d_]+|['ʻ’][^\W\d_]+){0,6})"
+_PRODUCT = r"(?P<product>[^\W_]+(?:[ '-][^\W_]+){0,6})"
 _GRAMMARS = tuple((lang, metric, re.compile(template.replace('<country>', _COUNTRY)
     .replace('<product>', _PRODUCT)
     .replace('<year>', _YEAR).replace('<number>', _NUMBER).replace('<units>', _UNITS), re.I))
@@ -181,60 +176,212 @@ _GRAMMARS = tuple((lang, metric, re.compile(template.replace('<country>', _COUNT
                               ('sales', (*_VOLUME_TEMPLATES.items(), ('de', _VOLUME_GERMAN_YEAR_FIRST))))
     for lang, template in templates)
 
+_ENGLISH_COUNTRY = re.compile(r'(?<!\w)(?:in|across)\s+(?P<country>' + '|'.join(
+    re.escape(alias) for alias in sorted({_key(alias) for country, aliases in COUNTRY_NAMES.items()
+                                        for alias in (country, *aliases)}, key=lambda s: (-len(s), s))
+) + r')(?![\w-])')
+_MONTHS = ('january', 'february', 'march', 'april', 'may', 'june', 'july',
+           'august', 'september', 'october', 'november', 'december')
+_ENGLISH_PERIOD = re.compile(r'\b(?:in|during|for)\s+(?P<period>'
+    r'(?:(?P<section>q[1-4]|' + '|'.join(_MONTHS) + r')\s+)?(?P<year>20\d{2})'
+    r'(?!\w|[-–—/]\s*\d|\s+(?:to|and|or)\s+20\d{2}))')
+_CHANGE_VERB = r'(?:(?:have|has)\s+(?:risen|grown)|rose|grew|(?:(?:have|has)\s+)?(?:increased|climbed|expanded|jumped))'
+_LEVEL_VERB = r'(?:(?:have|has)\s+)?(?:reached|totall?ed|amounted\s+to)'
+_ENGLISH_AMOUNT = _UNITS.replace(r'дана|', r'units?|pieces?|дана|')
+_ENGLISH_PERCENT = _NUMBER.replace(r'\s*%', r'\s*(?:%|percent|per\s+cent)')
+_GROWTH_COUNTS = (
+    ('sales_growth', _CHANGE_VERB + r'\s+(?:by\s+)?' + _ENGLISH_PERCENT),
+    ('sales', _LEVEL_VERB + r'\s+' + _ENGLISH_AMOUNT.removesuffix('?')),
+)
+_ENGLISH_ASSERTIONS = tuple((metric, re.compile(subject + r'\s+' + predicate))
+    for metric, predicate in _GROWTH_COUNTS
+    for subject in (r'(?:(?:the\s+)?sales\s+of\s+)' + _PRODUCT, _PRODUCT + r'\s+sales')) + (
+    ('sales', re.compile(_ENGLISH_AMOUNT + r'\s+(?:of\s+)?' + _PRODUCT + r'\s+(?:were|was)\s+sold')),)
+_ENGLISH_SALES = re.compile(r'\b(?:sales|sold)\b')
+_SALES_HEADING = re.compile(r'(?:reported\s+)?sales(?:\s+results)?\s+((?:in|across)\s+[^:]{3,110}):')
+_ENGLISH_DISQUALIFIERS = re.compile(
+    r"\b(?:if|forecast\w*|project(?:ed|ion)\w*|would|could|will|might|expect\w*|plan\w*|"
+    r"never|not|no|exports?|exported|shipments?|manufactured|produced|"
+    r"compared|versus|vs|throughout)\b|\bmay\b(?!\s+20\d{2}\b)")
+_YEAR_PREFIX = re.compile(r'^\s*(?P<year>20\d{2})\s*[,–—:]\s*')
+_TABLE_FIELDS = {
+    'country': re.compile(r'(?:country of sale|market|рынок|страна сбыта)'),
+    'product': re.compile(r'(?:product(?: group)?|goods|товар(?:ная группа)?|продукция)'),
+    'period': re.compile(r'(?:period|year|год|период)'),
+    'sales': re.compile(r'(?:units sold|sales,? units|продано,? шт\.?|продажи,? шт\.?)'),
+    'sales_growth': re.compile(r'(?:sales growth,? %|sales growth \(%\)|рост продаж,? %|рост продаж \(%\))'),
+}
+_TABLE_PERIOD_VALUE = re.compile(r'20\d{2}(?:-q[1-4]|-(?:0[1-9]|1[0-2]))?')
+_TABLE_RISK = re.compile(r'\b(?:forecast\w*|project(?:ed|ion)\w*|estimate\w*|exports?|shipments?|production|'
+                         r'прогноз\w*|ожида\w*|экспорт\w*|отгруз\w*|импорт\w*|производств\w*)\b', re.I)
+
+
+def _table_fields(labels):
+    fields = [next((field for field, matcher in _TABLE_FIELDS.items() if matcher.fullmatch(_key(label))), '')
+              for label in labels]
+    return fields if (len(fields) == 4 and {'country', 'product', 'period'} <= set(fields)
+                      and {'sales', 'sales_growth'}.intersection(fields)) else ()
+
+
+def market_table_rows(table):
+    """Keep four-column rows whose own labels fix the meaning of each value."""
+    if table.find('table') or table.select_one('[colspan], [rowspan]'):
+        return ()
+    caption = table.caption.get_text(' ', strip=True) if table.caption else ''
+    heading = table.find_previous_sibling(('h1', 'h2', 'h3', 'h4', 'p'))
+    if _TABLE_RISK.search(caption) or (heading and _TABLE_RISK.search(heading.get_text(' ', strip=True))):
+        return ()
+    rows = table.find_all('tr', limit=201)
+    if len(rows) < 2:
+        return ()
+    headers = rows[0].find_all('th', recursive=False)
+    if len(headers) != len(rows[0].find_all(('th', 'td'), recursive=False)):
+        return ()
+    labels = [header.get_text(' ', strip=True) for header in headers]
+    if not _table_fields(labels):
+        return ()
+    result = []
+    for row in rows[1:]:
+        cells = [cell.get_text(' ', strip=True) for cell in row.find_all(('th', 'td'), recursive=False)]
+        if len(cells) == 4 and all(0 < len(cell) <= 100 and not set(':|').intersection(cell) for cell in cells):
+            result.append(' | '.join(f'{label}: {cell}' for label, cell in zip(labels, cells)))
+    return result
+
+
+def _table_slots(sentence):
+    if ' | ' not in sentence:
+        return None
+    labels, values = zip(*(field.partition(': ')[::2] for field in sentence.split(' | ')))
+    fields = _table_fields(labels)
+    if not fields:
+        return None
+    groups = dict(zip(fields, values))
+    metric = 'sales_growth' if 'sales_growth' in groups else 'sales'
+    amount = groups.pop(metric)
+    if metric == 'sales_growth':
+        amount = amount.removesuffix('%').rstrip()
+    if not (_TABLE_PERIOD_VALUE.fullmatch(groups['period']) and NUMBER.fullmatch(amount)):
+        return None
+    language = 'ru' if re.search(r'[а-я]', ' '.join(labels)) else 'en'
+    return language, metric, {**groups, 'amount': amount, 'period': groups['period'].upper()}
+
+
+def has_market_table_labels(text):
+    return ' | ' in text and bool(_table_slots(_key(text)))
+
+
+def _english_slots(sentence, rejected):
+    if not (_ENGLISH_SALES.search(sentence) and NUMBER.search(sentence)):
+        return
+    countries = list(_ENGLISH_COUNTRY.finditer(sentence))
+    periods = list(_ENGLISH_PERIOD.finditer(sentence))
+    if not periods and (year := _YEAR_PREFIX.match(sentence)):
+        periods.append(year)
+    if _ENGLISH_DISQUALIFIERS.search(sentence):
+        rejected['localized_non_demand_context'] += 1
+        return
+    if len(countries) != 1 or len(periods) != 1:
+        rejected['localized_geography_unproven' if len(countries) != 1 else 'localized_period_unproven'] += 1
+        return
+    country, period = countries[0], periods[0]
+    section = period.groupdict().get('section')
+    date = period['year']
+    if section:
+        date += '-' + (section.upper() if section.startswith('q') else f'{_MONTHS.index(section) + 1:02d}')
+    # Keep every other word. An unrelated actor, another market, an export
+    # qualifier or a second measure cannot silently vanish during binding.
+    fragments = []
+    left = 0
+    for match in sorted((country, period), key=lambda item: item.start()):
+        fragments.append(sentence[left:match.start()].strip(' ,'))
+        left = match.end()
+    fragments.append(sentence[left:].strip(' ,'))
+    assertion = ' '.join(filter(None, fragments))
+    for metric, grammar in _ENGLISH_ASSERTIONS:
+        if match := grammar.fullmatch(assertion):
+            return 'en', metric, {**match.groupdict(), 'country': country['country'], 'period': date}
+    rejected['localized_metric_unproven'] += 1
+
+
+def _measurement(groups, language, metric, context):
+    value = parse_number(groups['amount'], context, language=language)
+    unit = 'percent' if metric == 'sales_growth' else 'units'
+    if metric == 'sales' and value is not None:
+        scale = (groups.get('scale') or '').strip()
+        if re.fullmatch(_THOUSAND, scale):
+            value *= 1_000
+        elif re.fullmatch(_MILLION, scale):
+            value *= 1_000_000
+        elif re.fullmatch(_BILLION, scale):
+            value *= 1_000_000_000
+        measure = groups.get('unit') or ''
+        if re.fullmatch(_KILOGRAM, measure):
+            unit = 'kg'
+        elif re.fullmatch(_TONNE, measure):
+            unit = 'kg'
+            value *= 1_000
+    if (value is not None and 0 < value <= (10000 if metric == 'sales_growth' else 1e12)
+            and (unit != 'units' or value.is_integer())):
+        return value, unit
+
 
 def multilingual_market_hint(text):
     return bool(re.search(
         r'\b(?:прададзена|сатылды|сатылым\w*|сатуу|վաճառ\w*|satış\w*|satılıb|vânzări\w*|vândut\w*|'
         r'фурӯш\w*|фурӯхта|satuw\w*|satyldy|sotuv\w*|sotildi|'
         r'verkauf\w*|verkäuf\w*|absatz\w*|marktdaten\w*|umsatz\w*|ventes|vendus?|ventas|vendieron|'
-        r'vendite|verkocht|vendas|sold)\b', text, re.I))
+        r'vendite|verkocht|vendas|sales|sold)\b', text, re.I))
 
 @lru_cache(maxsize=256)
 def _claims(text):
     # Decimal punctuation never splits a sentence, and a clause with
     # additional qualifiers must not be mistaken for an exact observation.
     output = []
+    rejected = Counter()
+    heading = None
     for sentence in re.split(r'(?<!\bmio\.)(?<!\bмлн\.)(?<!\bmln\.)(?<!\bтыс\.)(?<!\bшт\.)(?<=[.!?։])\s+|[\r\n]+',
                              text, flags=re.I):
+        prior, heading = heading, None
         excerpt = sentence.strip()
         if not excerpt or excerpt.endswith('?') or len(excerpt) > 400:
             continue
         candidate = _key(excerpt.rstrip('.!։'))
-        for language, metric, grammar in _GRAMMARS:
-            match = grammar.fullmatch(candidate)
-            if not match:
-                continue
-            name = match['product']
-            product = _PRODUCTS_BY_LANGUAGE[language].get(name) or market_product_kind(name)
-            if not product:
-                continue
-            value = parse_number(match['amount'], candidate, language=language)
-            unit = 'percent' if metric == 'sales_growth' else 'units'
-            if metric == 'sales' and value is not None:
-                scale = (match['scale'] or '').strip()
-                if re.fullmatch(_THOUSAND, scale):
-                    value *= 1_000
-                elif re.fullmatch(_MILLION, scale):
-                    value *= 1_000_000
-                elif re.fullmatch(_BILLION, scale):
-                    value *= 1_000_000_000
-                measure = match['unit'] or ''
-                if re.fullmatch(_KILOGRAM, measure):
-                    unit = 'kg'
-                elif re.fullmatch(_TONNE, measure):
-                    unit = 'kg'
-                    value *= 1_000
-            if (value is not None and 0 < value <= (10000 if metric == 'sales_growth' else 1e12)
-                    and (unit != 'units' or value.is_integer())):
-                output.append((product, _key(match['country']),
-                               match['year'], value, metric, unit, excerpt))
-            break
-    return tuple(output)
+        if match := _SALES_HEADING.fullmatch(candidate):
+            heading = (match[1], excerpt)
+            continue
+        slots = _table_slots(candidate) or next((
+            (language, metric, match.groupdict()) for language, metric, grammar in _GRAMMARS
+            if (match := grammar.fullmatch(candidate))), None)
+        if slots is None:
+            if prior and not (_ENGLISH_COUNTRY.search(candidate) or _ENGLISH_PERIOD.search(candidate)
+                              or _YEAR_PREFIX.match(candidate)):
+                slots = _english_slots(candidate + ' ' + prior[0], rejected)
+                excerpt = prior[1] + '\n' + excerpt
+            else:
+                slots = _english_slots(candidate, rejected)
+        if slots is None:
+            continue
+        language, metric, groups = slots
+        name = groups['product']
+        product = _PRODUCTS_BY_LANGUAGE.get(language, {}).get(name) or market_product_kind(name)
+        if not product:
+            rejected['localized_product_unproven'] += 1
+        elif measurement := _measurement(groups, language, metric, candidate):
+            value, unit = measurement
+            output.append((product, _key(groups['country']), groups.get('period') or groups['year'],
+                           value, metric, unit, excerpt))
+        else:
+            rejected['localized_value_invalid'] += 1
+    return tuple(output), tuple(rejected.items())
 
 
-def localized_claims(text, country_names, published_at=''):
+def localized_claims(text, country_names, published_at='', *, reject=None):
     """Resolve geographic names exactly; conflicting aliases are not guessed."""
-    claims = _claims(text)
+    claims, rejected = _claims(text)
+    if reject is not None:
+        for reason, count in rejected:
+            for _ in range(count):
+                reject(reason)
     if not claims:
         return
     names = {}
@@ -248,3 +395,5 @@ def localized_claims(text, country_names, published_at=''):
             yield product, dict(metric=metric, value=value, unit=unit, period=year,
                                 country=next(iter(matches)), published_at=published_at,
                                 excerpt=excerpt, measured=True)
+        elif reject is not None:
+            reject('localized_geography_unproven')

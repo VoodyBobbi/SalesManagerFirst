@@ -10,12 +10,15 @@ import time
 from .quota import _number
 
 
-PROOF_VERSION = 'free-access-v1'
+PROOF_VERSION = 'free-access-v2'
 PROOF_TTL = 600
+TAVILY_USAGE_URL = 'https://api.tavily.com/usage'
+TAVILY_SEARCH_COST = 1
 DOCUMENTATION = {
     'tavily': (
         'https://docs.tavily.com/documentation/api-reference/endpoint/usage',
         'https://docs.tavily.com/documentation/api-credits',
+        'https://help.tavily.com/articles/8298987937-billing-credits-usage-limits',
     ),
     'firecrawl': (
         'https://docs.firecrawl.dev/api-reference/endpoint/credit-usage',
@@ -26,7 +29,7 @@ DOCUMENTATION = {
         'https://exa.ai/docs/admin/billing',
     ),
     'serper': ('https://serper.dev/',),
-    'jina': ('https://docs.jina.ai/', 'https://jina.ai/api-dashboard/pricing/'),
+    'jina': ('https://jina.ai/reader/', 'https://jina.ai/legal'),
 }
 
 
@@ -41,14 +44,16 @@ def free_access_allowed(name, key, record):
     remaining = _number(record.get('remaining'))
     expiry = _number(record.get('expires_at'))
     checked = _number(record.get('checked_at'))
+    cost = _number(record.get('search_cost'))
     stamp = time.time()
     return bool(record.get('allowed') is True and record.get('provider') == name
-                and name == 'tavily'
                 and record.get('proof_version') == PROOF_VERSION
+                and record.get('billing_mode') == 'free_no_overage'
+                and record.get('billing_scope') == f'{name}/search'
                 and record.get('key_hash') == credential_hash(key)
                 and checked is not None and 0 <= stamp - checked <= PROOF_TTL
                 and expiry is not None and stamp < expiry <= checked + PROOF_TTL
-                and remaining is not None and remaining >= 1)
+                and cost is not None and 0 < cost <= (remaining if remaining is not None else 0))
 
 
 def free_access_valid(record, key):
@@ -74,7 +79,7 @@ def verify_free_access(name, key, request):
         result['reason'] = 'Введите API-ключ.'
         return result
     if name == 'tavily':
-        response = request('GET', 'https://api.tavily.com/usage',
+        response = request('GET', TAVILY_USAGE_URL,
                            headers={'Authorization': 'Bearer ' + key})
         account = response.get('account') if isinstance(response, dict) else None
         api_key = response.get('key') if isinstance(response, dict) else None
@@ -107,10 +112,15 @@ def verify_free_access(name, key, request):
         available = plan_limit - plan_usage
         if not unlimited_key:
             available = min(available, key_limit - key_usage)
-        result['remaining'] = max(0, available)
+        result['remaining'] = result['reported_remaining'] = max(0, available)
         result['reported_key_usage'] = key_usage
         result['reported_plan_usage'] = plan_usage
-        result['allowed'] = result['remaining'] >= 1
+        result['key_limit'] = key_limit
+        result['plan_limit'] = plan_limit
+        result['billing_mode'] = 'free_no_overage'
+        result['billing_scope'] = 'tavily/search'
+        result['search_cost'] = TAVILY_SEARCH_COST
+        result['allowed'] = result['remaining'] >= TAVILY_SEARCH_COST
         result['reason'] = ('Tavily: подтверждён бесплатный Researcher, Pay-as-you-go отключён.'
                             if result['allowed'] else 'Tavily: бесплатная квота исчерпана. Используются остальные источники.')
         return result
@@ -127,33 +137,48 @@ def verify_free_access(name, key, request):
                             'Pay-as-you-go. Поиск с ключом не включён; доступен поиск без ключа.')
         return result
     reasons = {
-        'exa': 'Exa: API остатка не подтверждает происхождение бесплатных кредитов и запрет автосписаний. Поиск с ключом не включён.',
-        'serper': 'Serper: нет документированной проверки, отличающей бесплатные запросы от купленных кредитов. Поиск с ключом не включён.',
-        'jina': ('Jina: бесплатный тариф предназначен для некоммерческого использования. '
-                 'Опубликованный API не подтверждает условия коммерческого доступа без списаний. Поиск с ключом не включён.'),
+        'exa': 'Exa: бесплатный доступ с ключом не подтверждён. API остатка требует служебный ключ и не сообщает тариф или статус автопополнения.',
+        'serper': 'Serper: бесплатный доступ не подтверждён. Нет документированной проверки остатка бесплатных запросов отдельно от купленных кредитов.',
+        'jina': ('Jina: бесплатный доступ не подтверждён. Документированный API не сообщает остаток '
+                 'бесплатных токенов и статус автопополнения.'),
     }
     result['reason'] = reasons.get(name, 'Для этого источника нет проверки бесплатного доступа.')
     return result
 
 
 def reconcile_tavily_allowance(record, previous):
-    """Keep debits not yet reflected in Tavily's aggregate account counters."""
-    reported = record.get('reported_key_usage')
-    if record.get('key_hash') != previous.get('key_hash'):
+    """Rebase each counter while carrying debits it has yet to confirm."""
+    if record.get('key_hash') != previous.get('key_hash') or 'key_usage_floor' not in previous:
         return record
-    floor = previous.get('key_usage_floor')
-    if floor is None:
+    key_usage = record.get('reported_key_usage')
+    plan_usage = record.get('reported_plan_usage')
+    if key_usage is None or plan_usage is None:
+        return {**record, **{field: previous[field] for field in
+                            ('key_usage_floor', 'plan_usage_floor', 'reported_key_usage', 'reported_plan_usage')
+                            if field in previous}}
+    old_key = previous.get('reported_key_usage', 0)
+    old_plan = previous.get('reported_plan_usage', 0)
+    pending_key = max(0, previous['key_usage_floor'] - old_key)
+    pending_plan = max(0, previous.get('plan_usage_floor', old_plan + pending_key) - old_plan)
+    key_added = max(0, key_usage - old_key)
+    plan_added = max(0, plan_usage - old_plan)
+    # Account usage can increase from another key. It reconciles our debits
+    # only when our key also shows the increase. A decrease is not a debit.
+    return tavily_balance({**record, 'key_usage_floor': key_usage + max(0, pending_key - key_added),
+                           'plan_usage_floor': plan_usage + max(0, pending_plan - min(key_added, plan_added))})
+
+
+def tavily_balance(record):
+    """Apply local floors to the latest reported plan and key limits."""
+    if record.get('billing_mode') != 'free_no_overage' or record.get('server_blocked'):
         return record
-    if reported is None:
-        # A failed billing check must not discard outstanding reservations.
-        return {**record, **{key: previous[key] for key in
-                            ('key_usage_floor', 'reported_key_usage', 'reported_plan_usage') if key in previous}}
-    if (reported < previous.get('reported_key_usage', 0)
-            and record['reported_plan_usage'] < previous.get('reported_plan_usage', 0)):
-        return record
-    outstanding = max(0, floor - reported)
-    if not outstanding:
-        return record
-    remaining = max(0, record['remaining'] - outstanding)
-    return {**record, 'key_usage_floor': floor, 'remaining': remaining, 'allowed': remaining >= 1,
-            'reason': record['reason'] if remaining else 'Tavily: ожидается подтверждение остатка кредитов.'}
+    key_usage = record.get('key_usage_floor', record['reported_key_usage'])
+    plan_usage = record.get('plan_usage_floor', record['reported_plan_usage'])
+    available = record['plan_limit'] - plan_usage
+    if record['key_limit'] is not None:
+        available = min(available, record['key_limit'] - key_usage)
+    allowed = available >= TAVILY_SEARCH_COST
+    reason = ('Tavily: подтверждён бесплатный тариф Researcher.' if allowed else
+              'Tavily: кредиты исчерпаны.' if not record['reported_remaining'] else
+              'Tavily: ожидается подтверждение остатка кредитов.')
+    return {**record, 'remaining': max(0, available), 'allowed': allowed, 'reason': reason}

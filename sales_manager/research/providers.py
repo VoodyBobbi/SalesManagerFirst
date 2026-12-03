@@ -6,12 +6,15 @@ import re
 import ssl
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from dataclasses import asdict, dataclass, field
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import httpx
+
+from sales_manager import __version__
 
 from .normalization import COUNTRY_CODES, COUNTRY_QIDS, osm_filters
 from .geography import COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, REGIONS, canonical_countries
@@ -30,19 +33,26 @@ KEYLESS_PROVIDERS = {'overpass': 'OpenStreetMap / Overpass', 'gdelt': 'GDELT',
                      'catalog': 'Публичные каталоги', 'procurement': 'Публикации закупок',
                      'comtrade': 'UN Comtrade — импорт товаров'}
 NO_SOURCES_MESSAGE = 'Сейчас нет доступных источников поиска.'
-OVERPASS_URL = 'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+OVERPASS_URL = 'https://maps.vk.com/osm/tools/overpass/api/interpreter'
 OVERPASS_ENDPOINTS = (OVERPASS_URL, 'https://overpass-api.de/api/interpreter',
                       'https://overpass.private.coffee/api/interpreter')
 OVERPASS_HOSTS = frozenset(urlsplit(url).hostname for url in OVERPASS_ENDPOINTS)
+GDELT_URL = 'https://api.gdeltproject.org/api/v2/doc/doc'
+WIKIDATA_URL = 'https://www.wikidata.org/w/api.php'
+WIKIMEDIA_USER_AGENT = (
+    f'SalesManagerFirstBot/{__version__} (https://github.com/VoodyBobbi/SalesManagerFirst/issues)'
+)
+
 
 class ProviderError(RuntimeError):
     status = 'Недоступен'
     http_status = None
     request_not_sent = False
-    def __init__(self, message, status=None, retry_after=120):
+    def __init__(self, message, status=None, retry_after=120, *, reason=None):
         super().__init__(message)
         self.status = status or type(self).status
         self.retry_after = retry_after
+        self.diagnostic_reason = reason
 
 class NoSourcesError(ProviderError):
     def __init__(self, reason=''):
@@ -72,46 +82,59 @@ class CertificateProviderError(ProviderError):
 
 def retry_seconds(value, default=60):
     try:
-        return max(1, float(value))
+        delay = float(value)
     except (TypeError, ValueError):
         try:
-            return max(1, parsedate_to_datetime(value).timestamp() - time.time())
+            delay = parsedate_to_datetime(value).timestamp() - time.time()
         except (TypeError, ValueError, OverflowError):
             return default
+    return max(1, delay) if math.isfinite(delay) else default
 
 def check_response(status, data, headers=None):
     """Never log a provider body: it may echo credentials or the request."""
     headers = headers or {}
-    body = json.dumps(data, ensure_ascii=False).casefold() if data else ''
+    body = json.dumps(data, ensure_ascii=False).casefold() if status >= 400 and data else ''
+    retry_after = headers.get('retry-after') or headers.get('Retry-After')
     quota = any(word in body for word in ('quota_exceeded', 'insufficient credits', 'not enough credits',
                  'no credits remaining', 'credits exhausted', 'quota exhausted', 'usage limit exceeded',
                  'monthly limit', 'credit balance', 'run out of credits'))
     if status in (402, 432, 433) or (status >= 400 and quota):
-        raise QuotaError('Бесплатный лимит исчерпан. Продолжаем поиск через другие источники.', retry_after=86400)
+        raise QuotaError('Бесплатный лимит исчерпан. Продолжаем поиск через другие источники.',
+                         retry_after=86400, reason='quota_exhausted')
     if status == 401:
-        raise InvalidKeyError('Ключ неверный или отозван. Замените его в настройках.', retry_after=86400)
+        raise InvalidKeyError('Ключ неверный или отозван. Замените его в настройках.',
+                              retry_after=86400, reason='authentication_rejected')
     if status == 429:
-        delay = retry_seconds(headers.get('retry-after') or headers.get('Retry-After'))
-        raise RateLimitError('Временное ограничение запросов. Источник отложен; используем другие.', retry_after=delay)
+        raise RateLimitError('Временное ограничение запросов. Источник отложен.',
+                             retry_after=retry_seconds(retry_after), reason='http_rate_limit')
     if status == 403:
         if any(word in body for word in ('invalid api key', 'invalid_api_key', 'unauthorized api key')):
-            raise InvalidKeyError('Ключ неверный или отозван. Замените его в настройках.', retry_after=86400)
-        raise ProviderError('Доступ запрещён. Проверьте права ключа и ограничения сервиса.')
+            raise InvalidKeyError('Ключ неверный или отозван. Замените его в настройках.',
+                                  retry_after=86400, reason='authentication_rejected')
+        reason = 'user_agent_rejected' if 'informative user-agent' in body else 'access_denied'
+        raise ProviderError('Источник отклонил доступ.', reason=reason)
     if status >= 500:
-        raise TransientProviderError('Сервер временно недоступен. Найденное сохранено; используем другие источники.')
+        raise TransientProviderError('Сервер временно недоступен. Найденное сохранено.',
+                                     retry_after=retry_seconds(retry_after, default=120),
+                                     reason='http_server_error')
     if status >= 400:
-        raise ProviderError('Источник отклонил запрос. Проверьте настройки подключения.')
+        raise ProviderError('Источник отклонил запрос.', reason='http_request_rejected')
+    if not 200 <= status < 300:
+        raise InvalidResponseError('Источник вернул неожиданный HTTP-ответ.', reason='unexpected_http_status')
     error = data.get('error') if isinstance(data, dict) else None
     if error:
         code = error.get('code', '') if isinstance(error, dict) else str(error)
         if code in ('ratelimited', 'maxlag'):
-            raise RateLimitError('Источник временно ограничил запросы.', retry_after=60)
-        raise InvalidResponseError('Источник вернул ошибку вместо результатов.')
+            raise RateLimitError('Источник временно ограничил запросы.',
+                                 retry_after=retry_seconds(retry_after), reason=code)
+        reason = code if code in ('badvalue', 'paramvalidator-badvalue', 'badsearch', 'search-error') else 'api_error'
+        raise InvalidResponseError('Источник вернул ошибку вместо результатов.', reason=reason)
 
 def rows(data, key):
-    value = data.get(key)
+    value = data.get(key) if isinstance(data, dict) else None
     if not isinstance(value, list):
-        raise InvalidResponseError('Некорректный ответ: отсутствует список результатов.')
+        raise InvalidResponseError('Некорректный ответ: отсутствует список результатов.',
+                                   reason='invalid_result_list')
     return value
 
 @dataclass
@@ -129,6 +152,7 @@ class SearchResult:
 _http_client = None
 _public_http_client = None
 _http_client_lock = threading.Lock()
+_wiki_locks = {}
 
 
 def _provider_client(*, public_search=False):
@@ -181,52 +205,120 @@ def _event_stream_response(data, response_id):
     return None
 
 
+class _ResponseData(dict):
+    """Keep HTTP metadata outside the response fields stored in the cache."""
+
+    def __init__(self, value, http_status):
+        super().__init__(value)
+        self.http_status = http_status
+
+
+def _check_non_json(status, content, headers, *, gdelt, overpass):
+    body = content[:4096].decode('utf-8', errors='replace').casefold()
+    retry_after = headers.get('retry-after')
+    if gdelt and ('limit requests to one every' in body or 'too many requests' in body):
+        raise RateLimitError('GDELT временно ограничил запросы.',
+                             retry_after=retry_seconds(retry_after, default=120), reason='gdelt_rate_limit')
+    check_response(status, body, headers)
+    if overpass and 'runtime error:' in body:
+        raise TransientProviderError('Сервер Overpass не выполнил запрос.',
+                                     reason=_overpass_failure_reason(body))
+    if gdelt and any(marker in body for marker in ('your query was', 'your search phrase',
+                                                   'boolean or', 'phrase is too short')):
+        raise ProviderError('GDELT отклонил выражение поиска.', reason='gdelt_invalid_query')
+    raise InvalidResponseError('Источник вернул некорректный JSON.',
+                               reason='html_instead_of_json' if body.lstrip().startswith('<') else 'invalid_json')
+
+
+def _mediawiki_pages(data):
+    query = data.get('query')
+    if query is None and 'batchcomplete' in data:
+        return {}
+    if not isinstance(query, dict) or not isinstance(query.get('pages'), dict):
+        raise InvalidResponseError('Wikipedia вернула некорректные страницы.', reason='invalid_wiki_pages')
+    return query['pages']
+
+
 def json_http(method, url, **kwargs):
     """Only fixed provider endpoints are passed here; page URLs use SafeFetcher."""
     status = None
+    host = urlsplit(url).hostname
+    gdelt, overpass = url == GDELT_URL, host in OVERPASS_HOSTS
+    wikimedia = host == 'www.wikidata.org' or bool(host and host.endswith('.wikipedia.org'))
+    wiki_lock = nullcontext()
+    if wikimedia:
+        kwargs['headers'] = {**kwargs.get('headers', {}), 'User-Agent': WIKIMEDIA_USER_AGENT}
+        with _http_client_lock:
+            wiki_lock = _wiki_locks.setdefault(host, threading.Lock())
     try:
         # Use the configured network route for the credential-free public
         # Exa service. Protected provider calls retain the dedicated client.
         public_search = url == EXA_PUBLIC_SEARCH
         client = _provider_client(public_search=True) if public_search else _provider_client()
-        with client.stream(method, url, **kwargs) as response:
+        with wiki_lock, client.stream(method, url, **kwargs) as response:
             status = response.status_code
+            if gdelt and status == 429:
+                raise RateLimitError('GDELT временно ограничил запросы.',
+                                     retry_after=retry_seconds(response.headers.get('retry-after'), default=120),
+                                     reason='gdelt_rate_limit')
             if (response.status_code in (401, 403) and url.startswith('https://api.firecrawl.dev/')
                     and not kwargs.get('headers', {}).get('Authorization')):
-                raise MissingKeyError('Firecrawl не разрешает поиск без ключа с этого IP. Используйте другие открытые источники.')
+                raise MissingKeyError('Firecrawl не разрешает поиск без ключа с этого IP.',
+                                      reason='anonymous_access_rejected')
             data = bytearray()
             for chunk in response.iter_bytes():
                 data.extend(chunk)
                 if len(data) > 6_000_000:
-                    raise ProviderError('Ответ источника превышает допустимый размер.')
+                    raise ProviderError('Ответ источника превышает допустимый размер.', reason='body_too_large')
             try:
                 if public_search and response.headers.get('content-type', '').startswith('text/event-stream'):
                     value = _event_stream_response(data, kwargs.get('json', {}).get('id'))
                 else:
                     value = json.loads(data)
-            except (ValueError, UnicodeError) as exc:
-                check_response(response.status_code, {}, response.headers)
-                raise InvalidResponseError('Источник вернул некорректный JSON; данные не добавлены.') from exc
-            check_response(response.status_code, {} if public_search else value, response.headers)
+            except (ValueError, UnicodeError):
+                _check_non_json(status, data, response.headers, gdelt=gdelt, overpass=overpass)
+            check_response(status, {} if public_search else value, response.headers)
             if not isinstance(value, dict):
-                raise InvalidResponseError('Неожиданный формат ответа источника.')
-            return value
+                raise InvalidResponseError('Неожиданный формат ответа источника.', reason='invalid_json_root')
+            if overpass:
+                overpass_elements(value)
+            elif gdelt and value:
+                rows(value, 'articles')
+            elif wikimedia:
+                operation = kwargs.get('params', {}).get('action')
+                if host != 'www.wikidata.org':
+                    _mediawiki_pages(value)
+                elif operation == 'wbgetentities' and not isinstance(value.get('entities'), dict):
+                    raise InvalidResponseError('Wikidata вернула некорректные сущности.',
+                                               reason='invalid_wikidata_entities')
+                elif operation == 'wbsearchentities':
+                    rows(value, 'search')
+                elif operation == 'query':
+                    rows(value.get('query'), 'search')
+            return _ResponseData(value, status)
     except ProviderError as exc:
         exc.http_status = status
+        if gdelt and isinstance(exc, TransientProviderError) and not isinstance(exc, RateLimitError):
+            exc.retry_after = max(120, exc.retry_after)
         raise
     except httpx.HTTPError as exc:
         cause = exc
         seen = set()
         while cause is not None and id(cause) not in seen:
             if isinstance(cause, ssl.SSLCertVerificationError):
-                failure = CertificateProviderError('Источник не прошёл проверку сертификата TLS.')
+                failure = CertificateProviderError('Источник не прошёл проверку сертификата TLS.',
+                                                   reason='tls_certificate_verification')
+                failure.http_status = status
                 failure.request_not_sent = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
                 raise failure from exc
             seen.add(id(cause))
             cause = cause.__cause__ or cause.__context__
         message = ('Превышено время ответа источника.' if isinstance(exc, httpx.TimeoutException)
                    else 'Сетевое соединение с источником не установлено.')
-        failure = TransientProviderError(message, retry_after=2)
+        failure = TransientProviderError(message, retry_after=120 if gdelt else 2,
+                                         reason='transport_timeout' if isinstance(exc, httpx.TimeoutException)
+                                         else 'network_error')
+        failure.http_status = status
         failure.request_not_sent = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
         raise failure from exc
 
@@ -437,20 +529,34 @@ class GDELTProvider:
                    if name in self.MARKET_NAMES]
         intent = ('(manufacturers OR distributors OR wholesalers OR suppliers OR procurement OR buyers OR factories)'
                   if companies else '(demand OR sales OR purchases OR orders)')
-        query = '(' + topic + ') ' + intent
+        query = (f'({topic})' if ' OR ' in topic else topic) + ' ' + intent
         if markets:
             query += ' (' + ' OR '.join(markets) + ')'
-        data = self.request('GET', 'https://api.gdeltproject.org/api/v2/doc/doc',
+        data = self.request('GET', GDELT_URL,
                             params={'query': query, 'mode': 'ArtList', 'format': 'json',
-                                    'timespan': '3months', 'maxrecords': min(limit, 30), 'sort': 'DateDesc'})
+                                    'timespan': '3months', 'maxrecords': max(1, min(limit, 30)), 'sort': 'DateDesc'})
+        articles = rows(data, 'articles') if data else ()
         return [SearchResult(r['url'], r.get('title', ''), r.get('title', ''), country,
                              r.get('seendate', ''), {'provider': self.name, 'source_country': r.get('sourcecountry', ''),
-                                                     'language': r.get('language', '')})
-                for r in rows(data, 'articles') if isinstance(r, dict) and r.get('url')]
+                                                     'language': r.get('language', ''),
+                                                     'discovery_source': 'https://www.gdeltproject.org/'})
+                for r in articles if isinstance(r, dict) and r.get('url')]
+
+
+def _overpass_failure_reason(text):
+    if 'unix_socket' in text or 'dispatcher' in text or 'osm3s_osm_base' in text:
+        return 'overpass_backend_unavailable'
+    if 'timed out' in text:
+        return 'overpass_query_timeout'
+    if 'out of memory' in text:
+        return 'overpass_query_memory_limit'
+    return 'overpass_runtime_error'
+
 
 def overpass_elements(data):
     if data.get('remark'):
-        raise TransientProviderError('Overpass прервал исследование: сервер перегружен или превышен лимит.')
+        raise TransientProviderError('Сервер Overpass не выполнил запрос.',
+                                     reason=_overpass_failure_reason(str(data['remark']).casefold()))
     return rows(data, 'elements')
 
 
@@ -504,28 +610,32 @@ class OverpassProvider:
         area = f'area["ISO3166-1"="{code}"]["admin_level"="2"]->.a;'
         if self.use_get and channel != 'national':
             if code not in self._centres:
-                query = f'[out:json][timeout:6];rel["ISO3166-1"="{code}"]["admin_level"="2"];node(r:"admin_centre");out 2;'
+                query = (f'[out:json][timeout:6][maxsize:67108864];rel["ISO3166-1"="{code}"]'
+                         '["admin_level"="2"];node(r:"admin_centre");out 2;')
                 try:
                     elements = self._elements(query, mirrors=1)
-                except TransientProviderError:
-                    elements = []
-                self._centres[code] = next(((row['lat'], row['lon'], row.get('tags', {}).get('name', ''))
-                                            for row in elements if isinstance(row.get('lat'), (int, float))
-                                            and isinstance(row.get('lon'), (int, float))), None)
-            if centre := self._centres[code]:
+                except ProviderError:
+                    pass
+                else:
+                    self._centres[code] = next(
+                        ((row['lat'], row['lon'], row.get('tags', {}).get('name', ''))
+                         for row in elements if isinstance(row, dict) and isinstance(row.get('lat'), (int, float))
+                         and isinstance(row.get('lon'), (int, float))), None)
+            if centre := self._centres.get(code):
                 lat, lon, city = centre
                 margin = .10 if channel == 'primary' else .17
                 west_east = margin / max(.3, math.cos(math.radians(lat)))
                 bounds = f'{lat-margin:.3f},{lon-west_east:.3f},{lat+margin:.3f},{lon+west_east:.3f}'
                 body = ''.join(f'nwr({bounds}){choice};' for choice in choices)
-                return self._run_statement(f'[out:json][timeout:6];({body});out tags {min(limit, 30)};',
+                return self._run_statement(f'[out:json][timeout:6][maxsize:67108864];({body});out tags {min(limit, 30)};',
                                            country, city=city, mirrors=2)
         body = ''.join(f'nwr{choice}(area.a);' for choice in choices)
-        return self._run_statement(f'[out:json][timeout:7];{area}({body});out tags {min(limit, 30)};',
+        return self._run_statement(f'[out:json][timeout:7][maxsize:268435456];{area}({body});out tags {min(limit, 30)};',
                                    country, mirrors=2 if self.use_get else None)
 
     def probe(self):
-        return self._run_statement('[out:json][timeout:8];node(55.750,37.610,55.752,37.612)[shop];out tags 3;',
+        return self._run_statement('[out:json][timeout:6][maxsize:33554432];'
+                                   'node(55.750,37.610,55.752,37.612)[shop];out tags 3;',
                                    'Россия', mirrors=2)
 
     def _elements(self, statement, mirrors=None):
@@ -542,19 +652,23 @@ class OverpassProvider:
                 return overpass_elements(data)
             except ProviderError as exc:
                 error = exc
-                delay = min(4, exc.retry_after) if self.use_get and isinstance(exc, TransientProviderError) and not isinstance(exc, RateLimitError) else exc.retry_after
-                self._retry_at[endpoint] = time.monotonic() + max(2, delay)
+                self._retry_at[endpoint] = time.monotonic() + max(60, exc.retry_after)
         else:
             if error is not None:
                 raise error
-            raise RateLimitError('Зеркала Overpass временно недоступны.')
+            delay = min(self._retry_at[endpoint] for endpoint in OVERPASS_ENDPOINTS) - time.monotonic()
+            raise RateLimitError('Зеркала Overpass временно недоступны.', retry_after=max(1, delay),
+                                 reason='overpass_mirror_cooldown')
 
     def _run_statement(self, statement, country, *, city='', mirrors=None):
         elements = self._elements(statement, mirrors)
         results = []
         for row in elements:
+            if not isinstance(row, dict):
+                continue
             tags = row.get('tags', {})
-            if not tags.get('name') or row.get('type') not in ('node', 'way', 'relation') or not isinstance(row.get('id'), int):
+            if (not isinstance(tags, dict) or not tags.get('name') or row.get('type') not in ('node', 'way', 'relation')
+                    or not isinstance(row.get('id'), int)):
                 continue
             if tags.get('disused') == 'yes' or tags.get('opening_hours') == 'closed':
                 continue
@@ -595,9 +709,8 @@ class WikidataProvider:
                           and lang != language})
         if not targets:
             return {}
-        endpoint = 'https://www.wikidata.org/w/api.php'
-        data = self.request('GET', endpoint, params={'action': 'wbsearchentities',
-            'search': term, 'language': language, 'type': 'item', 'limit': 20, 'format': 'json'})
+        data = self.request('GET', WIKIDATA_URL, params={'action': 'wbsearchentities',
+            'search': term, 'language': language, 'type': 'item', 'limit': 20, 'format': 'json', 'maxlag': 5})
         # Do not choose an exact hit from an incomplete search window.
         if data.get('search-continue') is not None:
             return {}
@@ -611,9 +724,9 @@ class WikidataProvider:
         ids = list(dict.fromkeys(ids))
         if not ids:
             return {}
-        records = self.request('GET', endpoint, params={'action': 'wbgetentities',
+        records = self.request('GET', WIKIDATA_URL, params={'action': 'wbgetentities',
             'ids': '|'.join(ids), 'props': 'labels|aliases',
-            'languages': '|'.join([language, *targets]), 'format': 'json'})
+            'languages': '|'.join([language, *targets]), 'format': 'json', 'maxlag': 5})
         entities = records.get('entities')
         if not isinstance(entities, dict):
             raise InvalidResponseError('Wikidata вернула некорректные названия товаров.')
@@ -652,18 +765,20 @@ class WikidataProvider:
         language = COUNTRY_LANGUAGES.get(country, 'en')
         geography = f'haswbstatement:P17={qid}' if qid else f'"{COUNTRY_NAMES.get(country, (country,))[-1]}"'
         # Search statements, then read the actual official-website/country claims.
-        data = self.request('GET', 'https://www.wikidata.org/w/api.php',
+        data = self.request('GET', WIKIDATA_URL,
                             params={'action': 'query', 'list': 'search', 'srnamespace': 0,
                                     'srsearch': f'{term} {geography} haswbstatement:P856',
-                                    'srlimit': min(limit, 10), 'format': 'json'})
+                                    'srlimit': max(1, min(limit, 10)), 'format': 'json', 'maxlag': 5})
         if data.get('error'):
             raise ProviderError('Wikidata не выполнил поиск.')
-        ids = [r.get('title', '') for r in rows(data.get('query', {}), 'search') if re.fullmatch(r'Q\d+', r.get('title', ''))]
+        ids = [r['title'] for r in rows(data.get('query'), 'search')
+               if isinstance(r, dict) and isinstance(r.get('title'), str) and re.fullmatch(r'Q\d+', r['title'])]
         if not ids:
             return []
-        records = self.request('GET', 'https://www.wikidata.org/w/api.php',
+        records = self.request('GET', WIKIDATA_URL,
                                params={'action': 'wbgetentities', 'ids': '|'.join(ids),
-                                       'props': 'labels|descriptions|claims', 'languages': '|'.join(dict.fromkeys([language, 'ru', 'en'])), 'format': 'json'})
+                                       'props': 'labels|descriptions|claims', 'languages': '|'.join(dict.fromkeys([language, 'ru', 'en'])),
+                                       'format': 'json', 'maxlag': 5})
         result = []
         if not isinstance(records.get('entities'), dict):
             raise InvalidResponseError('Wikidata вернула некорректные сведения об организациях.')
@@ -751,12 +866,8 @@ class MediaWikiProvider:
             'action': 'query', 'generator': 'search', 'gsrsearch': query,
             'gsrnamespace': 0, 'gsrlimit': max(1, min(limit, 10)),
             'prop': 'extracts|info|extlinks', 'exintro': 1, 'explaintext': 1,
-            'exchars': 3000, 'inprop': 'url', 'ellimit': 30, 'format': 'json', 'maxlag': 5})
-        if 'batchcomplete' not in data and 'query' not in data:
-            raise InvalidResponseError('Wikipedia вернула неполный ответ.')
-        pages = data.get('query', {}).get('pages', {})
-        if not isinstance(pages, dict):
-            raise InvalidResponseError('Wikipedia вернула некорректные страницы.')
+            'exchars': 1200, 'inprop': 'url', 'ellimit': 30, 'format': 'json', 'maxlag': 5})
+        pages = _mediawiki_pages(data)
         result = []
         for page in pages.values():
             if not isinstance(page, dict) or not page.get('fullurl'):

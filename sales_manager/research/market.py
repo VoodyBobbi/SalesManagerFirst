@@ -18,7 +18,7 @@ from sales_manager.core.diagnostics import log_market
 
 from .demand_index import INDEX_VERSION, market_index
 from .market_numbers import NUMBER, parse_number
-from .localized_market import localized_claims
+from .localized_market import has_market_table_labels, localized_claims, market_table_rows
 from .geography import COUNTRY_NAMES, COUNTRY_PATTERNS, RESIDENT_NAMES, canonical_countries
 from .normalization import (ALIASES, MARKET_ALIASES, branch_identity, clean_text, is_unnamed_model,
                             market_product_candidates, market_product_kind, normalize_product,
@@ -82,7 +82,8 @@ NEGATED_CLAIM = re.compile(r'\bне\s+(?:был[оаи]?\s+)?(?:продан\w*|
                            r'\bno\s+(?:sales|purchases|demand|growth|orders)\b', re.I)
 FORECAST = re.compile(r'\b(?:прогноз\w*|ожида\w*|может|могут|предполож\w*|гипотез\w*|планиру\w*|вырастет|вырастут|'
     r'увеличится|увеличатся|снизится|снизятся|сократится|сократятся|упад[её]т|упадут|'
-    r'будет|будут|будущ\w*|предстоящ\w*|предсказыва\w*|потенциальн\w*|forecast\w*|expected|may(?!\s+20\d{2}\b)|might|could|will)\b', re.I)
+    r'будет|будут|будущ\w*|предстоящ\w*|предсказыва\w*|потенциальн\w*|forecast\w*|expected|projected|'
+    r'may(?!\s+20\d{2}\b)|might|could|would|will)\b', re.I)
 SIGNAL = re.compile(r'спрос|продаж(?:и|ам|ами|ах)?\b|покуп\w*|потреблен|закуп|популяр|заказ|'
                     r'просмотр\w*|интерес\w*|частотност\w*|поисков\w*\s+запрос\w*|продан\w*|'
                     r'\b(?:sales|sold|demand|purchases|orders|search interest|search queries|verkäufe|ventes|ventas|vendite|verkoop|vendas)\b', re.I)
@@ -114,7 +115,7 @@ SEPARATE_BASELINE = re.compile(r'[.!?]\s+для\s+сравнения\s*:|'
 HYPOTHETICAL_PURCHASE = re.compile(r'\b(?:вместо\s+того\s+чтобы|в\s+случае\s+(?:покупки|приобретения))\b', re.I)
 MARKET_START = date(2025, 1, 1)
 MARKET_PERIOD_LABEL = f'с {MARKET_START.year} года по настоящее время'
-MARKET_RULES_VERSION = 'market-facts-v24'
+MARKET_RULES_VERSION = 'market-facts-v25'
 MARKET_ACTIVITY_DAYS = 400
 YEAR_RANGE = re.compile(r'\b(20\d{2})\s*(?:[-–—]|\s+(?:до|по)\s+)\s*(20\d{2})\b', re.I)
 _TONNE = r'\b(?:тонн(?:[ауые]|ами|ах)?|tonnes?)\b'
@@ -797,6 +798,14 @@ def article_body(soup):
             if 2 <= len(items) <= 20 and all(0 < len(item) <= 60 for item in items):
                 lead.append(' ' + ', '.join(items) + '.')
                 listing.decompose()
+    for table in main.find_all('table'):
+        if rows := market_table_rows(table):
+            replacement = soup.new_tag('div')
+            for row in rows:
+                paragraph = soup.new_tag('p')
+                paragraph.string = row
+                replacement.append(paragraph)
+            table.replace_with(replacement)
     # Keep inline text together and preserve block boundaries even in malformed HTML.
     blocks = {'p', 'li', 'h1', 'h2', 'h3', 'h4', 'blockquote', 'td', 'div', 'section'}
     parents, fragments = [main], []
@@ -1407,6 +1416,8 @@ def _measurement_scope(item):
         return 'отдельная модель или бренд'
     if _SINGLE_TRANSACTION.search(excerpt):
         return 'отдельная закупка или сделка'
+    if has_market_table_labels(excerpt):
+        return 'выборка из таблицы источника'
     if _PRODUCT_SEGMENT.search(excerpt):
         return 'отдельный сегмент'
     if _WHOLE_MARKET.search(excerpt):
@@ -1781,7 +1792,7 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, s
         change = (item['value'] if item['measured'] else -1 if metric == 'demand_decline' else
                   1 if GROWTH.search(item['excerpt']) else None) if (
                       metric.endswith('_growth') or metric in ('public_signal', 'demand_decline')) else None
-        scope = item['scope']
+        scope = item.get('scope') or _measurement_scope(item)
         comparable = bool(item['measured'] and item['period'] and not scope)
         normalized = {**item, 'fact_date': fact_date, 'change': change, 'comparable': comparable,
                       'scope': scope, 'limited_scope': bool(scope), 'publisher': domain_of(item['url'])}
