@@ -475,6 +475,30 @@ def evaluate_fit(product_name, pages, metadata, country):
             'quote': sentence[:350], 'source_id': page.get('source_id'), 'source_url': page.get('url', '')})
         return {'status': 'FIT', 'potential': False, 'profile': profile,
                 'reason': f'Факт: «{sentence[:300]}». Связь: {relationship}. Гипотеза: возможно новое предложение товара «{product_name}».'}
+    application = metadata.get('application')
+    if application and profile['country']:
+        direction = product_phrase(application['direction'])
+        for page, start, end in _page_clauses(pages):
+            text = page['text']
+            sentence = text[start:end]
+            action = re.search(r'\b(?:мы|we)\s+(?:выполняем|проводим|обеспечиваем|'
+                               r'осуществляем|производим|perform|provide|operate|carry out)\s+',
+                               sentence, re.I)
+            if (not page.get('source_id') or domain_of(page['url']) == domain_of(application['url'])
+                    or not action or not direction.match(sentence.replace('ё', 'е').replace('Ё', 'Е'), action.end())
+                    or not _own_activity(text, start, end) or _denied_assortment(sentence)):
+                continue
+            relationship = 'в источнике подтверждено применение товара в этом процессе'
+            profile.update(rule='documented_application', relationship=relationship)
+            profile['activities'].extend([
+                {'code': 'documented_application', 'label': 'собственная деятельность', 'quote': sentence[:350],
+                 'source_id': page['source_id'], 'source_url': page['url']},
+                {'code': 'product_application', 'label': 'подтверждение применения товара',
+                 'quote': application['quote'], 'source_id': application['source_id'],
+                 'source_url': application['url']},
+            ])
+            return {'status': 'FIT', 'potential': False, 'profile': profile,
+                    'reason': f'Факт: «{sentence[:300]}». Связь: {relationship}.'}
     if potential:
         profile.update(rule='potential:' + potential['code'], relationship=relationship)
         return {'status': 'INSUFFICIENT_EVIDENCE', 'potential': True, 'profile': profile,

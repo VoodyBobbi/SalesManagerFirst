@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 
-from sales_manager.research.providers import (EXA_PUBLIC_SEARCH, KEYED_PROVIDERS, KEYLESS_PROVIDERS, ExaProvider, OverpassProvider, WikidataProvider,
+from sales_manager.research.providers import (EXA_PUBLIC_SEARCH, KEYED_PROVIDERS, KEYLESS_PROVIDERS, ExaProvider, GDELTProvider, OverpassProvider, WikidataProvider,
     TavilyProvider, SerperProvider, JinaProvider, MediaWikiProvider, RSSProvider, SearchResult,
     ProviderError, NoSourcesError, QuotaError, RateLimitError, InvalidKeyError, MissingKeyError,
     InvalidResponseError, FirecrawlProvider, check_response, json_http)
@@ -39,15 +39,29 @@ def test_exa_anonymous_search_parses_sse_without_using_an_api_key(monkeypatch):
     ]
 
 
-def test_overpass_falls_back_once_and_respects_primary_cooldown():
-    from sales_manager.research.providers import OVERPASS_ENDPOINTS
+def test_overpass_falls_back_once_and_respects_primary_cooldown(monkeypatch):
+    from sales_manager.research import providers
 
-    request = Mock(side_effect=[RateLimitError('429', retry_after=60), {'elements': []}, {'elements': []}])
-    source = OverpassProvider(request)
-    assert source.search('кофе', 'Россия') == []
-    assert source.search('кофе', 'Россия') == []
-    assert [call.args[1] for call in request.call_args_list] == [
-        OVERPASS_ENDPOINTS[0], OVERPASS_ENDPOINTS[1], OVERPASS_ENDPOINTS[1]]
+    requests = []
+
+    def handle(request):
+        requests.append(request.url.host)
+        assert request.url.params['data'].startswith('[out:json]')
+        if request.url.host == 'maps.vk.com':
+            return httpx.Response(504, text='Gateway Timeout', headers={'Retry-After': '60'})
+        assert request.url.host == 'overpass.private.coffee'
+        return httpx.Response(200, json={'elements': [
+            {'type': 'node', 'id': 42, 'tags': {'name': 'Магазин', 'shop': 'coffee',
+                                                'website': 'https://coffee.example'}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(providers, '_provider_client', lambda **_: client)
+        source = OverpassProvider(use_get=True)
+        for _ in range(2):
+            candidate, = source.probe()
+            assert candidate.url == 'https://coffee.example'
+            assert candidate.metadata['source_url'] == 'https://www.openstreetmap.org/node/42'
+    assert requests == ['maps.vk.com', 'overpass.private.coffee', 'overpass.private.coffee']
 
 
 @pytest.fixture
@@ -220,16 +234,23 @@ def test_keyed_sources_never_search_when_billing_unknown(service, name):
     service.test_keys[name + '_key'] = 'test-key'
     service.store.set_setting('search.' + name + '_enabled', True)
     service.store.set_setting('search.free_confirmed', True)
-    assert name not in service._providers()
+    providers = service._providers()
+    if name == 'exa':
+        assert providers[name].key == ''
+        assert name in service.available_sources('companies')
+    else:
+        assert name not in providers
     assert name in service.billing_blocked_sources()
 
 
-def test_anonymous_firecrawl_cannot_send_account_credentials(service):
-    provider = service._providers()['firecrawl']
-    request = Mock(return_value={'data': {'web': []}})
-    provider.request = request
-    assert provider.search('кофе', 'Россия') == []
-    assert 'headers' not in request.call_args.kwargs
+def test_firecrawl_requires_commercial_authorization(service):
+    from threading import Event
+
+    service._json = Mock()
+    assert 'firecrawl' not in service._providers()
+    assert service.provider_status('firecrawl')['status'] == 'Коммерческий доступ не подтверждён'
+    assert service.test_provider('firecrawl', cancel=Event())['failed']
+    service._json.assert_not_called()
 
 
 def test_exa_check_uses_public_search_with_saved_key_and_observes_cooldown(service):
@@ -248,7 +269,10 @@ def test_exa_check_uses_public_search_with_saved_key_and_observes_cooldown(servi
     assert 'unmetered-mode-not-proven' not in str(service._json.call_args)
     for key, value in checked['settings'].items():
         service.store.set_setting(key, value)
-    assert service.provider_status('exa')['status'] == 'Работает'
+    status = service.provider_status('exa')
+    assert status['status'] == 'Работает'
+    assert 'веб-поиска без ключа' in status['access_note']
+    assert 'служебный ключ' in status['access_note']
 
     service._record_status('exa', RateLimitError('Public quota cooldown', retry_after=300), search_key='')
     delayed = service.test_provider('exa', cancel=Event())
@@ -301,6 +325,43 @@ def test_rate_limit_not_quota_and_retry_after_respected(service):
         service._search('gdelt', provider, 'кофе', 'Россия')
     assert provider.search.call_count == 1
     assert 'gdelt' not in service.available_sources()
+
+
+def test_gdelt_compacts_full_geography_without_extra_requests():
+    from sales_manager.research.geography import COUNTRY_ENGLISH
+
+    request = Mock(return_value={})
+    assert GDELTProvider(request).search('электроника', '', countries=list(COUNTRY_ENGLISH)) == []
+    request.assert_called_once()
+    query = request.call_args.kwargs['params']['query']
+    assert len(query) <= 220
+    assert all(region in query for region in COUNTRY_ENGLISH.values())
+
+
+def test_gdelt_pause_avoids_dispatch_across_services_until_recovery(service, monkeypatch):
+    from sales_manager.research import service as research_module
+    from sales_manager.research.providers import GDELT_URL
+
+    http = Mock(side_effect=[RateLimitError('HTTP 429', retry_after=400), {'articles': []}])
+    monkeypatch.setattr(research_module, 'json_http', http)
+    monkeypatch.setattr(research_module, '_GDELT_REQUEST_CLOCK', {})
+
+    with pytest.raises(RateLimitError):
+        service._json('GET', GDELT_URL, params={'query': 'coffee'})
+    pause = service.store.get_setting('search.gdelt_pause')
+    assert pause['retry_until'] >= time.time() + 399
+
+    resumed = ResearchService(service.store, service.secrets)
+    with pytest.raises(RateLimitError):
+        resumed._json('GET', GDELT_URL, params={'query': 'sugar'})
+    http.assert_called_once()
+    assert service.store.one("SELECT count(*) AS n FROM usage_log WHERE provider='gdelt'")['n'] == 1
+
+    service.store.set_setting('search.gdelt_pause', {**pause, 'retry_until': time.time() - 1})
+    research_module._GDELT_REQUEST_CLOCK.clear()
+    assert resumed._json('GET', GDELT_URL, params={'query': 'sugar'}) == {'articles': []}
+    assert service.store.get_setting('search.gdelt_pause') == {}
+    assert http.call_count == 2
 
 
 @pytest.mark.parametrize('failure', [QuotaError('Бесплатный лимит исчерпан'), ProviderError('Недоступен')])
@@ -489,6 +550,43 @@ def test_source_check_uses_actual_provider_not_cache(service):
         service.test_provider('overpass')
         assert request.call_count == 2
     assert service._force_refresh is False
+
+
+def test_wikipedia_uses_search_extract_for_broad_buying_directions(service):
+    product = service.store.ensure_product('керамическая мембрана')['id']
+    first = SearchResult('https://ru.wikipedia.org/wiki/Фильтрация', 'Фильтрация',
+                         'Керамическая мембрана используется при очистке промышленных стоков.',
+                         'Россия', metadata={'provider': 'mediawiki', 'discovery_urls': ['https://citation.example/']})
+    query = {'phase': 'discovery', 'url': first.url, 'result': first.to_dict(), 'country': first.country}
+    service._page = Mock(side_effect=AssertionError('Extract already contains the evidence'))
+    service._handle(1, product, query, {}, lambda _: None)
+    assert query['application_hints'][0][0] == 'очистке промышленных стоков'
+    assert service.store.one('SELECT text FROM sources WHERE id=?', (query['source_id'],))['text'] == first.snippet
+    service._page.assert_not_called()
+
+
+def test_overpass_probe_reserves_time_to_try_secondary_after_timeout(service, monkeypatch):
+    from threading import Event
+    from sales_manager.research import service as research_module
+
+    calls = []
+
+    def bounded_call(slots, name, request, deadline, check_cancel, busy, timeout):
+        remaining = deadline - time.monotonic()
+        calls.append(remaining)
+        if len(calls) == 1:
+            raise timeout
+        return request()
+
+    response = Mock(return_value={'elements': [
+        {'type': 'node', 'id': 42, 'tags': {'name': 'Магазин'}}]})
+    monkeypatch.setattr(research_module, '_bounded_call', bounded_call)
+    monkeypatch.setattr(research_module, 'json_http', response)
+    checked = service.test_provider('overpass', cancel=Event())
+    assert not checked.get('failed')
+    assert 'результатов: 1' in checked['message']
+    assert len(calls) == 2 and all(0 < remaining <= 8 for remaining in calls)
+    assert response.call_args.args[1] == 'https://overpass.private.coffee/api/interpreter'
 
 
 def test_public_catalog_has_automatic_seeds_and_retains_configured_hints(service):

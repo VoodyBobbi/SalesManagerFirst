@@ -706,6 +706,33 @@ _APPLICATION_TEXT = re.compile(
     r'(?:used|deployed|installed)\s+(?:in|at|by)|eingesetzt\s+in|utilis[ée]\w*\s+dans)'
     r'\s+([^\W\d_][^\d.,:;!?\n]{3,63})')
 
+_DOCUMENTED_APPLICATION = re.compile(
+    r'\b(?:применя(?:ют|ется|ются)|использу(?:ют|ется|ются)|предназначен\w*)\s+'
+    r'(?:при|для|в процессе|на этапе|в отрасли)\s+'
+    r'|\b(?:is|are)\s+(?:used|deployed|installed|designed)\s+(?:for|during|in|by)\s+',
+    re.I,
+)
+
+
+def documented_buyer_applications(product, text):
+    """Extract phrases coupled to the named product in an explicit usage clause."""
+    for clause in re.split(r'[.!?;\n]+', text):
+        if not (match := _DOCUMENTED_APPLICATION.search(clause)):
+            continue
+        lead = clause[:match.start()].strip()
+        if (len(lead) > 160 or not matches_product(product, lead)
+                or re.search(r'\b(?:не|никогда|not|never|may|might|could|может|возможно)\b',
+                             clause, re.I)):
+            continue
+        tail = re.split(r'\b(?:котор\w*|чтобы|поскольку|путём|с помощью|where|when|without|because)\b|[,()]',
+                        clause[match.end():], maxsplit=1, flags=re.I)[0].strip()
+        words = re.findall(r'[^\W\d_]+(?:-[^\W\d_]+)*', tail)
+        if not 2 <= len(words) <= 7 or re.search(r'\b(?:этого|любых|everything|various)\b', tail, re.I):
+            continue
+        phrase = clean_text(tail)
+        if not UNSAFE.search(phrase):
+            yield phrase, clause.strip()
+
 
 def product_context(product):
     """Describe a concrete item and related categories separately."""

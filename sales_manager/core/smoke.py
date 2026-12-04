@@ -329,7 +329,8 @@ def market_smoke(arguments):
         represented = {item['country'] for row in rows for item in row.get('index_inputs', ())
                        if item.get('index') is not None}
         retained = store.one("SELECT COUNT(*) n FROM job_queue WHERE run_id=? AND status='deferred'", (run['id'],))['n']
-        background = run['status'] == 'complete_partial' and run['reason'] == 'source_cooldown' and retained
+        background = (run['status'] == 'complete_partial'
+                      and run['reason'] in ('source_cooldown', 'discovery_limited') and retained)
         coverage = source_coverage(store, run['id'], market=True)
         result.update(seconds=round(elapsed, 3), run=run, overlay_closed=not window.busy_overlay.isVisible(),
                       deferred_tasks=retained, resumed_saved_run=run['id'] <= before,

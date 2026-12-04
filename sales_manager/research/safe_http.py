@@ -371,10 +371,17 @@ class SafeFetcher:
         self._robots_users = {}
         self._robots_registry_lock = threading.Lock()
         self._next_robots_cleanup = 0
+        self._task = threading.local()
+
+    def set_task_deadline(self, deadline):
+        self._task.deadline = deadline
 
     def _check_cancel(self):
         if self.cancel_check is not None:
             self.cancel_check()
+        deadline = getattr(self._task, 'deadline', None)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TransientFetchError('Исчерпано время проверки сайта.')
 
     def _wait(self, delay):
         if self.cancel_check is None:
@@ -474,7 +481,10 @@ class SafeFetcher:
 
     def _raw(self, url, limit, respect_robots=False, truncate=False, *, statistical_document=False):
         current = validate_url(url)
+        task_deadline = getattr(self._task, 'deadline', None)
         deadline = time.monotonic() + self.timeout
+        if task_deadline is not None:
+            deadline = min(deadline, task_deadline)
         max_redirects = max(5, self.max_redirects) if truncate else self.max_redirects
         for hop in range(max_redirects + 1):
             self._check_cancel()
@@ -485,6 +495,8 @@ class SafeFetcher:
                 self._check_robots(current)
                 # Site policy can require a longer wait than the network timeout.
                 deadline += time.monotonic() - policy_started
+                if task_deadline is not None:
+                    deadline = min(deadline, task_deadline)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TransientFetchError('Превышено время загрузки.')

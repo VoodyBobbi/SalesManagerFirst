@@ -225,12 +225,18 @@ def sitemap_links(xml, site_url, limit=30):
 def external_links(html, url, limit=10, *, publication=False):
     """Potential organization links in public articles/directories, not official claims."""
     soup = BeautifulSoup(html, 'html.parser')
-    for item in soup.select('nav, footer, aside, [role="navigation"]'):
+    for item in soup.select('nav, footer, aside, sup, .references, .reflist, [role="navigation"], [role="doc-bibliography"]'):
         item.decompose()
     if publication:
         soup = soup.find('article') or soup.find('main') or soup
+    encyclopedia = domain_of(url).endswith('.wikipedia.org')
     output = []
     for a in soup.find_all('a', href=True):
+        if encyclopedia and not (
+                a.find_parent(class_='infobox') and 'url' in a.get('class', ())
+                or re.search(r'официальн\w*\s+(?:веб[- ]?)?сайт|official\s+(?:web\s*site|site)',
+                             a.get_text(' ', strip=True), re.I)):
+            continue
         target = urljoin(url, str(a['href'])).split('#')[0]
         if target.startswith(('https://', 'http://')) and domain_of(target) != domain_of(url) and not is_directory(target):
             if not any(domain_of(target).endswith(d) for d in ('facebook.com', 't.me', 'vk.com', 'youtube.com', 'twitter.com', 'instagram.com', 'wikimedia.org')):

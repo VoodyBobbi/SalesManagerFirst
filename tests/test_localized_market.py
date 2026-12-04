@@ -95,12 +95,45 @@ def test_target_languages_preserve_sales_amounts_in_saved_text():
                    for row in extract_observations(product, text, published_at='2026-04-15'))
 
 
+def test_target_language_market_and_period_can_follow_the_measured_subject():
+    from sales_manager.research.geography import COUNTRY_NAMES
+    from sales_manager.research.market import extract_observations
+
+    cases = (
+        ('У 2025 годзе ў Беларусі прададзена 1 200 смартфонаў.', 'смартфон', 'Беларусь', '2025', 1200),
+        ('Смартфондар сатылымы Қазақстанда 2026 жылы 20%-ға өсті.', 'смартфон', 'Казахстан', '2026', 20),
+        ('Սմարթֆոնների վաճառքը Հայաստանում 2026 թվականին աճել է 18%-ով։', 'смартфон', 'Армения', '2026', 18),
+        ('Smartfonların satışı Azərbaycanda 2026-cı ildə 20% artıb.', 'смартфон', 'Азербайджан', '2026', 20),
+        ('2025-жылы Кыргызстанда 1 200 смартфон сатылды.', 'смартфон', 'Кыргызстан', '2025', 1200),
+        ('În 2026, vânzările de smartphone-uri au crescut cu 20% în Moldova.', 'смартфон', 'Молдова', '2026', 20),
+        ('Фурӯши дучархаҳо дар Тоҷикистон соли 2026 ба 18% афзуд.', 'велосипед', 'Таджикистан', '2026', 18),
+        ('2025-nji ýylda Türkmenistanda 1 200 smartfon satyldy.', 'смартфон', 'Туркменистан', '2025', 1200),
+        ('2025-yilda 1 200 velosiped O‘zbekistonda sotildi.', 'велосипед', 'Узбекистан', '2025', 1200),
+    )
+    for text, expected, country, period, amount in cases:
+        (product, fact), = localized_claims(text, COUNTRY_NAMES)
+        assert product == expected
+        assert (fact['country'], fact['period'], fact['value']) == (country, period, amount)
+        assert any(row['excerpt'] == text and row['period'] == period
+                   for row in extract_observations(product, text, published_at='2026-07-01'))
+
+    for text in (
+        'Smartfonların ixrac satışı Azərbaycanda 2026-cı ildə 20% artıb.',
+        'Смартфондар сатылымы Қазақстанда 2026 жылы 20%-ға өскен жоқ.',
+        'În 2026, vânzările de smartphone-uri au crescut cu 20% în Moldova și în România.',
+        'În 2026, vânzările de smartphone-uri au crescut cu 20% în Moldova și în 2027.',
+    ):
+        assert not list(localized_claims(text, COUNTRY_NAMES))
+
+
 def test_english_claims_bind_market_amount_and_period_in_different_orders():
     from sales_manager.research.geography import COUNTRY_NAMES
     from sales_manager.research.market import extract_observations, market_product_kind
 
     cases = (
         ('Smartphone sales in Russia grew 20% in 2026.', 'смартфон', 'Россия', '2026', 20, 'percent'),
+        ('Smartphone sales in Russia grew 20% in the first quarter of 2026.',
+         'смартфон', 'Россия', '2026-Q1', 20, 'percent'),
         ('In Q1 2026, sales of game consoles in Latvia have risen by 12.5 percent.',
          'игровая приставка', 'Latvia', '2026-Q1', 12.5, 'percent'),
         ('In Kazakhstan, 1,250 irrigation valves were sold in March 2026.',

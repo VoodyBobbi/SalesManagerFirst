@@ -9,10 +9,27 @@ from sales_manager.ai import AIService
 from sales_manager.mail import MailService
 from sales_manager.research.fit_rules import evaluate_fit
 from sales_manager.research.access import credential_hash
-from sales_manager.research.normalization import buyer_segments, normalize_product, product_candidates
+from sales_manager.research.normalization import buyer_segments, documented_buyer_applications, normalize_product, product_candidates
 from sales_manager.research.providers import SearchResult
 from sales_manager.research.service import ResearchService
 from sales_manager.storage import Store, now
+
+
+def test_documented_application_requires_independent_evidence_and_owned_process():
+    product = 'керамическая мембрана'
+    publication = 'Керамическая мембрана используется при очистке промышленных стоков.'
+    (direction, quote), = documented_buyer_applications(product, publication)
+    evidence = {'application': {'direction': direction, 'quote': quote, 'source_id': 2,
+                                'url': 'https://engineering.example/process'}}
+    page = {'text': 'Мы осуществляем очистку промышленных стоков.',
+            'url': 'https://factory.example/services', 'source_id': 1, 'organization_country': 'Россия'}
+    result = evaluate_fit(product, [page], evidence, 'Россия')
+    assert result['status'] == 'FIT'
+    assert result['profile']['rule'] == 'documented_application'
+    assert {fact['source_id'] for fact in result['profile']['activities']} >= {1, 2}
+    assert evaluate_fit(product, [{**page, 'url': evidence['application']['url']}],
+                        evidence, 'Россия')['status'] != 'FIT'
+    assert not list(documented_buyer_applications(product, publication.replace('используется', 'не используется')))
 
 
 class Keys:

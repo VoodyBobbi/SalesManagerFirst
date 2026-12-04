@@ -311,16 +311,13 @@ def test_unknown_billing_key_is_never_sent_to_a_search_endpoint(market_case, mon
     def public_only(method, url, **kwargs):
         assert method == 'POST'
         assert not {'Authorization', 'x-api-key'} & kwargs.get('headers', {}).keys()
-        if url == 'https://mcp.exa.ai/mcp':
-            return {'result': {'content': []}}
-        assert url == 'https://api.firecrawl.dev/v2/search'
-        return {'data': {'web': []}}
+        assert url == 'https://mcp.exa.ai/mcp'
+        return {'result': {'content': []}}
     search = Mock(side_effect=public_only)
     monkeypatch.setattr(research, '_json', search)
     result = research.research_market(['Россия'])
     assert result['sources_used'] == 0 and result['successful_sources'] == []
-    assert {call.args[1] for call in search.call_args_list} == {
-        'https://api.firecrawl.dev/v2/search', 'https://mcp.exa.ai/mcp'}
+    assert {call.args[1] for call in search.call_args_list} == {'https://mcp.exa.ai/mcp'}
 
 
 def test_expired_verified_access_can_be_refreshed_before_background_search(market_case, monkeypatch):

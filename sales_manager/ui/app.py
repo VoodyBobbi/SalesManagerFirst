@@ -871,7 +871,8 @@ class Window(QMainWindow):
         hidden_recovery = recovery and kind == 'market' and (
             run_id != self._market_run_id or self._market_started_scope != tuple(countries))
         background = hidden_recovery or bool(recovery and run_id and self.store.one(
-            "SELECT 1 FROM job_runs WHERE id=? AND reason='source_cooldown'", (run_id,)))
+            "SELECT 1 FROM job_runs WHERE id=? AND status='complete_partial' "
+            "AND reason IN ('source_cooldown','discovery_limited')", (run_id,)))
         self._background_research = background
         visible_scope = not hidden_recovery and countries == self.countries and (kind == 'market' or product_id == self.product_id)
         if not background:
@@ -1076,7 +1077,7 @@ class Window(QMainWindow):
                 SELECT 1 FROM job_runs newer WHERE newer.id>r.id AND newer.kind=r.kind
                     AND newer.product_id IS r.product_id AND newer.countries=r.countries) AND (
                 r.status IN ('paused','interrupted','failed','running') OR
-                (r.status='complete_partial' AND r.reason IN ('ai_pending','source_cooldown')) OR
+                (r.status='complete_partial' AND r.reason IN ('ai_pending','source_cooldown','discovery_limited')) OR
                 (r.status='complete' AND r.kind='market' AND q.status='deferred'))
             GROUP BY r.id ORDER BY ready_at,r.id DESC""", (f'-{SOURCE_PAUSE_RECOVERY_HOURS} hours',))
         for run in runs:
@@ -1107,6 +1108,8 @@ class Window(QMainWindow):
             self.recovery_timer.stop()
             return False
         delay = int(max(0, saved[0]['ready_at'] - time.time()) * 1000) + 1
+        if saved[0]['reason'] == 'discovery_limited' and saved[0]['id'] == self._market_run_id and self.market_rows:
+            minimum_delay = max(1000, minimum_delay)
         self.recovery_timer.start(min(2_000_000_000, max(minimum_delay, delay)))
         return delay <= minimum_delay
 
@@ -1564,6 +1567,8 @@ class Window(QMainWindow):
             return 'Введите API-ключ'
         if status == 'Отключён: оплата не проверена':
             return 'Бесплатный доступ не подтверждён'
+        if status == 'Коммерческий доступ не подтверждён':
+            return status
         if status == RateLimitError.status:
             return 'Временное ограничение запросов'
         if not status or status == 'Не проверен':
@@ -1587,6 +1592,7 @@ class Window(QMainWindow):
             else:
                 action = self._source_action(name, state, keys.get(name))
             self._show_probe_status(widget, checking, working, action)
+            widget.setToolTip(state.get('access_note') or state.get('message') or '')
             self.source_checks[name].setEnabled(not checking)
         mode = (self.research.search_mode(keys=keys) if bulk_status else self.research.search_mode()) if hasattr(self.research, 'search_mode') else 'Режим поиска: базовый — без API-ключей'
         self.search_mode_label.setText(mode)

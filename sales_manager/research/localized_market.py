@@ -121,6 +121,10 @@ _PRODUCTS_BY_LANGUAGE.update({
     for language, products in _LOCAL_PRODUCT_FORMS.items()
 })
 _COUNTRY = r'(?P<country>[^,;:.!?\d]{2,60}?)'
+_COUNTRY_ALIASES = r'(?P<country>' + '|'.join(
+    re.escape(alias) for alias in sorted({_key(alias) for country, aliases in COUNTRY_NAMES.items()
+                                        for alias in (country, *aliases)}, key=lambda value: (-len(value), value))
+) + ')'
 _YEAR = r'(?P<year>20\d{2})'
 _NUMBER = r'(?P<amount>' + NUMBER.pattern + r')\s*%'
 _THOUSAND = r'thousand|mille|mil|тыс\.?|тысяч\w*|мың|миң|հազար|min|ҳазор|müň|ming|mii'
@@ -140,15 +144,6 @@ _GRAMMAR_TEMPLATES = {
     'it': r'in\s+<country>\s*,\s*le vendite di\s+<product>\s+sono aumentate del\s+<number>\s+nel\s+<year>',
     'nl': r'in\s+<country>\s*,\s*de verkoop van\s+<product>\s+steeg met\s+<number>\s+in\s+<year>',
     'pt': r'em\s+<country>\s*,\s*as vendas de\s+<product>\s+aumentaram\s+(?:em\s+)?<number>\s+em\s+<year>',
-    'be': r'у\s+<country>\s+ў\s+<year>\s+годзе\s+продажы\s+<product>\s+выраслі\s+на\s+<number>',
-    'kk': r'<country>да\s+<year>\s+жылы\s+<product>\s+сатылымы\s+<number>\s*[-–]?ға\s+өсті',
-    'hy': r'<country>ում\s+<year>\s+թվականին\s+<product>\s+վաճառքն?\s+աճել\s+է\s+<number>[-–]?ով',
-    'az': r'<country>da\s+<year>-ci\s+ildə\s+<product>\s+satışı\s+<number>\s+artıb',
-    'ky': r'<country>да\s+<year>[- ]жылы\s+<product>\s+сатуу\s+<number>га\s+өстү',
-    'ro': r'în\s+<country>,\s*vânzările\s+de\s+<product>\s+au\s+crescut\s+cu\s+<number>\s+în\s+<year>',
-    'tg': r'дар\s+<country>\s+соли\s+<year>\s+фурӯши\s+<product>\s+ба\s+<number>\s+афзуд',
-    'tk': r'<country>da\s+<year>-nji\s+ýylda\s+<product>\s+satuwy\s+<number>\s+artdy',
-    'uz': r'<country>da\s+<year>[- ]yilda\s+<product>\s+sotuvi\s+<number>ga\s+oshdi',
 }
 _VOLUME_TEMPLATES = {
     'de': r'in\s+<country>\s+wurden\s+(?:im jahr\s+)?<year>\s+<units>\s+<product>\s+verkauft',
@@ -157,34 +152,64 @@ _VOLUME_TEMPLATES = {
     'it': r'in\s+<country>,\s*sono stat[ie] vendut[ie]\s+<units>\s+(?:di\s+)?<product>\s+nel\s+<year>',
     'nl': r'in\s+<country>\s+werden\s+in\s+<year>\s+<units>\s+<product>\s+verkocht',
     'pt': r'em\s+<country>,\s*foram vendid[oa]s\s+<units>\s+(?:de\s+)?<product>\s+em\s+<year>',
-    'be': r'у\s+<country>\s+ў\s+<year>\s+годзе\s+(?:было\s+)?прададзена\s+<units>\s+<product>',
-    'kk': r'<country>да\s+<year>\s+жылы\s+<units>\s+<product>\s+сатылды',
-    'hy': r'<country>ում\s+<year>\s+թվականին\s+վաճառվել\s+է\s+<units>\s+<product>',
-    'az': r'<country>da\s+<year>-ci\s+ildə\s+<units>\s+<product>\s+satılıb',
-    'ky': r'<country>да\s+<year>[- ]жылы\s+<units>\s+<product>\s+сатылды',
-    'ro': r'în\s+<country>,\s*în\s+<year>\s+au\s+fost\s+vândute\s+<units>\s+(?:de\s+)?<product>',
-    'tg': r'дар\s+<country>\s+соли\s+<year>\s+<units>\s+<product>\s+фурӯхта\s+шуд',
-    'tk': r'<country>da\s+<year>-nji\s+ýylda\s+<units>\s+<product>\s+satyldy',
-    'uz': r'<country>da\s+<year>[- ]yilda\s+<units>\s+<product>\s+sotildi',
 }
 _VOLUME_GERMAN_YEAR_FIRST = r'<year>\s+wurden\s+in\s+<country>\s+<units>\s+<product>\s+verkauft'
 _PRODUCT = r"(?P<product>[^\W_]+(?:[ '-][^\W_]+){0,6})"
-_GRAMMARS = tuple((lang, metric, re.compile(template.replace('<country>', _COUNTRY)
-    .replace('<product>', _PRODUCT)
-    .replace('<year>', _YEAR).replace('<number>', _NUMBER).replace('<units>', _UNITS), re.I))
+
+
+def _compile_slots(template, *, country=_COUNTRY):
+    return re.compile(template.replace('<country>', country).replace('<product>', _PRODUCT)
+                      .replace('<year>', _YEAR).replace('<number>', _NUMBER).replace('<units>', _UNITS))
+
+
+_GRAMMARS = tuple((lang, metric, _compile_slots(template))
     for metric, templates in (('sales_growth', _GRAMMAR_TEMPLATES.items()),
                               ('sales', (*_VOLUME_TEMPLATES.items(), ('de', _VOLUME_GERMAN_YEAR_FIRST))))
     for lang, template in templates)
 
-_ENGLISH_COUNTRY = re.compile(r'(?<!\w)(?:in|across)\s+(?P<country>' + '|'.join(
-    re.escape(alias) for alias in sorted({_key(alias) for country, aliases in COUNTRY_NAMES.items()
-                                        for alias in (country, *aliases)}, key=lambda s: (-len(s), s))
-) + r')(?![\w-])')
+# Language-specific locative and date markers identify scope independently of
+# its position. The assertion must still describe the sale of one named good.
+_LOCAL_SYNTAX = {
+    'be': (r'продажы|прададзена', r'[уў]\s+<country>', r'[уў]\s+<year>\s+годзе',
+           r'продажы\s+<product>\s+выраслі\s+на\s+<number>',
+           r'(?:было\s+)?прададзена\s+<units>\s+<product>'),
+    'kk': (r'сатылымы|сатылды', r'<country>(?:да|де|та|те)', r'<year>\s+жылы',
+           r'<product>\s+сатылымы\s+<number>\s*[-–]?(?:ға|ге|қа|ке)\s+өсті',
+           r'<units>\s+<product>\s+сатылды'),
+    'hy': (r'վաճառք[ըն]?|վաճառվել', r'<country>ում', r'<year>\s+(?:թվականին|թ\.?)',
+           r'<product>\s+վաճառք[ըն]?\s+աճել\s+է\s+<number>[-–]?ով',
+           r'վաճառվել\s+է\s+<units>\s+<product>'),
+    'az': (r'satışı|satılıb', r'<country>(?:da|də)', r"<year>-(?:cı|ci|cu|cü)\s+ildə",
+           r'<product>\s+satışı\s+<number>\s+artıb', r'<units>\s+<product>\s+satılıb'),
+    'ky': (r'сатуу|сатылды', r'<country>(?:да|де|до|дө|та|те|то|тө)', r'<year>[- ]жылы',
+           r'<product>\s+сатуу\s+<number>(?:га|ге|го|гө|ка|ке|ко|кө)\s+өстү',
+           r'<units>\s+<product>\s+сатылды'),
+    'ro': (r'vânzările|vândut[ea]', r'în\s+<country>', r'în\s+<year>',
+           r'vânzările\s+de\s+<product>\s+au\s+crescut\s+cu\s+<number>',
+           r'au\s+fost\s+vândute\s+<units>\s+(?:de\s+)?<product>'),
+    'tg': (r'фурӯши|фурӯхта', r'дар\s+<country>', r'(?:дар\s+)?соли\s+<year>',
+           r'фурӯши\s+<product>\s+ба\s+<number>\s+афзуд', r'<units>\s+<product>\s+фурӯхта\s+шуд'),
+    'tk': (r'satuwy|satyldy', r'<country>(?:da|de)', r'<year>-nji\s+ýylda',
+           r'<product>\s+satuwy\s+<number>\s+artdy', r'<units>\s+<product>\s+satyldy'),
+    'uz': (r'sotuvi|sotildi', r'<country>da', r'<year>[- ]yilda',
+           r'<product>\s+sotuvi\s+<number>ga\s+oshdi', r'<units>\s+<product>\s+sotildi'),
+}
+_LOCAL_ASSERTIONS = tuple((language, re.compile(r'\b(?:' + hint + r')\b'),
+    _compile_slots(r'(?<!\w)' + market + r'(?![\w-])', country=_COUNTRY_ALIASES),
+    _compile_slots(r'(?<!\w)' + period + r'(?![\w-])'),
+    (('sales_growth', _compile_slots(growth)), ('sales', _compile_slots(volume))))
+    for language, (hint, market, period, growth, volume) in _LOCAL_SYNTAX.items())
+
+_ENGLISH_COUNTRY = _compile_slots(r'(?<!\w)(?:in|across)\s+<country>(?![\w-])', country=_COUNTRY_ALIASES)
 _MONTHS = ('january', 'february', 'march', 'april', 'may', 'june', 'july',
            'august', 'september', 'october', 'november', 'december')
-_ENGLISH_PERIOD = re.compile(r'\b(?:in|during|for)\s+(?P<period>'
-    r'(?:(?P<section>q[1-4]|' + '|'.join(_MONTHS) + r')\s+)?(?P<year>20\d{2})'
-    r'(?!\w|[-–—/]\s*\d|\s+(?:to|and|or)\s+20\d{2}))')
+_QUARTERS = ('first', 'second', 'third', 'fourth')
+_ENGLISH_SECTION = (r'(?P<section>q[1-4]|' + '|'.join(_MONTHS) + r'|(?:the\s+)?(?:'
+                    + '|'.join(_QUARTERS) + r')\s+quarter(?:\s+of)?)\s+')
+_ENGLISH_PERIOD_END = r'(?!\w|[-–—/]\s*\d|\s+(?:to|and|or)\s+20\d{2})'
+ENGLISH_SECTION_PERIOD = re.compile(r'\b' + _ENGLISH_SECTION + _YEAR + _ENGLISH_PERIOD_END, re.I)
+_ENGLISH_PERIOD = re.compile(r'\b(?:in|during|for)\s+(?:' + _ENGLISH_SECTION + r')?'
+                             + _YEAR + _ENGLISH_PERIOD_END)
 _CHANGE_VERB = r'(?:(?:have|has)\s+(?:risen|grown)|rose|grew|(?:(?:have|has)\s+)?(?:increased|climbed|expanded|jumped))'
 _LEVEL_VERB = r'(?:(?:have|has)\s+)?(?:reached|totall?ed|amounted\s+to)'
 _ENGLISH_AMOUNT = _UNITS.replace(r'дана|', r'units?|pieces?|дана|')
@@ -270,6 +295,57 @@ def has_market_table_labels(text):
     return ' | ' in text and bool(_table_slots(_key(text)))
 
 
+def _assertion_without_scope(sentence, country, period):
+    # Every other word remains. An extra market, qualifier or measurement
+    # must still pass the language's assertion grammar.
+    fragments = []
+    left = 0
+    for match in sorted((country, period), key=lambda item: item.start()):
+        fragments.append(sentence[left:match.start()].strip(' ,'))
+        left = match.end()
+    fragments.append(sentence[left:].strip(' ,'))
+    return ' '.join(filter(None, fragments))
+
+
+def _local_slots(sentence, rejected):
+    reason = ''
+    for language, hint, market_marker, period_marker, grammars in _LOCAL_ASSERTIONS:
+        if not (hint.search(sentence) and NUMBER.search(sentence)):
+            continue
+        markets = list(market_marker.finditer(sentence))
+        periods = list(period_marker.finditer(sentence))
+        if len(markets) != 1 or len(periods) != 1:
+            reason = reason or ('localized_geography_unproven' if len(markets) != 1 else 'localized_period_unproven')
+            continue
+        country, period = markets[0], periods[0]
+        assertion = _assertion_without_scope(sentence, country, period)
+        for metric, grammar in grammars:
+            if match := grammar.fullmatch(assertion):
+                return language, metric, {**match.groupdict(), 'country': country['country'], 'period': period['year']}
+        reason = 'localized_metric_unproven'
+    if reason:
+        rejected[reason] += 1
+
+
+def _english_period_code(match):
+    section = (match.groupdict().get('section') or '').lower()
+    year = match['year']
+    if not section:
+        return year
+    if section.startswith('q'):
+        return f'{year}-{section.upper()}'
+    if section in _MONTHS:
+        return f'{year}-{_MONTHS.index(section) + 1:02d}'
+    ordinal = section.removeprefix('the ').split()[0]
+    return f'{year}-Q{_QUARTERS.index(ordinal) + 1}'
+
+
+def english_section_period(text):
+    if match := ENGLISH_SECTION_PERIOD.search(text):
+        return _english_period_code(match)
+    return ''
+
+
 def _english_slots(sentence, rejected):
     if not (_ENGLISH_SALES.search(sentence) and NUMBER.search(sentence)):
         return
@@ -284,22 +360,11 @@ def _english_slots(sentence, rejected):
         rejected['localized_geography_unproven' if len(countries) != 1 else 'localized_period_unproven'] += 1
         return
     country, period = countries[0], periods[0]
-    section = period.groupdict().get('section')
-    date = period['year']
-    if section:
-        date += '-' + (section.upper() if section.startswith('q') else f'{_MONTHS.index(section) + 1:02d}')
-    # Keep every other word. An unrelated actor, another market, an export
-    # qualifier or a second measure cannot silently vanish during binding.
-    fragments = []
-    left = 0
-    for match in sorted((country, period), key=lambda item: item.start()):
-        fragments.append(sentence[left:match.start()].strip(' ,'))
-        left = match.end()
-    fragments.append(sentence[left:].strip(' ,'))
-    assertion = ' '.join(filter(None, fragments))
+    assertion = _assertion_without_scope(sentence, country, period)
     for metric, grammar in _ENGLISH_ASSERTIONS:
         if match := grammar.fullmatch(assertion):
-            return 'en', metric, {**match.groupdict(), 'country': country['country'], 'period': date}
+            return 'en', metric, {**match.groupdict(), 'country': country['country'],
+                                  'period': _english_period_code(period)}
     rejected['localized_metric_unproven'] += 1
 
 
@@ -339,7 +404,7 @@ def _claims(text):
     output = []
     rejected = Counter()
     heading = None
-    for sentence in re.split(r'(?<!\bmio\.)(?<!\bмлн\.)(?<!\bmln\.)(?<!\bтыс\.)(?<!\bшт\.)(?<=[.!?։])\s+|[\r\n]+',
+    for sentence in re.split(r'(?<!\bmio\.)(?<!\bмлн\.)(?<!\bmln\.)(?<!\bтыс\.)(?<!\bшт\.)(?<!\bթ\.)(?<=[.!?։])\s+|[\r\n]+',
                              text, flags=re.I):
         prior, heading = heading, None
         excerpt = sentence.strip()
@@ -351,7 +416,7 @@ def _claims(text):
             continue
         slots = _table_slots(candidate) or next((
             (language, metric, match.groupdict()) for language, metric, grammar in _GRAMMARS
-            if (match := grammar.fullmatch(candidate))), None)
+            if (match := grammar.fullmatch(candidate))), None) or _local_slots(candidate, rejected)
         if slots is None:
             if prior and not (_ENGLISH_COUNTRY.search(candidate) or _ENGLISH_PERIOD.search(candidate)
                               or _YEAR_PREFIX.match(candidate)):

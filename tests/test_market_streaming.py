@@ -111,6 +111,20 @@ def test_market_persists_distinct_discovery_limits(market, monkeypatch, limit, v
     assert not store.one("SELECT id FROM job_queue WHERE status='running'")
 
 
+def test_full_market_rating_is_available_while_discovery_queue_is_saved(market, monkeypatch):
+    store, research = market
+    monkeypatch.setattr(module, 'MARKET_PASS_REQUESTS', 0)
+    feed = RSSProvider(research._document, ['https://test.example/feed'])
+    monkeypatch.setattr(research, '_providers', lambda: {'rss': feed})
+    monkeypatch.setattr(module, 'market_ranking', lambda *args, **kwargs: {
+        'rows': [{'id': number, 'index_inputs': []} for number in range(10)]})
+    result = research.research_market(['Молдова'])
+    assert result['status'] == 'complete_partial' and result['reason'] == 'discovery_limited'
+    assert result['deferred'] == 1 and len(result['ranking']['rows']) == 10
+    assert 'продолжатся в фоне' in result['message']
+    assert store.one('SELECT status FROM job_queue')['status'] == 'deferred'
+
+
 def test_existing_rss_queue_is_screened_and_resumed(market, monkeypatch):
     store, research = market
     countries = ['Молдова']

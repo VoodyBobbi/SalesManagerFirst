@@ -110,10 +110,10 @@ def test_unconfirmed_keys_are_not_used(service):
     service.store.set_setting('search.exa_enabled', True)
     service.store.set_setting('search.firecrawl_enabled', True)
     providers = service._providers()
-    assert 'exa' not in providers
-    assert 'firecrawl' not in providers  # A saved key is not proof that billing is disabled.
+    assert not providers['exa'].key
+    assert 'firecrawl' not in providers
     service.secrets.get = Mock(return_value='')
-    assert service._providers()['firecrawl'].key == ''
+    assert 'firecrawl' not in service._providers()
 
 
 def test_overpass_preserves_country_and_source_contact():

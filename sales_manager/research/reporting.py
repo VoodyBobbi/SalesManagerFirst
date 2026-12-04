@@ -53,7 +53,7 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
                                "AND json_valid(message) ORDER BY id DESC LIMIT 1", (run_id,))
         if diagnostic:
             outcome = json.loads(diagnostic['message']).get('outcome')
-    background = state == 'complete_partial' and reason == 'source_cooldown' and deferred and not pending
+    background = state == 'complete_partial' and reason in ('source_cooldown', 'discovery_limited') and deferred and not pending
     if (pending or deferred) and state in ('complete', 'complete_partial') and not background:
         state = 'paused' if deferred and not pending else 'interrupted'
         if state == 'paused':
@@ -62,6 +62,8 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
         message = f'Идёт исследование. Найдено товаров: {count} из 10.' + coverage_message(coverage)
     elif background:
         message = f'Результаты доступны. Найдено товаров: {count}.' + coverage_message(coverage)
+        if reason == 'discovery_limited':
+            message += ' Сохранённые запросы продолжатся в фоне.'
     elif state == 'paused' and reason in ('cooldown', 'discovery_limited'):
         message = f'Исследование продолжается. Найдено товаров: {count}.' + coverage_message(coverage)
     elif state in ('paused', 'interrupted', 'failed'):

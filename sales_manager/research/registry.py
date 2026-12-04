@@ -11,13 +11,15 @@ class AdapterSpec:
     factory: type
     capabilities: frozenset[str]
     keyed: bool = False
+    commercial_access_reason: str = ''
 
 
 ADAPTERS = {
     'tavily': AdapterSpec(TavilyProvider, frozenset({'market', 'companies'}), True),
     'serper': AdapterSpec(SerperProvider, frozenset({'market', 'companies'}), True),
     'exa': AdapterSpec(ExaProvider, frozenset({'market', 'companies'}), True),
-    'firecrawl': AdapterSpec(FirecrawlProvider, frozenset({'market', 'companies'}), True),
+    'firecrawl': AdapterSpec(FirecrawlProvider, frozenset({'market', 'companies'}), True,
+                             'Firecrawl требует явного разрешения на коммерческое использование.'),
     'jina': AdapterSpec(JinaProvider, frozenset({'market', 'companies'}), True),
     'gdelt': AdapterSpec(GDELTProvider, frozenset({'market', 'companies'})),
     'rss': AdapterSpec(RSSProvider, frozenset({'market', 'companies'})),

@@ -23,13 +23,16 @@ DOCUMENTATION = {
     'firecrawl': (
         'https://docs.firecrawl.dev/api-reference/endpoint/credit-usage',
         'https://docs.firecrawl.dev/billing',
+        'https://www.firecrawl.dev/pricing',
+        'https://www.firecrawl.dev/terms-of-service',
     ),
     'exa': (
         'https://exa.ai/docs/reference/team-management/get-team-credits',
         'https://exa.ai/docs/admin/billing',
+        'https://exa.ai/auth.md',
     ),
-    'serper': ('https://serper.dev/',),
-    'jina': ('https://jina.ai/reader/', 'https://jina.ai/legal'),
+    'serper': ('https://serper.dev/', 'https://serper.dev/terms'),
+    'jina': ('https://jina.ai/reader/', 'https://jina.ai/api-dashboard/pricing/', 'https://jina.ai/legal'),
 }
 
 
@@ -133,14 +136,16 @@ def verify_free_access(name, key, request):
             # Kept for diagnostics only. It must not be confused with a verified
             # free allowance: paid plans and PAYG use the same balance field.
             result['reported_balance'] = _number(data.get('remainingCredits'))
-        result['reason'] = ('Firecrawl: API баланса не сообщает бесплатный тариф и состояние '
-                            'Pay-as-you-go. Поиск с ключом не включён; доступен поиск без ключа.')
+        result['reason'] = ('API Firecrawl сообщает баланс команды. Бесплатный тариф и отключение '
+                            'Pay-as-you-go по этому ответу подтвердить нельзя.')
         return result
     reasons = {
-        'exa': 'Exa: бесплатный доступ с ключом не подтверждён. API остатка требует служебный ключ и не сообщает тариф или статус автопополнения.',
-        'serper': 'Serper: бесплатный доступ не подтверждён. Нет документированной проверки остатка бесплатных запросов отдельно от купленных кредитов.',
-        'jina': ('Jina: бесплатный доступ не подтверждён. Документированный API не сообщает остаток '
-                 'бесплатных токенов и статус автопополнения.'),
+        'exa': ('Бесплатный доступ Exa с ключом не подтверждён. API остатка требует служебный ключ. '
+                'В ответе нет тарифа и статуса автопополнения.'),
+        'serper': ('Бесплатный доступ Serper не подтверждён. В документации нет проверки остатка '
+                   'бесплатных запросов отдельно от купленных кредитов.'),
+        'jina': ('В тарифах Jina бесплатные токены указаны для некоммерческого использования. '
+                 'Документированный API не сообщает остаток бесплатных токенов и статус автопополнения.'),
     }
     result['reason'] = reasons.get(name, 'Для этого источника нет проверки бесплатного доступа.')
     return result

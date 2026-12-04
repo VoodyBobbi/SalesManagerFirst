@@ -31,6 +31,33 @@ def test_gdelt_pause_survives_new_service_without_another_request(tmp_path, monk
         store.close()
 
 
+def test_market_expands_each_distinct_supported_prospect_without_repeating(tmp_path, monkeypatch):
+    from sales_manager.research import service as module
+
+    store = Store(tmp_path / 'prospects.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    try:
+        run = store.execute("INSERT INTO job_runs(kind,status,created_at,updated_at) VALUES('market','running',?,?)",
+                            (now(), now()))
+        store.execute("INSERT INTO job_queue(run_id,task_key,status,payload) VALUES(?,?,'done',?)",
+                      (run, 'article', json.dumps({'phase': 'market_page', 'result': {
+                          'metadata': {'market_source_id': 7}}})))
+        products = ('кофе', 'бумага', 'рулонная штора', 'литиевый аккумулятор')
+        monkeypatch.setattr(module, 'market_ranking', lambda *args, **kwargs: {
+            'rows': [], 'unscored_groups': [{'name': product, 'index_inputs': [{
+                'country': 'Россия', 'activity_sources': [7], 'contradictory': False}]} for product in products],
+        })
+        providers = {'exa': object()}
+        for _ in products:
+            assert service._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+        assert not service._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+        payloads = [json.loads(row['payload']) for row in store.query(
+            "SELECT payload FROM job_queue WHERE json_extract(payload,'$.phase')='search'")]
+        assert {task['confirmation_product'] for task in payloads} == set(products)
+    finally:
+        store.close()
+
+
 def test_category_queries_continue_between_large_feed_batches(tmp_path, monkeypatch):
     store = Store(tmp_path / 'market.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))

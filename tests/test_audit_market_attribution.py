@@ -72,6 +72,19 @@ def test_individually_counted_goods_keep_their_own_values():
     assert [(o['metric'], o['value']) for o in extract_observations('ноутбук', text)] == [('sales', 300)]
 
 
+@pytest.mark.parametrize(('text', 'market'), [
+    ('В России аналитики опубликовали отчёт: продажи велосипедов в 2026 году выросли на 20%.', ''),
+    ('Компания опубликовала в России отчёт: продажи велосипедов в 2026 году выросли на 20%.', ''),
+    ('В Казахстане произведены велосипеды, продажи велосипедов выросли на 20% в 2026 году.', ''),
+    ('В России опубликовали отчёт: продажи велосипедов в Беларуси в 2026 году выросли на 20%.', 'Беларусь'),
+    ('В России продажи велосипедов выросли на 20% в 2026 году, сообщает компания.', 'Россия'),
+])
+def test_publishing_and_manufacturing_locations_do_not_establish_a_sales_market(text, market):
+    facts = extract_observations('велосипед', text)
+    assert {fact['country'] for fact in facts} == ({market} if market else set())
+    assert all(fact['metric'] == 'sales_growth' and fact['value'] == 20 for fact in facts)
+
+
 @pytest.mark.parametrize('claim', [
     'продажи чехлов для смартфонов выросли на 20%',
     'продали 100 чехлов для новых смартфонов',

@@ -18,7 +18,8 @@ from sales_manager.core.diagnostics import log_market
 
 from .demand_index import INDEX_VERSION, market_index
 from .market_numbers import NUMBER, parse_number
-from .localized_market import has_market_table_labels, localized_claims, market_table_rows
+from .localized_market import (ENGLISH_SECTION_PERIOD, english_section_period,
+                               has_market_table_labels, localized_claims, market_table_rows)
 from .geography import COUNTRY_NAMES, COUNTRY_PATTERNS, RESIDENT_NAMES, canonical_countries
 from .normalization import (ALIASES, MARKET_ALIASES, branch_identity, clean_text, is_unnamed_model,
                             market_product_candidates, market_product_kind, normalize_product,
@@ -115,7 +116,7 @@ SEPARATE_BASELINE = re.compile(r'[.!?]\s+для\s+сравнения\s*:|'
 HYPOTHETICAL_PURCHASE = re.compile(r'\b(?:вместо\s+того\s+чтобы|в\s+случае\s+(?:покупки|приобретения))\b', re.I)
 MARKET_START = date(2025, 1, 1)
 MARKET_PERIOD_LABEL = f'с {MARKET_START.year} года по настоящее время'
-MARKET_RULES_VERSION = 'market-facts-v25'
+MARKET_RULES_VERSION = 'market-facts-v26'
 MARKET_ACTIVITY_DAYS = 400
 YEAR_RANGE = re.compile(r'\b(20\d{2})\s*(?:[-–—]|\s+(?:до|по)\s+)\s*(20\d{2})\b', re.I)
 _TONNE = r'\b(?:тонн(?:[ауые]|ами|ах)?|tonnes?)\b'
@@ -224,6 +225,16 @@ COUNTRY_ORIGIN = re.compile(
     r'(?:произвед[её]н|выращен|изготовлен|собран)\w*\s+(?:в|во|на))\s+'
     r'(?:' + COUNTRY_NAME +
     r'(?:\s*[,/]\s*|\s+(?:и|или|а\s+также)\s+))*$', re.I)
+_NON_MARKET_ACTION = (
+    r'(?:опубликовал[аи]?|опубликован[оаи]?|выпустил[аи]?\s+(?:отч[её]т|исследовани\w*)|'
+    r'произвед[её]н[оаиы]?|изготовлен[оаиы]?|выращен[оаиы]?|собран[оаиы]?|'
+    r'published|released|produced|manufactured)')
+_NON_MARKET_PREDICATE = re.compile(r'\b' + _NON_MARKET_ACTION + r'\b', re.I)
+_NON_MARKET_LOCATION = re.compile(
+    r'\b' + _NON_MARKET_ACTION + r'\s+(?:(?:отч[её]т|данные|исследование|the report)\s+)?(?:в|во|in)\s*$', re.I)
+_MARKET_PREDICATE = re.compile(
+    r'\b(?:вырос\w*|возрос\w*|увеличил\w*|достиг\w*|составил\w*|'
+    r'снизил\w*|снизил[аи]сь|упал\w*|rose|grew|increased|declined|reached|totall?ed)\b', re.I)
 MARKET_ADJECTIVE_SUBJECT = re.compile(
     r'\s+(?:покупател|потребител|пользовател|рын(?:ок|к)|территори|розниц|спрос|продаж|'
     r'market|buyers?|consumers?|retail|sales)\w*', re.I)
@@ -412,6 +423,8 @@ def period_from(text):
     match = re.search(r'(?:\bв|\bза|итог\w*|период\w*)\s+(20\d{2})[-.](0[1-9]|1[0-2])\b', value)
     if match:
         return f'{match[1]}-{match[2]}'
+    if period := english_section_period(value):
+        return period
     for match in re.finditer(r'\b([a-z]+)\s+(20\d{2})\b', value):
         if month := _ENGLISH_MONTH.get(match[1]):
             return f'{match[2]}-{month:02d}'
@@ -419,8 +432,16 @@ def period_from(text):
     return match[1] if match else ''
 
 
+def _non_market_location(before, after):
+    if _NON_MARKET_LOCATION.search(before):
+        return True
+    predicate = _NON_MARKET_PREDICATE.search(after, 0, 100)
+    return bool(predicate and not (_MARKET_PREDICATE.search(after, 0, predicate.start())
+                                   or TRANSACTION.search(after, 0, predicate.start())))
+
+
 @lru_cache(maxsize=512)
-def _country_mentions(text):
+def _country_mentions(text, market_fact=False):
     mentions = {}
     for country, pattern in COUNTRY_PATTERNS.items():
         for mention in re.finditer(pattern, text, re.I):
@@ -428,12 +449,14 @@ def _country_mentions(text):
                 continue
             if re.search(r'ск[а-яё]*$', mention[0], re.I) and not MARKET_ADJECTIVE_SUBJECT.match(text[mention.end():]):
                 continue
+            if market_fact and _non_market_location(text[:mention.start()], text[mention.end():]):
+                continue
             mentions.setdefault(country, []).append(mention)
     return mentions
 
 
-def country_from(text, fallback=''):
-    mentions = _country_mentions(text)
+def country_from(text, fallback='', *, market_fact=False):
+    mentions = _country_mentions(text, market_fact)
     ordered = sorted((m.start(), m.end(), country) for country, matches in mentions.items() for m in matches)
     if any(left[2] != right[2] and COUNTRY_LINK.fullmatch(text[left[1]:right[0]])
            for left, right in zip(ordered, ordered[1:])):
@@ -557,8 +580,8 @@ def _fact_market_country(sentence):
         return next(iter(roles)) if len(roles) == 1 else ''
     if EXPORT_TRADE.search(sentence):
         return ''
-    country = country_from(sentence)
-    for mention in _country_mentions(sentence).get(country, ()):
+    country = country_from(sentence, market_fact=True)
+    for mention in _country_mentions(sentence, True).get(country, ()):
         before, after = sentence[:mention.start()], sentence[mention.end():]
         if TRADE_SHIPMENT.search(before):
             continue
@@ -1297,6 +1320,7 @@ def extract_observations(product, text, country='', published_at='', metadata=No
         sentence_measures = []
         date_spans = [match.span() for match in re.finditer(r'(?<!\d)20\d{2}-(?:0[1-9]|1[0-2])(?:-\d{2})?(?!\d)', sentence)]
         date_spans.extend(match.span() for match in YEAR_RANGE.finditer(sentence))
+        date_spans.extend(match.span() for match in ENGLISH_SECTION_PERIOD.finditer(sentence))
         trailing_years = len(years) > 1 and any(
             SCALE_UNIT.match(sentence[amount.end():])['unit']
             for amount in NUMBER.finditer(sentence, 0, years[0].start()))

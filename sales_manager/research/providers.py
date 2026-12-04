@@ -33,9 +33,10 @@ KEYLESS_PROVIDERS = {'overpass': 'OpenStreetMap / Overpass', 'gdelt': 'GDELT',
                      'catalog': 'Публичные каталоги', 'procurement': 'Публикации закупок',
                      'comtrade': 'UN Comtrade — импорт товаров'}
 NO_SOURCES_MESSAGE = 'Сейчас нет доступных источников поиска.'
+# VK Maps publishes its Overpass endpoint at maps.vk.com. The FOSSGIS
+# instance overpass-api.de is reserved for OSM community use.
 OVERPASS_URL = 'https://maps.vk.com/osm/tools/overpass/api/interpreter'
-OVERPASS_ENDPOINTS = (OVERPASS_URL, 'https://overpass-api.de/api/interpreter',
-                      'https://overpass.private.coffee/api/interpreter')
+OVERPASS_ENDPOINTS = (OVERPASS_URL, 'https://overpass.private.coffee/api/interpreter')
 OVERPASS_HOSTS = frozenset(urlsplit(url).hostname for url in OVERPASS_ENDPOINTS)
 GDELT_URL = 'https://api.gdeltproject.org/api/v2/doc/doc'
 WIKIDATA_URL = 'https://www.wikidata.org/w/api.php'
@@ -525,13 +526,21 @@ class GDELTProvider:
         topic = self.topic_for(query)
         if not topic:
             return []
-        markets = [self.MARKET_NAMES[name] for name in dict.fromkeys(countries or (country,))
-                   if name in self.MARKET_NAMES]
+        scope = [name for name in dict.fromkeys(countries or (country,)) if name in self.MARKET_NAMES]
+        markets = [self.MARKET_NAMES[name] for name in scope]
         intent = ('(manufacturers OR distributors OR wholesalers OR suppliers OR procurement OR buyers OR factories)'
                   if companies else '(demand OR sales OR purchases OR orders)')
-        query = (f'({topic})' if ' OR ' in topic else topic) + ' ' + intent
+        term = f'({topic})' if ' OR ' in topic else topic
+        query = f'{term} {intent}'
         if markets:
-            query += ' (' + ' OR '.join(markets) + ')'
+            geography = ' (' + ' OR '.join(markets) + ')'
+            # The public DOC endpoint rejects long expressions as plain text.
+            # Reduce synonyms before narrowing the selected geography or multiplying requests.
+            if len(query + geography) > 220:
+                geography = ' (' + ' OR '.join(REGIONS[name].english for name in scope) + ')'
+            if len(query + geography) > 220:
+                query = f'{term} {"companies" if companies else "sales"}'
+            query += geography
         data = self.request('GET', GDELT_URL,
                             params={'query': query, 'mode': 'ArtList', 'format': 'json',
                                     'timespan': '3months', 'maxrecords': max(1, min(limit, 30)), 'sort': 'DateDesc'})
