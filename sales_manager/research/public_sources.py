@@ -1,0 +1,214 @@
+"""Public discovery starting points; never evidence of demand or company fit.
+
+Only published HTTP(S) links are followed, using the existing SafeFetcher
+(robots, public IP validation and TLS). No authenticated interfaces are used.
+"""
+import re
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+from bs4 import BeautifulSoup
+
+from .geography import canonical_countries
+
+# Published portals, not a promise that an individual request succeeds.
+PUBLIC_SEEDS = {
+    'procurement': {
+        'Россия': ('https://zakupki.gov.ru/',),
+        'Казахстан': ('https://procurement.gov.kz/', 'https://goszakup.gov.kz/ru/'),
+        'Кыргызстан': ('https://zakupki.gov.kg/popp/?lang=ru',),
+        'Беларусь': ('https://goszakupki.by/', 'https://zakupki.butb.by/'),
+        'Армения': ('https://procurement.minfin.am/en/',),
+        'Азербайджан': ('https://etender.gov.az/', 'https://fed.az/az/tenderler'),
+        'Молдова': ('https://achizitii.md/ro/',),
+        'Таджикистан': ('https://eprocurement.gov.tj/en/searchanno', 'https://www.tenders.tj/'),
+        'Туркменистан': ('https://business.com.tm/ru/info/tendery',),
+        'Узбекистан': ('https://xarid.uzex.uz/',),
+    },
+    'catalog': {
+        'Россия': ('https://gisp.gov.ru/goods/',),
+        'Казахстан': ('https://qazindustry.gov.kz/v2/ru/ktp-register',),
+        'Кыргызстан': ('https://export.gov.kg/index.php/ru/for-importers/exporters',),
+        'Беларусь': ('https://exportbelarus.by/',),
+        'Армения': ('https://www.spyur.am/en/', 'https://www.brand.am/'),
+        'Азербайджан': ('https://azexport.az/istehsalci',),
+        'Молдова': ('https://topexporters.invest.gov.md/en/bringing-moldovas-pride-to-the-world/',),
+        'Таджикистан': ('https://tajtrade.tj/menu/40?l=en',),
+        'Туркменистан': ('https://www.turkmenexporters.com.tm/en/',),
+        'Узбекистан': ('https://www.goldenpages.uz/',),
+    },
+}
+
+# Industry associations supplement the public registries when their members'
+# activities overlap a buying direction. Membership is only a discovery hint.
+INDUSTRY_CATALOGS = {
+    'Россия': (
+        ('https://roshleb.com/members', r'хлебозавод|пекарн|хлебопеч|кондитерск'),
+        ('https://www.akit.ru/consumer/partners', r'торгов\w*\s+сет|интернет.?магазин|розничн|маркетплейс|ритейл|электроник'),
+        ('https://asroad.org/dejstvitelnye-chleny-road/', r'автодилер|автосалон|дилер\w*\s+автомобил'),
+    ),
+}
+
+
+def _origin(url):
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
+            return None
+        if parsed.port not in (None, 80, 443):
+            return None
+        return parsed.scheme, parsed.hostname.lower(), parsed.port or (443 if parsed.scheme == 'https' else 80)
+    except (ValueError, TypeError):
+        return None
+
+
+# Reject session/account, actions and non-document downloads during discovery.
+_DENIED = re.compile(r'(?:^|[/_?&=.-])(?:login|logout|register|signup|signin|auth|oauth|password|account|cart|checkout|delete|edit|admin|captcha|session|token|payment)(?:$|[/_?&=.-])', re.I)
+_LISTING = re.compile(r'закуп|тендер|конкурс|поставщик|производител|предприят|каталог|реестр|экспорт[её]р|товар|объявлен|лот|procurement|tender|supplier|manufacturer|company|companies|catalog|register|registry|exporter|notice|contract|award|product|business|ausschreibung|lieferant|hersteller|unternehmen|verzeichnis|marchés publics|fournisseur|entreprise|annuaire|licitación|proveedor|fabricante|empresa|registro', re.I)
+_LOCAL_LISTING = re.compile(
+    r'закупк|пастаўшчык|вытворц|сатып ал|жеткізуш|өндіруш|өндіріс|сатып алуу|жеткирүүч|өндүрүүч|'
+    r'գնումներ|մրցույթ|մատակարար|արտադրող|ապրանք|satınalma|satın alma|təchizatçı|istehsalçı|istehsalci|'
+    r'məhsul|achiziți|achiziti|licitați|licitati|furnizor|producător|producator|compani|'
+    r'харид|ширкат|истеҳсол|молрасон|satyn al|bäsleşik|üpjün ediji|önüm|haryt|'
+    r'xarid|yetkazib beruv|ishlab chiqaruv|mahsulot|korxona|kompaniya', re.I)
+_DOCUMENT = re.compile(r'\.(?:pdf|zip|rar|exe|docx?|xlsx?|png|jpe?g|svg|css|js|mp4)(?:$|\?)', re.I)
+
+
+def source_urls(name, countries=None, configured=()):
+    mapping = PUBLIC_SEEDS.get(name, {})
+    scope = mapping if countries is None else canonical_countries(countries, preserve_order=True)
+    values = [url for url in configured if isinstance(url, str) and _origin(url)] if isinstance(configured, (list, tuple)) else []
+    values.extend(url for country in scope for url in mapping.get(country, ()))
+    if name == 'catalog' and countries is None:
+        values.extend(url for catalogs in INDUSTRY_CATALOGS.values() for url, _ in catalogs)
+    return list(dict.fromkeys(values))
+
+
+def industry_catalogs(country, directions):
+    profile = ' '.join(directions)
+    return [url for url, subjects in INDUSTRY_CATALOGS.get(country, ()) if re.search(subjects, profile, re.I)]
+
+
+_WEBSITE = re.compile(
+    r'(?<![\w@./-])(?P<host>(?:www\.)?(?:[a-zа-яё0-9][a-zа-яё0-9-]*\.)+'
+    r'(?:ru|рф|by|kz|kg|am|az|uz|tj|tm|md|com|net|org|eu|de|fr|pl|nl|it|es|uk|[a-z]{2}))'
+    r'(?![\w.-][\w-])', re.I,
+)
+
+
+def published_company_sites(html, page_url, limit=30):
+    """Find explicit site addresses in directory records without inferring from email."""
+    soup = BeautifulSoup(html, 'html.parser')
+    for tag in soup.select('nav, footer, aside, script, style, [role="navigation"]'):
+        tag.decompose()
+    sites = {}
+    for anchor in soup.find_all('a', href=True):
+        href = str(anchor['href']).split('#', 1)[0].strip()
+        if not (origin := _origin(href)) or public_source_host(href, (page_url,)):
+            continue
+        path = urlsplit(href).path
+        if not _DENIED.search(path) and not _DOCUMENT.search(path):
+            sites.setdefault(origin[1].removeprefix('www.'), href)
+    for text in soup.stripped_strings:
+        for match in _WEBSITE.finditer(text):
+            host = match['host'].lower()
+            url = f'https://{host}/'
+            if not public_source_host(url, (page_url,)):
+                sites.setdefault(host.removeprefix('www.'), url)
+    return list(sites.values())[:max(0, limit)]
+
+
+def company_directory_documents(html, page_url):
+    """Find public list downloads issued by the directory's own publisher."""
+    host = urlsplit(page_url).hostname.removeprefix('www.')
+    soup = BeautifulSoup(html, 'html.parser')
+    for node in soup.find_all('a', href=True, limit=1000):
+        if not re.search(r'(?:перечень|реестр|liste|list|verzeichnis).{0,35}'
+                         r'(?:член|партн|организац|поставщик|member|supplier|unternehmen)',
+                         node.get_text(' ', strip=True), re.I):
+            continue
+        try:
+            url = urljoin(page_url, node['href'])
+            parsed = urlsplit(url)
+            if (_origin(url) and parsed.scheme == 'https' and not parsed.query
+                    and (parsed.hostname == host or parsed.hostname.endswith('.' + host))
+                    and parsed.path.casefold().endswith('.pdf') and not _DENIED.search(parsed.path)):
+                yield urlunsplit(parsed._replace(fragment=''))
+        except ValueError:
+            continue
+
+
+def company_sites_from_directory_pdf(content, page_url, checkpoint):
+    from io import BytesIO
+    from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
+
+    try:
+        document = PdfReader(BytesIO(content))
+        if document.is_encrypted or not 1 <= len(document.pages) <= 16:
+            return []
+        sites = {}
+        for page in document.pages:
+            checkpoint()
+            if len(page.get_contents().get_data()) > 1_000_000:
+                continue
+            for url in re.findall(r'https?://[^\s<>«»"\[\]]+', page.extract_text() or ''):
+                url = url.rstrip('.,);')
+                if (origin := _origin(url)) and not public_source_host(url, (page_url,)):
+                    if not _DENIED.search(urlsplit(url).path) and not _DOCUMENT.search(urlsplit(url).path):
+                        sites.setdefault(origin[1].removeprefix('www.'), url)
+            if len(sites) >= 50:
+                break
+        return list(sites.values())[:50]
+    except (PdfReadError, ValueError, TypeError, AttributeError):
+        return []
+
+
+def public_source_host(url, configured=()):
+    origin = _origin(url)
+    if not origin:
+        return False
+    host = origin[1].removeprefix('www.')
+    seeds = [seed for mapping in PUBLIC_SEEDS.values() for urls in mapping.values() for seed in urls]
+    seeds.extend(seed for catalogs in INDUSTRY_CATALOGS.values() for seed, _ in catalogs)
+    seeds.extend(seed for seed in configured if isinstance(seed, str) and _origin(seed))
+    return any(host == urlsplit(seed).hostname.removeprefix('www.') for seed in seeds)
+
+
+def navigation_links(html, page_url, limit=40):
+    """Bounded same-origin listing/detail links, not arbitrary outbound URLs."""
+    origin = _origin(page_url)
+    if not origin or limit <= 0:
+        return []
+    soup = BeautifulSoup(html, 'html.parser')
+    result = {}
+    for node in soup.find_all('a', href=True, limit=2000):
+        href = str(node['href']).strip()
+        if not href or href.startswith('#'):
+            continue
+        try:
+            target = urlsplit(urljoin(page_url, href))
+        except ValueError:
+            continue
+        url = urlunsplit((target.scheme, target.netloc, target.path or '/', target.query, ''))
+        if (_origin(url) != origin or url == page_url.split('#')[0]
+                or _DENIED.search(target.path + '?' + target.query)
+                or _DOCUMENT.search(target.path)):
+            continue
+        label = ' '.join(node.get_text(' ', strip=True).split())[:240]
+        keywords = label + ' ' + target.path
+        if not (_LISTING.search(keywords) or _LOCAL_LISTING.search(keywords)):
+            continue
+        result.setdefault(url, label)
+        if len(result) >= limit:
+            break
+    return [{'url': url, 'label': label} for url, label in result.items()]
+
+
+def select_navigation(links, query='', limit=8):
+    """Prefer relevant titles, retain a small exploration budget for new pages."""
+    terms = [word for word in re.findall(r'[^\W\d_]+', str(query).casefold()) if len(word) >= 4]
+    def relevance(item):
+        label = str(item.get('label', '')).casefold()
+        return sum(word in label or (len(word) >= 5 and word[:-2] in label) for word in terms)
+    candidates = [item for item in links if isinstance(item, dict) and _origin(item.get('url', ''))]
+    return sorted(candidates, key=relevance, reverse=True)[:max(0, limit)]
