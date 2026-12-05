@@ -708,7 +708,7 @@ _APPLICATION_TEXT = re.compile(
 
 _DOCUMENTED_APPLICATION = re.compile(
     r'\b(?:применя(?:ют|ется|ются)|использу(?:ют|ется|ются)|предназначен\w*)\s+'
-    r'(?:при|для|в процессе|на этапе|в отрасли)\s+'
+    r'(?:при|для|в процессе|на этапе|в отрасли|в|на)\s+'
     r'|\b(?:is|are)\s+(?:used|deployed|installed|designed)\s+(?:for|during|in|by)\s+',
     re.I,
 )

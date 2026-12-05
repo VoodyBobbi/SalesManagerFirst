@@ -52,11 +52,11 @@ def test_gmail_defaults_are_first_and_do_not_mutate_existing_account(gmail):
     assert store.one('SELECT * FROM mail_accounts') == before
 
 
-def test_gmail_help_explains_unavailable_app_password_without_claiming_oauth():
+def test_gmail_help_explains_app_password_and_browser_login():
     help_text = provider_help('gmail')
     assert 'двухэтапную' in help_text
     assert 'администратором' in help_text and 'Дополнительной защитой' in help_text
-    assert 'не OAuth' in help_text
+    assert 'браузер' in help_text and 'OAuth2' in help_text
     assert provider_settings('yandex')['smtp_host'] == 'smtp.yandex.ru'
     assert provider_settings('manual')['imap_host'] == ''
 
@@ -77,6 +77,32 @@ def test_gmail_uses_tls_ports_full_address_and_pasted_app_password(gmail, monkey
     smtp_class.assert_called_once_with('smtp.gmail.com', 465, timeout=30, context=tls)
     imap.login.assert_called_once_with('owner@gmail.com', 'abcdefghijklmnop')
     smtp.login.assert_called_once_with('owner@gmail.com', 'abcdefghijklmnop')
+
+
+@pytest.mark.parametrize(('kind', 'ih', 'sh'), [
+    ('google_oauth', 'imap.gmail.com', 'smtp.gmail.com'),
+    ('ms_oauth', 'outlook.office365.com', 'smtp.office365.com'),
+])
+def test_oauth_verifies_server_identity_and_uses_token_for_both_protocols(gmail, monkeypatch, kind, ih, sh):
+    _, service = gmail
+    account = dict(email='user@example.com', provider=kind, imap_host=ih, smtp_host=sh,
+                   imap_port=993, smtp_port=587, verifying=True)
+    with pytest.raises(ValueError, match='Адрес сервера'):
+        service._validate_account(dict(account, smtp_host='unverified.example'), 'test-token')
+    account, token = service._validate_account(account, 'test-token')
+    imap, smtp = Mock(), Mock()
+    monkeypatch.setattr(imaplib, 'IMAP4_SSL', Mock(return_value=imap))
+    monkeypatch.setattr(smtplib, 'SMTP', Mock(return_value=smtp))
+    service._imap(account, token)
+    service._smtp(account, token)
+    expected = 'user=user@example.com\x01auth=Bearer test-token\x01\x01'
+    mechanism, build_imap = imap.authenticate.call_args.args
+    assert mechanism == 'XOAUTH2' and build_imap(b'') == expected.encode()
+    mechanism, build_smtp = smtp.auth.call_args.args
+    assert mechanism == 'XOAUTH2' and build_smtp() == expected
+    smtp.starttls.assert_called_once()
+    imap.login.assert_not_called()
+    smtp.login.assert_not_called()
 
 
 def test_gmail_connection_checks_inbox_and_sender_without_sending_test_mail(gmail):
@@ -161,7 +187,7 @@ def test_gmail_network_failure_is_not_reported_as_wrong_password(gmail):
     def unavailable(*args):
         raise TimeoutError('network timeout')
     service._imap = unavailable
-    with pytest.raises(RuntimeError, match='интернет и адреса IMAP/SMTP'):
+    with pytest.raises(RuntimeError, match='imap.gmail.com — истекло время ожидания ответа'):
         service.test()
 
 

@@ -6,7 +6,7 @@ from .geography import COUNTRY_NAMES, recognized_countries
 from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_EQUIPMENT,
                             PRODUCTS, clean_text, mentions_product, normalize_product, osm_filters, product_phrase)
 
-RULE_VERSION = 'activity-fit-v19'
+RULE_VERSION = 'activity-fit-v21'
 
 # A label is recorded only with a matching saved passage or a structured OSM tag.
 ACTIVITIES = (
@@ -69,6 +69,7 @@ OSM_LABELS = {'honey_trade': 'торговля мёдом', 'apparel': 'прод
 OWN_PURCHASE = r'\b(?:закупаем|покупаем|we (?:buy|purchase|source)|wir (?:kaufen|beziehen)|nous achetons|compramos)\b'
 OWN_USE = r'\b(?:используем|эксплуатируем|развёртываем|развертываем|оснащаем|we (?:use|operate|install)|nous utilisons|wir (?:verwenden|betreiben)|utilizamos)\b'
 ASSORTMENT = (r'магазин|каталог|прода[её]м|продаж|поставля[её]м|ассортимент|дистрибьют|'
+              r'\bоптом\b|\bоптов\w*\s+(?:поставк|торговл)\w*|'
               r'\b(?:wholesal\w*|distribut\w*|supplier|we (?:sell|supply|stock|import)|shop|catalogue?|'
               r'großhandel|fachhandel|lieferant|sortiment|vente|grossiste|fournisseur|'
               r'distribuidor\w*|proveedor\w*|mayorista\w*|tienda)\b')
@@ -186,6 +187,14 @@ def _own_activity(text, start, end, code=''):
     before = text[left:start]
     after = text[end:right]
     fragment = clean_text(before + matched + after)
+    # General descriptions of how a material is used do not identify its user.
+    # A passive sentence may still identify the organization ("used at our plant").
+    if (re.search(r'\b(?:(?:использу|применя)ется|(?:использу|применя)ются)\s+(?:для|при|в)\b|'
+                  r'\b(?:is|are)\s+used\s+(?:for|in|to)\b', fragment)
+            and not re.search(r'\b(?:мы|нами|у нас|наш\w*|our|we|by us)\b', fragment)):
+        return False
+    if re.search(r'\b(?:если\s+вы\s+(?:видите|заметили|обнаружили)|if you (?:see|notice|find))\b', fragment):
+        return False
     if re.search(r'\b(?:our clients?|our customers?|customer story|case study|'
                  r'unser(?:e|er) kund\w*|not (?:a|an|in|selling)|do not (?:sell|use|buy|stock))\b|'
                  r'\bнаш\w*\s+(?:клиент|партнер)\w*|'

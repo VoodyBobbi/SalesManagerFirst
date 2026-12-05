@@ -778,9 +778,15 @@ def parse_page(html, url, country=''):
     parsed_url = urlsplit(url)
     publication_path = bool(_PUBLICATION_PATH.search(parsed_url.path) and (
         len(parsed_url.path.strip('/').split('/')) > 1 or parsed_url.query))
-    publication = bool(published_at or (og_type and str(og_type.get('content', '')).casefold() in ('article', 'news'))
-                       or any({'NewsArticle', 'BlogPosting'}.intersection(_schema_types(entry)) for entry, _ in structured)
-                       or publication_path)
+    # CMS templates also mark home and corporate profile pages as dated articles.
+    # A news path or an explicit editorial record still identifies a publication.
+    corporate_page = (not parsed_url.path.strip('/') and not parsed_url.query or (
+        primary is not None and primary['name'].casefold() == (soup.h1.get_text(' ', strip=True).casefold()
+                                                              if soup.h1 else title.casefold())))
+    explicit_article = any({'NewsArticle', 'BlogPosting'}.intersection(_schema_types(entry))
+                           for entry, _ in structured)
+    generic_article = published_at or (og_type and str(og_type.get('content', '')).casefold() in ('article', 'news'))
+    publication = bool(publication_path or explicit_article or (generic_article and not corporate_page))
     organization_name = (primary['name'] if primary else '') or page_name
     links = []
     for link in soup.find_all('a', href=True):

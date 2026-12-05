@@ -1036,6 +1036,15 @@ class RSSProvider:
 
     def market_expansion_inputs(self, countries):
         if self._use_regional_discovery:
+            if 'Россия' in countries:
+                # Earlier defaults remain useful for sector reporting and assortment leads.
+                for url in dict.fromkeys(self.LEGACY_DEFAULT_URLS + self.PREVIOUS_DEFAULT_URLS):
+                    if url not in self.urls:
+                        yield url, 'feed', 'Россия', ''
+            elif countries:
+                # Cross-border coverage must explicitly mention a selected market.
+                for url in ('https://www.interfax.ru/rss.asp', 'https://www.vedomosti.ru/rss/rubric/business/industry'):
+                    yield url, 'international_feed', '', ''
             for country in countries:
                 for url, prefix in self.MARKET_EXPANSION_INDEXES.get(country, ()):
                     yield url, 'index', country, prefix

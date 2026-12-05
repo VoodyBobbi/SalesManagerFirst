@@ -22,6 +22,7 @@ from shiboken6 import isValid
 from sales_manager import __version__
 from sales_manager.ai import AIService
 from sales_manager.mail import GMAIL_APP_PASSWORD_URL, MAIL_PROVIDERS, MailService, provider_settings
+from sales_manager.mail import discovery, oauth
 from sales_manager.mail.service import MailReviewStale
 from sales_manager.research import ResearchService
 from sales_manager.research.access import credential_hash
@@ -204,6 +205,8 @@ class Window(QMainWindow):
         self.build_companies()
         self.build_settings()
         self.busy_overlay = BusyOverlay(self)
+        self._active_research_scope = None
+        self.tabs.currentChanged.connect(self._sync_research_overlay)
         self._foreground_worker = None
         self._recovery_attempted = set()
         self._auto_recovery_enabled = True
@@ -245,7 +248,7 @@ class Window(QMainWindow):
             cancel()
         if busy_message:
             self._foreground_worker = worker
-            self.tabs.setEnabled(False)
+            self.tabs.setEnabled(context == 'Исследование')
             if owner is not self:
                 owner.setEnabled(False)
             self.busy_overlay.start(busy_message, owner, cancel=cancel_visible if discard_on_cancel else cancel)
@@ -287,6 +290,8 @@ class Window(QMainWindow):
             try:
                 if finished and not discarded:
                     finished()
+                if busy_message and not self._closing:
+                    self._sync_research_overlay()
             finally:
                 if hasattr(self, 'ai_status') and not self._closing:
                     self.update_ai_budget()
@@ -775,7 +780,7 @@ class Window(QMainWindow):
             history.setToolTip('История переписки')
             cell_control(self.company_table, index, 5, history)
             self.company_table.setRowHeight(index, max(50, self.fontMetrics().height() + 28))
-        self.company_empty.setVisible(not self.company_rows)
+        self.company_empty.setVisible(not self.company_rows and self.company_research_notice.isHidden())
         self.company_empty.setText('Нажмите «Найти компании».' if self.product_id else 'Выберите товар в «Рынке» или введите свой выше.')
 
     def copy_phone(self, value):
@@ -892,6 +897,7 @@ class Window(QMainWindow):
             self.company_research_notice.show()
         self.research_cancel = threading.Event()
         self.research_kind = kind
+        self._active_research_scope = (kind, tuple(countries), product_id if kind == 'companies' else None)
         token = self.research_cancel
         generation = self._scope_generation
         def current_scope():
@@ -932,6 +938,73 @@ class Window(QMainWindow):
                              cancel=None if background else self.cancel_research, run_id=run_id, priority=1)
         if worker is None:
             self.research_finished()
+        else:
+            self._sync_research_overlay()
+
+    def _sync_research_overlay(self, *_):
+        if self._closing or (self._foreground_worker is not None
+                             and self._foreground_worker.context != 'Исследование'):
+            return
+        tab = self.tabs.currentIndex()
+        if tab not in (0, 1):
+            self.busy_overlay.stop()
+            return
+        kind = 'companies' if tab else 'market'
+        product = self.product_id if tab else None
+        scope = kind, tuple(self.countries), product
+        if self.research_cancel is not None and scope == self._active_research_scope:
+            stopping = self.research_cancel.is_set()
+            self.busy_overlay.start('Остановка…' if stopping else 'Идёт поиск…', self,
+                                    cancel=self.cancel_research)
+            self.busy_overlay.cancel_button.setEnabled(not stopping)
+            notice = self.company_research_notice if tab else self.market_research_notice
+            notice.setText('Остановка…' if stopping else 'Идёт поиск…')
+            notice.show()
+            (self.company_empty if tab else self.onboarding).hide()
+            if not tab and not self.market_rows:
+                self.market_hint.clear()
+            return
+        run = self.store.one("""SELECT r.id,r.status,r.reason,EXISTS(SELECT 1 FROM job_queue q
+            WHERE q.run_id=r.id AND q.status IN ('pending','deferred','running')) AS queued
+            FROM job_runs r WHERE (r.kind=? OR (?='companies' AND r.kind LIKE 'manual:%'))
+            AND r.product_id IS ? AND r.countries=? AND NOT EXISTS (
+                SELECT 1 FROM job_runs newer WHERE newer.kind=r.kind AND newer.product_id IS r.product_id
+                    AND newer.countries=r.countries AND newer.id>r.id)
+            ORDER BY (queued AND r.reason!='user' AND r.status!='complete') DESC,r.id DESC LIMIT 1""",
+            (kind, kind, product, json.dumps(self.countries, ensure_ascii=False)))
+        if not run or not run['queued'] or run['reason'] == 'user':
+            self.busy_overlay.stop()
+            return
+        if run['status'] == 'complete_partial' and run['reason'] not in (
+                'ai_pending', 'source_cooldown', 'discovery_limited', 'cooldown'):
+            self.busy_overlay.stop()
+            return
+        if run['status'] == 'complete' and not self.store.one(
+                "SELECT 1 FROM job_queue WHERE run_id=? AND status='deferred' LIMIT 1", (run['id'],)):
+            self.busy_overlay.stop()
+            return
+        automatic = self._auto_recovery_enabled and run['id'] not in self._recovery_attempted
+        if run['reason'] == 'ai_pending':
+            automatic = automatic and self.store.get_setting('ai.auto_assess', True) and getattr(
+                self.ai, 'research_completions_allowed', lambda: False)()
+        message = ('Поиск приостановлен. Ожидается автоматическое продолжение.' if automatic else
+                   'Поиск приостановлен. Ожидается возобновление пользователем.')
+        def cancel_saved():
+            self.store.execute("""UPDATE job_runs SET status='interrupted',reason='user',
+                message='Поиск отменён. Найденные результаты сохранены.',updated_at=CURRENT_TIMESTAMP
+                WHERE id=?""", (run['id'],))
+            self.restore_research_notices()
+            self.schedule_recovery()
+        self.busy_overlay.start(message, self, cancel=cancel_saved)
+        notice = self.company_research_notice if tab else self.market_research_notice
+        if not tab and self.market_rows:
+            publishers = {publisher for row in self.market_rows for publisher in row.get('publishers', ())}
+            message += f' Найдено товаров: {len(self.market_rows)}.' + coverage_message({'evidence_publishers': publishers})
+        notice.setText(message)
+        notice.show()
+        (self.company_empty if tab else self.onboarding).hide()
+        if not tab and not self.market_rows:
+            self.market_hint.clear()
 
     def cancel_research(self):
         if self.research_cancel is not None:
@@ -976,6 +1049,7 @@ class Window(QMainWindow):
 
     def research_finished(self, *, refresh=True):
         self.research_cancel = None
+        self._active_research_scope = None
         self._background_research = False
         if self._closing:
             return
@@ -1033,13 +1107,15 @@ class Window(QMainWindow):
                 widget.hide()
                 continue
             if kind == 'companies':
-                row = self.store.one("""SELECT kind,status,reason,message FROM job_runs WHERE
+                row = self.store.one("""SELECT kind,status,reason,message FROM job_runs r WHERE
                     (kind='companies' OR kind LIKE 'manual:%') AND product_id IS ? AND countries=?
+                    AND NOT EXISTS (SELECT 1 FROM job_runs newer WHERE newer.kind=r.kind
+                        AND newer.product_id IS r.product_id AND newer.countries=r.countries AND newer.id>r.id)
                     ORDER BY (reason!='user' AND status IN ('paused','failed','running','interrupted','complete_partial'))
                     DESC,id DESC LIMIT 1""",
                                      (product_id, signature))
             if kind == 'market' and self._market_run_id is not None:
-                text = market_summary(self.store, self._market_run_id, self.countries, count=len(self.market_rows))['message']
+                text = market_summary(self.store, self._market_run_id, self.countries, rows=self.market_rows)['message']
             elif kind == 'market':
                 # No run id has been delivered for the active request yet.
                 # Never read an older run's notice or assume it is a company.
@@ -1060,6 +1136,9 @@ class Window(QMainWindow):
                     text = row['message'] if row else ''
             widget.setText(text)
             widget.setVisible(bool(text))
+            if kind == 'companies':
+                self.company_empty.setVisible(not self.company_rows and not text)
+        self._sync_research_overlay()
 
     def _recovery_run(self):
         runs = self.store.query("""SELECT r.id,r.kind,r.product_id,r.countries,r.reason,
@@ -1200,12 +1279,14 @@ class Window(QMainWindow):
         self.mail_provider.setCurrentIndex(max(0, self.mail_provider.findData(account.get('provider', 'gmail'))))
         self.mail_email = field('Полный email')
         self.mail_email.setText(account.get('email', ''))
-        self.mail_password = field('Отдельный пароль приложения', True)
+        self.mail_password = field('Пароль', True)
+        self._mail_form_email = account.get('email', '').casefold()
+        self._manual_mail_email = self._mail_form_email if account.get('provider') == 'manual' else None
         self._load_credential_field('mail_password', self.mail_password)
         manual = account if account.get('provider') == 'manual' else {}
         self.imap_host = field('imap.example.com')
         self.imap_host.setText(manual.get('imap_host', ''))
-        self.imap_port = spin(993, 993, 993)
+        self.imap_port = spin(143, 993, int(manual.get('imap_port', 993)))
         self.smtp_host = field('smtp.example.com')
         self.smtp_host.setText(manual.get('smtp_host', ''))
         self.smtp_port = QComboBox()
@@ -1231,6 +1312,8 @@ class Window(QMainWindow):
         self.mail_provider_changed()
         self.mail_status = label('')
         self.mail_status.setObjectName('muted')
+        self.mail_email.textEdited.connect(self._mail_form_edited)
+        self.mail_password.textEdited.connect(self._mail_form_edited)
         form.addRow(self.mail_status)
         self.mail_warmup = label('Для нового ящика начните с нескольких писем в день и увеличивайте объём постепенно.')
         self.mail_warmup.setObjectName('warningNotice')
@@ -1371,13 +1454,20 @@ class Window(QMainWindow):
     def mail_provider_changed(self, *_):
         email = self.mail_email.text().strip().casefold()
         provider = self._mail_provider_for(email) if '@' in email else 'gmail'
+        if self._mail_form_email != email:
+            self.imap_host.clear()
+            self.smtp_host.clear()
+            self._manual_mail_email = None
+            if self._mail_form_email and self.mail_password.text() == self._saved_credential_fields.get('mail_password'):
+                self.mail_password.clear()
+            self._mail_form_email = email
         self.mail_provider.setCurrentIndex(self.mail_provider.findData(provider))
-        self.mail_advanced.setVisible(provider == 'manual')
+        self.mail_advanced.setVisible(bool(email and email == self._manual_mail_email))
         self.mail_password_link.setVisible(provider == 'gmail' and '@' in email)
         self.mail_help.setText({
-            'gmail': 'Для Gmail включите двухэтапную проверку и создайте пароль приложения Google.',
+            'gmail': 'Введите пароль приложения Google. Для входа через браузер оставьте поле пароля пустым.',
             'yandex': 'Включите IMAP в Яндекс.Почте и создайте пароль приложения для почты.',
-            'manual': 'Укажите серверы IMAP и SMTP и пароль приложения вашего провайдера.',
+            'manual': 'Параметры подключения определяются по домену почты.',
         }[provider])
 
     @staticmethod
@@ -1395,7 +1485,15 @@ class Window(QMainWindow):
         if address(email) != email:
             raise ValueError('Укажите один корректный email отправителя.')
         provider = self._mail_provider_for(email)
+        if (old.get('provider') == 'google_oauth' and old.get('email') == email
+                and not self.mail_password.text()):
+            return tuple(old[key] for key in MailService.account_fields)
         if provider == 'manual':
+            if not (self.imap_host.text().strip() or self.smtp_host.text().strip()):
+                if old.get('email', '').casefold() == email and (
+                        old.get('provider', '').startswith('auto') or old.get('provider') == 'ms_oauth'):
+                    return tuple(old[key] for key in MailService.account_fields)
+                return None
             imap_host, smtp_host = self.imap_host.text().strip(), self.smtp_host.text().strip()
             imap_port, smtp_port = self.imap_port.value(), int(self.smtp_port.currentText())
         else:
@@ -1405,8 +1503,8 @@ class Window(QMainWindow):
                 ('imap_host', 'imap_port', 'smtp_host', 'smtp_port'))
         if any(not re.fullmatch(r'[A-Za-z0-9.-]+', host or '') for host in (imap_host, smtp_host)):
             raise ValueError('Проверьте адреса почтовых серверов.')
-        if int(imap_port) != 993 or int(smtp_port) not in (465, 587):
-            raise ValueError('Поддерживаются IMAP 993 и SMTP 465/587 с TLS.')
+        if int(imap_port) not in (143, 993) or int(smtp_port) not in (465, 587):
+            raise ValueError('Поддерживаются IMAP 143/993 и SMTP 465/587 с TLS.')
         return email, provider, imap_host, imap_port, smtp_host, smtp_port
 
     def save_settings(self, *_):
@@ -1433,7 +1531,9 @@ class Window(QMainWindow):
             old = self.store.one('SELECT * FROM mail_accounts WHERE id=1') or {}
             if email:
                 values = self._mail_values(email, old)
-                mail_password = self.mail_password.text()
+                if values is None:
+                    raise ValueError('Чтобы сохранить новый почтовый ящик, нажмите «Подключить».')
+                mail_password = '' if values[1] in oauth.PROVIDERS else self.mail_password.text()
                 changed = (values != tuple(old.get(key) for key in
                            ('email', 'provider', 'imap_host', 'imap_port', 'smtp_host', 'smtp_port'))
                            or self._saved_credential_fields['mail_password'] != mail_password)
@@ -1747,13 +1847,13 @@ class Window(QMainWindow):
         if self.mail_busy:
             return
         email, password = self.mail_email.text().strip().casefold(), self.mail_password.text()
-        if not email or not password.strip():
-            self.mail_status.setText('Введите полный email и отдельный пароль приложения, затем нажмите «Подключить».')
+        if not email:
+            self._show_probe_status(self.mail_status, False, False, 'Введите полный email.')
             return
         try:
             values = self._mail_values(email, self.store.one('SELECT * FROM mail_accounts WHERE id=1') or {})
         except ValueError as exc:
-            self.mail_status.setText(str(exc))
+            self._show_probe_status(self.mail_status, False, False, str(exc))
             return
         first_connection = self.store.get_setting('mail.warmup_account', '') != email
         self.mail_cancel = token = threading.Event()
@@ -1763,10 +1863,29 @@ class Window(QMainWindow):
         self.mail_folders.setEnabled(False)
         self.mail_status.setText('Проверяем…')
         self.mail_status.setStyleSheet('color: ' + COLORS['muted'] + ';')
+        manual_fallback = False
         def verify(emit):
-            return self.mail.verify_connection(values, password, token)
+            nonlocal manual_fallback
+            try:
+                resolved = values or discovery.discover(email, MailService._tls(), token)
+            except discovery.ConfigurationUnavailable:
+                manual_fallback = True
+                raise
+            if not password and (resolved[2], resolved[4]) == ('imap.gmail.com', 'smtp.gmail.com'):
+                resolved = (email, 'google_oauth', *resolved[2:])
+            if resolved[1] in oauth.PROVIDERS:
+                grant = oauth.authorize(resolved[1], email, MailService._tls(), token)
+                credential = grant['access_token']
+            else:
+                if not password.strip():
+                    raise ValueError('Введите пароль для почты. Если провайдер требует пароль приложения, используйте его.')
+                credential = password
+                grant = {}
+            folder = self.mail.verify_connection(resolved, credential, token)
+            return resolved, folder, grant.get('refresh_token')
 
-        def connected(sent_folder):
+        def connected(result):
+            resolved, sent_folder, refresh = result
             try:
                 current_email = self.mail_email.text().strip().casefold()
                 account = self.store.one('SELECT * FROM mail_accounts WHERE id=1') or {}
@@ -1775,21 +1894,26 @@ class Window(QMainWindow):
                     self._show_probe_status(self.mail_status, False, False, 'Подключите почту с новыми настройками')
                     return
                 settings = {'mail.warmup_account': email} if first_connection else {}
-                apply_settings(self.store, self.secrets, settings, {}, values, password,
-                               sent_folder=sent_folder)
+                saved_password = '' if refresh else password
+                apply_settings(self.store, self.secrets, settings, {'mail_oauth_refresh': refresh} if refresh else {},
+                               resolved, saved_password, sent_folder=sent_folder)
+                if refresh:
+                    self.mail_password.clear()
             except Exception as exc:
                 log_exception('Сохранение подключения почты', exc)
                 self._show_probe_status(self.mail_status, False, False, 'Проверьте доступ к настройкам Windows')
                 return
-            self._mark_credential_saved('mail_password', self.mail_password, password)
+            self._mark_credential_saved('mail_password', self.mail_password, saved_password)
             self._show_mail_connection({'connected': True})
             self.mail_warmup.setVisible(first_connection)
 
         def failed(message):
-            terms = ('пароль', 'авторизац', 'вход', 'аутентификац')
-            action = ('Проверьте пароль приложения и доступ к почте'
-                      if any(term in message.casefold() for term in terms) else 'Почтовый сервис недоступен')
-            self._show_probe_status(self.mail_status, False, False, action)
+            if email != self.mail_email.text().strip().casefold():
+                return
+            if manual_fallback:
+                self._manual_mail_email = email
+                self.mail_advanced.show()
+            self._show_probe_status(self.mail_status, False, False, message or 'Проверка подключения не запустилась.')
 
         if self.submit(verify, connected, failed=failed, finished=self.mail_finished,
                        context='Подключение почты', silent=True, priority=1) is None:
@@ -1797,15 +1921,24 @@ class Window(QMainWindow):
             self.mail_finished()
 
     def mail_error(self, message):
-        self.mail_status.setText(message)
-        self.mail_status.setStyleSheet('color: ' + COLORS['error'] + ';')
+        self._show_probe_status(self.mail_status, False, False, message)
         self.guide(message, settings=True, tone='error')
 
+    def _mail_form_edited(self, *_):
+        self.mail_status.setText('Подключите почту для проверки.')
+        self.mail_status.setStyleSheet('color: ' + COLORS['muted'] + ';')
+
     def _show_mail_connection(self, account):
-        problem = getattr(self.secrets, 'problem', lambda _: '')('mail_password')
         connected = bool(account.get('connected'))
-        self.mail_status.setText(problem or ('Подключено' if connected else 'Не подключено'))
-        self.mail_status.setStyleSheet('color: ' + COLORS['success' if connected and not problem else 'muted'] + ';')
+        if connected and 'provider' not in account:
+            account = self.store.one('SELECT provider FROM mail_accounts WHERE id=1') or account
+        key = 'mail_oauth_refresh' if account.get('provider') in oauth.PROVIDERS else 'mail_password'
+        problem = getattr(self.secrets, 'problem', lambda _: '')(key)
+        if problem:
+            self._show_probe_status(self.mail_status, False, False, problem)
+        else:
+            self.mail_status.setText('Работает' if connected else 'Не подключено')
+            self.mail_status.setStyleSheet('color: ' + COLORS['success' if connected else 'muted'] + ';')
         self.mail_disconnect.setVisible(connected)
         self.mail_folders.setVisible(connected and not problem)
 
@@ -1857,7 +1990,8 @@ class Window(QMainWindow):
                 self.guide(f'Ответов с других адресов для проверки: {len(replies)}. Откройте «Ещё → Проверить ответы с других адресов».')
             elif manual:
                 self.statusBar().showMessage(_result, 15000)
-        if self.submit(sync, synced, failed=self.mail_error if manual else lambda message: self.mail_status.setText(message),
+        if self.submit(sync, synced, failed=self.mail_error if manual else lambda message:
+                       self._show_probe_status(self.mail_status, False, False, message),
                        finished=self.mail_finished, busy_message='Проверяем ответы' if manual else None, silent=True) is None:
             self.mail_finished()
 

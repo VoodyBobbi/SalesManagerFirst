@@ -58,6 +58,28 @@ def test_market_expands_each_distinct_supported_prospect_without_repeating(tmp_p
         store.close()
 
 
+def test_ten_ranked_products_can_still_use_another_confirmation_provider(tmp_path, monkeypatch):
+    from sales_manager.research import service as module
+
+    store = Store(tmp_path / 'ten.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda key, default='': default))
+    try:
+        run = store.execute("INSERT INTO job_runs(kind,status,created_at,updated_at) VALUES('market','running',?,?)",
+                            (now(), now()))
+        rows = [{'name': f'Товар {i}', 'index_inputs': [{'country': 'Россия', 'index': 65,
+                 'independent_publishers': 1 if i == 0 else 2}]} for i in range(10)]
+        monkeypatch.setattr(module, 'market_ranking', lambda *a, **k: {'rows': rows, 'unscored_groups': []})
+        providers = dict(exa=object(), tavily=object())
+        for _ in providers:
+            assert service._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+        assert not service._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+        tasks = [json.loads(row['payload']) for row in store.query('SELECT payload FROM job_queue')]
+        assert {task['provider'] for task in tasks} == set(providers)
+        assert all(task['confirmation_product'] == 'Товар 0' for task in tasks)
+    finally:
+        store.close()
+
+
 def test_category_queries_continue_between_large_feed_batches(tmp_path, monkeypatch):
     store = Store(tmp_path / 'market.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))

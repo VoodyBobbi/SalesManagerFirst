@@ -175,6 +175,28 @@ def test_configured_sources_in_cooldown_reach_scheduler_and_exhausted_summary(wi
     assert window.busy_overlay.isHidden()
 
 
+@pytest.mark.parametrize('kind,tab', [('market', 0), ('companies', 1)])
+def test_saved_pause_can_be_cancelled_on_its_tab(window, kind, tab):
+    pid = window.store.ensure_product('Кофе')['id'] if tab else None
+    if pid:
+        window.open_product(pid)
+    run = window.store.execute("""INSERT INTO job_runs(kind,product_id,status,reason,countries,created_at,updated_at)
+        VALUES(?,?,'complete_partial','source_cooldown',?,?,?)""",
+        (kind, pid, json.dumps(window.countries, ensure_ascii=False), now(), now()))
+    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,'waiting','{}','deferred')", (run,))
+    window.tabs.setCurrentIndex(2)
+    assert window.busy_overlay.isHidden()
+    window.tabs.setCurrentIndex(tab)
+    assert window.busy_overlay.isVisible() and 'приостановлен' in window.busy_overlay.message.text()
+    assert window.busy_overlay.cancel_button.isEnabled()
+    if tab:
+        assert window.company_empty.isHidden()
+    window.busy_overlay.cancel_button.click()
+    assert window.busy_overlay.isHidden()
+    assert window.store.one('SELECT reason FROM job_runs WHERE id=?', (run,))['reason'] == 'user'
+    assert window._recovery_run() is None
+
+
 def test_explicitly_cancelled_run_does_not_recover(window, monkeypatch, qtbot):
     run_id = window.store.execute('INSERT INTO job_runs(kind,status,countries,created_at,updated_at,reason) VALUES(?,?,?,?,?,?)',
                                   ('market', 'interrupted', json.dumps(['Россия'], ensure_ascii=False), now(), now(), 'user'))

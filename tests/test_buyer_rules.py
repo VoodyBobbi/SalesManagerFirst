@@ -15,6 +15,16 @@ from sales_manager.research.service import ResearchService
 from sales_manager.storage import Store, now
 
 
+def test_explaining_material_use_does_not_make_the_publisher_a_buyer():
+    page = {'url': 'https://guide.example.ru/', 'source_id': 1,
+            'text': 'Пшеничная мука высшего сорта используется для выпечки сдобных хлебобулочных изделий.'}
+    assert evaluate_fit('мука', [page], {}, 'Россия')['status'] != 'FIT'
+    page['text'] += ' Если вы видите, что в магазине муку хранят недалеко от рыбного отдела – лучше от покупки воздержаться.'
+    assert evaluate_fit('мука', [page], {}, 'Россия')['status'] != 'FIT'
+    page['text'] = 'На нашем предприятии мука используется для выпечки сдобных хлебобулочных изделий.'
+    assert evaluate_fit('мука', [page], {}, 'Россия')['status'] == 'FIT'
+
+
 def test_documented_application_requires_independent_evidence_and_owned_process():
     product = 'керамическая мембрана'
     publication = 'Керамическая мембрана используется при очистке промышленных стоков.'

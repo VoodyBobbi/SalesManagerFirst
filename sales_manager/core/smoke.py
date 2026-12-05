@@ -340,6 +340,8 @@ def market_smoke(arguments):
                       countries_with_ranked_evidence=[country for country in options.countries if country in represented],
                       rows=[{field: row[field] for field in ('id', 'name', 'demand_percent', 'confidence', 'source_ids')}
                             for row in rows])
+        result['paused_overlay'] = (window.busy_overlay.isVisible() and window.busy_overlay.cancel_button.isEnabled()
+                                    and 'приостановлен' in window.busy_overlay.message.text().casefold())
         if cancelled is not None:
             result['cancel_to_finish_ms'] = round(1000 * (time.monotonic() - cancelled), 2)
         if options.cancel_after is None:
@@ -372,7 +374,7 @@ def market_smoke(arguments):
             background and result['resumed_saved_run'] and coverage['live_sources'])
         ok = bool(result['regions_selected'] and result['started_by_button'] and status_ok
                   and result['market_empty_at_launch'] and result['empty_after_region_change']
-                  and result['overlay_closed'] and diagnostic
+                  and (result['paused_overlay'] if background else result['overlay_closed']) and diagnostic
                   and all(result['log_events'][event] for event in ('app.start', 'market.start', 'market.finish'))
                   and (cancelled is not None or worked and rows and all(row['source_ids'] for row in rows))
                   and all(0 <= value <= 100 for value in values)

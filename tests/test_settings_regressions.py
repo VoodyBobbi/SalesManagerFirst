@@ -172,6 +172,20 @@ def test_settings_buttons_keep_provider_and_save_actions_independent(window, qtb
     assert window.store.get_setting('sender.name') == 'Новая компания'
 
 
+def test_domain_discovery_checks_both_secure_transports_and_declared_domain():
+    from sales_manager.mail.discovery import endpoints
+
+    xml = """<clientConfig><emailProvider><domain>brand.example</domain>
+    <incomingServer type="imap"><hostname>receive.hosted.example</hostname><port>143</port>
+    <socketType>STARTTLS</socketType><username>%EMAILLOCALPART%</username><authentication>plain</authentication>
+    </incomingServer><outgoingServer type="smtp"><hostname>send.hosted.example</hostname><port>465</port>
+    <socketType>SSL</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication>
+    </outgoingServer></emailProvider></clientConfig>"""
+    assert endpoints(xml, 'brand.example') == ('auto-imaplocal', 'receive.hosted.example', 143, 'send.hosted.example', 465)
+    assert endpoints(xml, 'different.example') is None
+    assert endpoints(xml.replace('STARTTLS', 'plain'), 'brand.example') is None
+
+
 def test_mail_buttons_wire_manual_connection_folders_and_disconnect(window, qtbot, monkeypatch):
     from sales_manager.mail import MailService
 
@@ -183,7 +197,14 @@ def test_mail_buttons_wire_manual_connection_folders_and_disconnect(window, qtbo
     window.mail_password_link.click()
     assert links == [app.GMAIL_APP_PASSWORD_URL]
     window.mail_email.setText('owner@sender.test')
-    assert window.mail_password_link.isHidden() and window.mail_advanced.isVisible()
+    assert window.mail_password_link.isHidden() and window.mail_advanced.isHidden()
+    def missing(*_):
+        raise app.discovery.ConfigurationUnavailable('Настройки домена не найдены.')
+    monkeypatch.setattr(app.discovery, 'discover', missing)
+    monkeypatch.setattr(app, 'MailService', MailService)
+    window.mail_test.click()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert window.mail_advanced.isVisible() and 'Настройки домена не найдены' in window.mail_status.text()
     window.imap_host.setText('imap.sender.test')
     window.smtp_host.setText('smtp.sender.test')
     window.smtp_port.setCurrentText('587')
@@ -201,7 +222,7 @@ def test_mail_buttons_wire_manual_connection_folders_and_disconnect(window, qtbo
     qtbot.waitUntil(lambda: not window.workers)
     assert requests == [(('owner@sender.test', 'manual', 'imap.sender.test', 993, 'smtp.sender.test', 587),
                          'test-app-password')]
-    assert window.mail_status.text() == 'Подключено'
+    assert window.mail_status.text() == 'Работает'
     assert window.mail_warmup.isVisible() and window.mail_disconnect.isVisible() and window.mail_folders.isVisible()
     assert window.store.get_setting('sender.name') is None
 

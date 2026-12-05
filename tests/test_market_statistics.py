@@ -17,6 +17,24 @@ from sales_manager.research.statistics import (
 from sales_manager.storage import Store
 
 
+def test_annual_indicator_validates_country_unit_period_and_original_cells():
+    source = STATISTICS_SOURCES['https://siat.stat.uz/data/2683/?lang=ru']
+    text = f'''<h1>{source.title}</h1><dl><dt>Имя индикатора</dt><dd>{source.title}</dd>
+        <dt>Периодичность</dt><dd>Годовой</dd><dt>Единица измерения</dt><dd>{source.unit}</dd></dl>
+        <table><tr><th>Разрез</th><th>2024</th><th>2025</th></tr>
+        <tr><td>Республика Узбекистан</td><td>123,0</td><td>135,3</td></tr></table>'''
+    today = date(2026, 12, 4)
+    fact, = statistics_facts(text.encode(), source, today)['уголь']
+    assert fact['metric'] == 'consumption_growth' and fact['value'] == 10 and fact['period'] == '2025'
+    row = dict(fact, name='уголь', url=source.url, text=fact['excerpt'])
+    assert validate_retail_excerpt(row) == fact['excerpt']
+    assert not validate_retail_excerpt(dict(row, value=9))
+    for before, after in [('Республика Узбекистан', 'Ташкентская область'), ('Тысяч тонн', 'Сум'),
+                          ('2024', '2023'), ('123,0', '0')]:
+        with pytest.raises(FetchError):
+            statistics_facts(text.replace(before, after).encode(), source, today)
+
+
 def _workbook(year, *, heading='Structure of retail trade turnover, by types of goods',
               units='thousand manats'):
     book = Workbook()

@@ -14,7 +14,7 @@ from sales_manager.ui import app
 def saved_market(window, monkeypatch, status='complete', count=4, pending=False):
     window.countries = ['Россия']
     rows = [dict(id=i + 1, name='Товар ' + str(i + 1), basis='Подтверждённая публикация',
-                 source_ids=[i + 1], count=1, demand_percent=None) for i in range(count)]
+                 source_ids=[i + 1], publishers=['publisher.test'], count=1, demand_percent=None) for i in range(count)]
     ranking = lambda *args, **kwargs: dict(rows=rows, preliminary=True, caption='По данным публикаций')
     monkeypatch.setattr(reporting, 'market_ranking', ranking)
     monkeypatch.setattr(app, 'market_ranking', ranking)
@@ -88,9 +88,9 @@ def test_bottom_status_bar_stays_hidden_and_legacy_progress_bar_is_removed(windo
     ('complete', 10, False, 'Поиск завершён.'),
     ('complete', 4, False, 'Поиск завершён.'),
     ('complete_partial', 4, False, 'Поиск завершён.'),
-    ('paused', 4, True, 'Работа прервана.'),
+    ('paused', 4, True, 'Поиск приостановлен.'),
     ('complete', 4, True, 'Работа прервана.'),
-    ('failed', 4, True, 'Работа прервана.'),
+    ('failed', 4, True, 'Поиск приостановлен.'),
 ])
 def test_restored_market_summary_is_short_and_uses_real_saved_source_count(window, monkeypatch, qtbot, status, count, pending, prefix):
     run_id = saved_market(window, monkeypatch, status, count, pending)
@@ -102,7 +102,7 @@ def test_restored_market_summary_is_short_and_uses_real_saved_source_count(windo
     assert text.startswith(prefix)
     if not pending:
         assert ('Найдено товаров: ' + str(count)) in text
-        assert 'Данные получены из 2 источников' in text
+        assert 'Источников подтверждения: 1' in text
     for technical in ('HTTP', 'WEB:', 'GDELT', '429', 'ответ не получен'):
         assert technical not in text
     assert not window.market_research_notice.isHidden()
@@ -129,7 +129,8 @@ def test_market_history_does_not_populate_a_reopened_window(window, monkeypatch,
     reopened.timer.stop()
     reopened.startup_mail_timer.stop()
     qtbot.addWidget(reopened)
-    assert reopened.market_research_notice.text() == expected == ''
+    assert reopened.market_research_notice.text() == expected
+    assert 'Поиск приостановлен' in expected
     assert reopened.market_table.rowCount() == 0
     assert reopened.statusBar().isHidden()
 
@@ -145,7 +146,7 @@ def test_long_source_recovery_refreshes_current_ranking_without_blocking_navigat
     window.refresh_market()
     qtbot.waitUntil(lambda: not window.workers)
     assert window.market_table.rowCount() == 4
-    assert window.market_research_notice.text().startswith('Результаты доступны.')
+    assert window.market_research_notice.text().startswith('Поиск приостановлен.')
     assert window._recovery_run()[0]['id'] == run_id
     entered, finish = threading.Event(), threading.Event()
 
@@ -160,7 +161,7 @@ def test_long_source_recovery_refreshes_current_ranking_without_blocking_navigat
     window.start_research('market', run_id=run_id, recovery=True, saved_scope=(window.countries, None))
     try:
         qtbot.waitUntil(entered.is_set)
-        assert not window.busy_overlay.isVisible()
+        assert window.busy_overlay.isVisible() and window.busy_overlay.message.text() == 'Идёт поиск…'
         assert window.country_button.isEnabled() and window.market_table.rowCount() == 4
     finally:
         finish.set()

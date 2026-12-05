@@ -34,7 +34,7 @@ PUBLIC_SEEDS = {
         'Молдова': ('https://topexporters.invest.gov.md/en/bringing-moldovas-pride-to-the-world/',),
         'Таджикистан': ('https://tajtrade.tj/menu/40?l=en',),
         'Туркменистан': ('https://www.turkmenexporters.com.tm/en/',),
-        'Узбекистан': ('https://www.goldenpages.uz/',),
+        'Узбекистан': ('https://www.goldenpages.uz/', 'https://www.goldenpages.uz/rubrics/?Id=106027'),
     },
 }
 
@@ -95,7 +95,7 @@ _WEBSITE = re.compile(
 )
 
 
-def published_company_sites(html, page_url, limit=30):
+def published_company_sites(html, page_url, limit=None):
     """Find explicit site addresses in directory records without inferring from email."""
     soup = BeautifulSoup(html, 'html.parser')
     for tag in soup.select('nav, footer, aside, script, style, [role="navigation"]'):
@@ -114,7 +114,7 @@ def published_company_sites(html, page_url, limit=30):
             url = f'https://{host}/'
             if not public_source_host(url, (page_url,)):
                 sites.setdefault(host.removeprefix('www.'), url)
-    return list(sites.values())[:max(0, limit)]
+    return list(sites.values())[:None if limit is None else max(0, limit)]
 
 
 def company_directory_documents(html, page_url):
@@ -174,7 +174,7 @@ def public_source_host(url, configured=()):
     return any(host == urlsplit(seed).hostname.removeprefix('www.') for seed in seeds)
 
 
-def navigation_links(html, page_url, limit=40):
+def navigation_links(html, page_url, limit=40, *, query=''):
     """Bounded same-origin listing/detail links, not arbitrary outbound URLs."""
     origin = _origin(page_url)
     if not origin or limit <= 0:
@@ -194,21 +194,32 @@ def navigation_links(html, page_url, limit=40):
                 or _DENIED.search(target.path + '?' + target.query)
                 or _DOCUMENT.search(target.path)):
             continue
+        if query and re.search(r'/(?:news|blog|press)/(?:category|rubric|tag)(?:/|$)', target.path, re.I):
+            continue
         label = ' '.join(node.get_text(' ', strip=True).split())[:240]
         keywords = label + ' ' + target.path
-        if not (_LISTING.search(keywords) or _LOCAL_LISTING.search(keywords)):
+        if not (_LISTING.search(keywords) or _LOCAL_LISTING.search(keywords)
+                or (query and re.search(r'/(?:rubri[ck]|categor|section)', target.path, re.I))):
             continue
-        result.setdefault(url, label)
-        if len(result) >= limit:
+        if label and not result.get(url):
+            result[url] = label
+        if not query and len(result) >= limit:
             break
-    return [{'url': url, 'label': label} for url, label in result.items()]
+    links = [{'url': url, 'label': label} for url, label in result.items()]
+    return select_navigation(links, query, limit) if query else links
 
 
-def select_navigation(links, query='', limit=8):
+def select_navigation(links, query='', limit=8, *, prefer_matches=False):
     """Prefer relevant titles, retain a small exploration budget for new pages."""
     terms = [word for word in re.findall(r'[^\W\d_]+', str(query).casefold()) if len(word) >= 4]
     def relevance(item):
         label = str(item.get('label', '')).casefold()
-        return sum(word in label or (len(word) >= 5 and word[:-2] in label) for word in terms)
+        matches = sum(word in label or (len(word) >= 5 and word[:-2] in label) for word in terms)
+        record = bool(re.search(r'/compan(?:y|ies)/', urlsplit(item['url']).path, re.I)
+                      and re.search(r'\b(?:ООО|АО|ОАО|LLC|Ltd|GmbH|Inc)\b', label, re.I))
+        return matches, record
     candidates = [item for item in links if isinstance(item, dict) and _origin(item.get('url', ''))]
-    return sorted(candidates, key=relevance, reverse=True)[:max(0, limit)]
+    ranked = sorted(candidates, key=relevance, reverse=True)
+    if prefer_matches and ranked and relevance(ranked[0])[0]:
+        ranked = [item for item in ranked if relevance(item)[0]]
+    return ranked[:max(0, limit)]

@@ -191,7 +191,10 @@ def test_research_cancellation_keeps_ui_responsive(window, qtbot, monkeypatch):
     window.start_research('market')
     try:
         qtbot.waitUntil(started.is_set, timeout=3000)
-        assert not window.tabs.isEnabled()
+        assert window.tabs.isEnabled()
+        window.tabs.setCurrentIndex(1)
+        assert window.busy_overlay.isHidden()
+        window.tabs.setCurrentIndex(0)
         assert window.busy_overlay.isVisible()
         assert window.busy_overlay.message.text() == 'Идёт поиск…'
         qtbot.mouseClick(window.busy_overlay.cancel_button, Qt.MouseButton.LeftButton)
@@ -733,7 +736,7 @@ def test_each_source_test_calls_selected_provider_outside_ui(window, qtbot, monk
     assert all(ident != main_thread for _, ident in calls)
     assert window.source_checks['gdelt'].isEnabled() and window.source_checks['rss'].isEnabled()
     assert window.source_status['gdelt'].text() == 'Работает'
-    assert window.ai_status.text() == 'Работает' and window.mail_status.text() == 'Подключено'
+    assert window.ai_status.text() == 'Работает' and window.mail_status.text() == 'Работает'
     assert window.ai_test.isEnabled() and window.mail_test.isEnabled()
     assert not window.action_notice.text()
 
@@ -829,7 +832,7 @@ def test_search_control_stays_visible_and_blocks_duplicate_search(window, monkey
     qtbot.mouseClick(window.market_start, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: bool(calls))
     assert window.busy_overlay.isVisible()
-    assert not window.tabs.isEnabled()
+    assert window.tabs.isEnabled()
     assert not window.market_start.isEnabled()
     assert window.busy_overlay.cancel_button.isVisible()
     assert window.busy_overlay.cancel_button.text() == 'Отменить'
@@ -1205,7 +1208,7 @@ def test_async_mail_error_is_visible_and_connect_button_becomes_reusable(window,
     assert window.tabs.currentIndex() == 1
     gate.set()
     qtbot.waitUntil(lambda: not window.workers, timeout=3000)
-    assert 'Проверьте пароль приложения' in window.mail_status.text()
+    assert 'Gmail: неверный пароль приложения' in window.mail_status.text()
     assert window.action_notice.text() != window.mail_status.text()
     assert window.mail_test.isEnabled()
     assert not window.mail_busy
@@ -1215,7 +1218,7 @@ def test_async_mail_error_is_visible_and_connect_button_becomes_reusable(window,
     monkeypatch.setattr(window.mail, 'verify_connection', lambda *_: 'Sent Mail', raising=False)
     window.test_mail()
     qtbot.waitUntil(lambda: not window.workers, timeout=3000)
-    assert window.mail_status.text() == 'Подключено'
+    assert window.mail_status.text() == 'Работает'
     assert window.secrets.get('mail_password') == 'isolated-app-password'
     assert window.store.one('SELECT connected,last_uid,uidvalidity,sent_folder FROM mail_accounts') == {
         'connected': 1, 'last_uid': 72, 'uidvalidity': '8', 'sent_folder': 'Sent Mail'}

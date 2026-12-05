@@ -34,6 +34,7 @@ CLAUSE_BOUNDARY = re.compile(r';\s*|,\s*(?=[^\W\d_])|,\s+(?=\d)')
 
 METRICS = {
     'sales': 'Продажи', 'purchases': 'Закупки', 'orders': 'Заказы',
+    'consumption_growth': 'Изменение потребления', 'consumer_supply_growth': 'Изменение отпуска потребителям',
     'searches': 'Поисковые запросы', 'mentions': 'Упоминания', 'imports': 'Импорт',
     'sales_growth': 'Изменение продаж', 'purchases_growth': 'Изменение закупок',
     'orders_growth': 'Изменение заказов', 'searches_growth': 'Изменение поисковых запросов',
@@ -1850,8 +1851,8 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, s
             'published_at', 'scope')}
                     for row in direct if row['measured']}
         originals = {}
-        for row in direct:
-            originals.setdefault(row['event_key'], row['publisher'])
+        for item in sorted(direct, key=lambda item: (item['published_at'], item['source_id'])):
+            originals.setdefault(item['event_key'], item)
         scored = indices[pid]
         scored_markets = [market['country'] for market in scored['index_inputs'] if market['index'] is not None]
         missing = [country for country in countries if country not in scored_markets]
@@ -1862,7 +1863,9 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, s
         row = {'id': pid, 'name': detail['name'], 'basis': basis, 'descriptions': basis, **scored,
                'measured': detail['measured'], 'measurements': list(measures.values()), 'rank_reason': rank_reason,
                'percent_basis': f'Индекс востребованности {scored["demand_percent"]:g}%\n{basis}',
-               'count': len(set(originals.values())), 'source_ids': sorted({item['source_id'] for item in evidence})}
+               'publishers': sorted({item['publisher'] for item in originals.values()}),
+               'count': len({item['url'] for item in originals.values()}),
+               'source_ids': sorted({item['source_id'] for item in evidence})}
         if pid in reviews:
             row['trend'] = reviews[pid]
         result.append(row)

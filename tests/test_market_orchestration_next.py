@@ -86,7 +86,8 @@ def goods_results(goods, texts, offset=0):
 
 def assert_short_summary(result):
     message = result['message']
-    assert f"Данные получены из {result['sources_used']} источников" in message
+    publishers = {publisher for row in result['ranking']['rows'] for publisher in row['publishers']}
+    assert f"Источников подтверждения: {len(publishers)}" in message
     assert all(technical not in message for technical in ('GDELT', 'RSS', 'HTTP', '429', 'Firecrawl'))
 
 

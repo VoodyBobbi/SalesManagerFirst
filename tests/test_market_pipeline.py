@@ -73,7 +73,7 @@ def test_request_batches_continue_automatically_and_summary_is_persisted(service
     result = service._run('market', None, ['Россия'], tasks, {'good': provider}, lambda _: None, None)
     assert result['status'] == 'complete'
     assert result['requests'] == 2
-    assert 'Данные получены из' in result['message']
+    assert 'Источников подтверждения: 0' in result['message']
     assert 'Найдено товаров: 0' in result['message']
     assert service.store.one('SELECT message FROM job_runs')['message'] == result['message']
     assert service.store.one("SELECT COUNT(*) n FROM job_queue WHERE status='done'")['n'] == 2

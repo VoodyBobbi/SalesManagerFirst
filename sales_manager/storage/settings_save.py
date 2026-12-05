@@ -41,8 +41,12 @@ def apply_settings(store, secrets, settings, credentials, mail_values=None, mail
     """
     if mail_values is not None:
         credentials = {**credentials, 'mail_password': mail_password}
+        if mail_values[1] not in ('ms_oauth', 'google_oauth') and secrets.get('mail_oauth_refresh'):
+            credentials['mail_oauth_refresh'] = ''
     elif disconnect_mail:
         credentials = {**credentials, 'mail_password': ''}
+        if secrets.get('mail_oauth_refresh'):
+            credentials['mail_oauth_refresh'] = ''
     with store.db as connection:
         # Serialize snapshots and recovery with other settings writers.
         connection.execute('BEGIN IMMEDIATE')

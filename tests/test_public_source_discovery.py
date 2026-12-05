@@ -2,6 +2,16 @@ from sales_manager.research.public_sources import (source_urls, public_source_ho
                                                    navigation_links, select_navigation)
 
 
+def test_directory_retains_members_beyond_first_thirty_and_skips_news_categories():
+    from sales_manager.research.public_sources import published_company_sites
+    directory = 'https://association.example/members'
+    sites = [f'https://member-{number}.example/' for number in range(45)]
+    html = ''.join(f'<a href="{site}">Member</a>' for site in sites)
+    html += '<a href="/news/category/general">News</a>'
+    assert published_company_sites(html, directory) == sites
+    assert navigation_links(html, directory, query='industrial supplies') == []
+
+
 def test_catalogs_and_procurement_are_available_without_manual_urls():
     from sales_manager.research.geography import DEFAULT_COUNTRIES
     assert all(source_urls(name, [country]) for country in DEFAULT_COUNTRIES
@@ -53,6 +63,13 @@ def test_navigation_budget_is_bounded_and_unknown_query_explores():
     html = ''.join(f'<a href="/catalog/{i}">Каталог {i}</a>' for i in range(100))
     assert len(navigation_links(html, root)) == 40
     assert len(select_navigation(navigation_links(html, root), 'unknown product', limit=5)) == 5
+
+
+def test_catalog_ranks_product_sections_before_applying_the_page_budget():
+    root = 'https://directory.example/'
+    html = ''.join(f'<a href="/catalog/{i}">Каталог {i}</a>' for i in range(60))
+    html += '<a href="/rubrics/4">Мука пшеничная</a>'
+    assert navigation_links(html, root, limit=1, query='мука')[0]['url'].endswith('/rubrics/4')
 
 
 def test_configured_portal_is_discoverable_but_not_lookalike():

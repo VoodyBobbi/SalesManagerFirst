@@ -72,6 +72,16 @@ class PublishedSalesReport:
 
 
 @dataclass(frozen=True)
+class AnnualIndicator:
+    url: str
+    country: str
+    title: str
+    product: str
+    unit: str
+    metric: str
+
+
+@dataclass(frozen=True)
 class ContractRegister:
     url: str
     country: str
@@ -155,6 +165,13 @@ _UZ_MARKET_REPORT = PublishedSalesReport(
                             2, 'units', 90, 'выбранные ниши на маркетплейсе Uzum Market, SellerPro (штуки)'),
     ),
 )
+_ANNUAL_INDICATORS = (
+    AnnualIndicator('https://siat.stat.uz/data/2683/?lang=ru', 'Узбекистан',
+                    'Объём потребления угля', 'уголь', 'Тысяч тонн', 'consumption_growth'),
+    AnnualIndicator('https://siat.stat.uz/data/3729/?lang=ru', 'Узбекистан',
+                    'Отпуск сжиженного газа потребителям', 'сжиженный газ',
+                    'на конец года, единиц', 'consumer_supply_growth'),
+)
 _MD_CONTRACT_REGISTER = ContractRegister(
     'https://dataset.gov.md/dataset/c00989c5-4053-4e9b-a736-fca0d3efb2c3/resource/'
     'a6497344-be48-4ebd-97ed-fd1da743b0d3/download/contracte-achiziii-publice-2025.xlsx',
@@ -178,7 +195,7 @@ _UZ_TRADE_WORKBOOK = TradeWorkbookRegister(
     'внутренний',
 )
 STATISTICS_SOURCES = {source.url: source for source in
-                      (*RETAIL_TABLES.values(), _TAJ_RETAIL_REPORT, _UZ_MARKET_REPORT,
+                      (*RETAIL_TABLES.values(), *_ANNUAL_INDICATORS, _TAJ_RETAIL_REPORT, _UZ_MARKET_REPORT,
                        _MD_CONTRACT_REGISTER, _TM_EXCHANGE_REGISTER, _UZ_TRADE_WORKBOOK)}
 
 def is_statistics_url(url):
@@ -787,8 +804,9 @@ def _trade_workbook_rows(content, source):
 
 
 def trade_workbook_facts(fetch, source, as_of, checkpoint):
-    """Count distinct contract references in two completed reporting dates."""
+    """Count distinct contracts from up to two fully observed reporting dates."""
     contract_labels = defaultdict(set)
+    contract_days = defaultdict(set)
     sessions = set()
     previous = as_of + timedelta(days=1)
     for page in range(1, 5):
@@ -823,16 +841,18 @@ def trade_workbook_facts(fetch, source, as_of, checkpoint):
                 label = next((name for name, pattern in _TRADE_WORKBOOK_GOODS.items()
                               if re.match(pattern, title)), '')
             contract_labels[identity].add(label)
+            contract_days[identity].add(day)
         if ended:
             break
     else:
-        raise FetchError('В пределах выгрузки нет полностью прочитанных дат торгов.')
+        # At a full final page only the oldest date may continue onto the next page.
+        sessions.discard(previous)
     if not sessions:
         raise FetchError('В реестре биржи нет недавних завершённых дат торгов.')
 
     counts = defaultdict(int)
-    for labels in contract_labels.values():
-        if len(labels) == 1 and (label := next(iter(labels))):
+    for identity, labels in contract_labels.items():
+        if contract_days[identity] & sessions and len(labels) == 1 and (label := next(iter(labels))):
             counts[label] += 1
     facts = {}
     for label, count in sorted(counts.items()):
@@ -846,7 +866,48 @@ def trade_workbook_facts(fetch, source, as_of, checkpoint):
     return facts
 
 
+def _annual_indicator_fact(source, excerpt):
+    parts = excerpt.split(' · ')
+    if len(parts) != 4 or parts[:2] != [source.title, source.country] or parts[-1] != source.unit:
+        return None
+    values = re.fullmatch(r'(20\d\d) = (\d{1,15}(?:[.,]\d{1,15})?), (20\d\d) = (\d{1,15}(?:[.,]\d{1,15})?)', parts[2])
+    if not values or int(values[3]) != int(values[1]) + 1:
+        return None
+    previous, current = (Decimal(values[i].replace(',', '.')) for i in (2, 4))
+    if previous <= 0:
+        return None
+    change = float((current / previous - 1) * 100)
+    return source.product, dict(metric=source.metric, value=change, unit='percent', country=source.country,
+                                period=values[3], measured=True, excerpt=excerpt, published_at='')
+
+
+def _annual_indicator_rows(content, source, as_of):
+    soup = BeautifulSoup(content, 'html.parser', from_encoding='utf-8')
+    title = soup.find('h1')
+    metadata = {term.get_text(strip=True): value.get_text(strip=True) for term in soup.find_all('dt')
+                if (value := term.find_next_sibling()) is not None and value.name == 'dd'}
+    if (title is None or title.get_text(strip=True) != source.title or metadata.get('Имя индикатора') != source.title
+            or metadata.get('Единица измерения') != source.unit
+            or metadata.get('Периодичность', '').casefold() not in ('ежегодный', 'годовой')):
+        raise FetchError('Изменились заголовок, единицы или периодичность официального показателя.')
+    for table in soup.find_all('table'):
+        rows = [[cell.get_text(strip=True) for cell in row.find_all(['td', 'th'])] for row in table.find_all('tr')]
+        periods = [str(as_of.year - 2), str(as_of.year - 1)]
+        if not rows or rows[0][:1] != ['Разрез'] or any(rows[0].count(year) != 1 for year in periods):
+            continue
+        totals = [row for row in rows[1:] if row[:1] == ['Республика ' + source.country]]
+        if len(totals) != 1 or len(totals[0]) != len(rows[0]):
+            continue
+        cells = ', '.join(f'{year} = {totals[0][rows[0].index(year)]}' for year in periods)
+        excerpt = ' · '.join((source.title, source.country, cells, source.unit))
+        if parsed := _annual_indicator_fact(source, excerpt):
+            return {source.product: [parsed[1]]}
+    raise FetchError('Нет сопоставимых общереспубликанских значений за два завершённых года.')
+
+
 def statistics_facts(content, source, as_of, *, checkpoint=lambda: None):
+    if isinstance(source, AnnualIndicator):
+        return _annual_indicator_rows(content, source, as_of)
     if isinstance(source, RetailTable):
         return retail_table_facts(content, source, as_of)
     if isinstance(source, PublishedSalesReport):
@@ -881,7 +942,9 @@ def validate_retail_excerpt(item):
     excerpt = item['excerpt']
     if source is None or excerpt not in (item.get('text') or '').splitlines():
         return ''
-    if isinstance(source, RetailIndexReport):
+    if isinstance(source, AnnualIndicator):
+        parsed = _annual_indicator_fact(source, excerpt)
+    elif isinstance(source, RetailIndexReport):
         parsed = _index_excerpt_fact(source, excerpt)
     elif isinstance(source, PublishedSalesReport):
         parsed = _published_excerpt_fact(source, excerpt)

@@ -21,6 +21,8 @@ def source_coverage(store, run_id, *, market=False):
 
 
 def coverage_message(coverage):
+    if 'evidence_publishers' in coverage:
+        return f" Источников подтверждения: {len(coverage['evidence_publishers'])}."
     if not coverage['sources_total']:
         return ''
     message = f" Данные получены из {coverage['sources_used']} источников."
@@ -29,11 +31,15 @@ def coverage_message(coverage):
     return message
 
 
-def market_summary(store, run_id, countries, status=None, *, count=None, reason=None, outcome=None):
+def market_summary(store, run_id, countries, status=None, *, count=None, reason=None, outcome=None, rows=None):
     run = store.one('SELECT * FROM job_runs WHERE id=?', (run_id,)) if run_id else None
     coverage = source_coverage(store, run_id, market=True)
+    if rows is None:
+        rows = market_ranking(store, countries, limit=10,
+                              scoped=store.get_setting('research.scoped_view', False))['rows']
+    coverage['evidence_publishers'] = sorted({publisher for row in rows for publisher in row.get('publishers', ())})
     if count is None:
-        count = len(market_ranking(store, countries, limit=10)['rows'])
+        count = len(rows)
     pending = rss_remaining = deferred = 0
     if run:
         queue = store.one("""SELECT
