@@ -218,3 +218,28 @@ def test_retention_ignores_absent_null_and_invalid_audit_references(tmp_path):
         assert {row['id'] for row in store.query('SELECT id FROM sources')} == {referenced, *latest}
     finally:
         store.close()
+
+
+def test_retention_preserves_resumable_runs_and_unreconciled_debits(tmp_path):
+    store = Store(tmp_path / 'service-retention.sqlite3')
+    old = '2020-01-15T12:00:00+00:00'
+    try:
+        for run, status in enumerate(('complete', 'interrupted', 'complete', 'complete'), 1):
+            store.execute(
+                'INSERT INTO job_runs(id,kind,status,created_at,updated_at) VALUES(?,?,?,?,?)',
+                (run, 'market', status, old, old))
+            store.set_setting(f'research.followups.v3.{run}', ['rss'])
+        store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(3,'search','{}','deferred')")
+        reconciled = dict(checked_at=1, key_usage_floor=2, reported_key_usage=2,
+                          plan_usage_floor=7, reported_plan_usage=7)
+        store.set_setting('search.tavily_debits.settled', reconciled)
+        store.set_setting('search.tavily_debits.pending', {**reconciled, 'plan_usage_floor': 8})
+        store.set_setting('search.tavily_debits.legacy', {'checked_at': 1})
+        store.retention()
+        assert store.get_setting('research.followups.v3.1') is None
+        assert all(store.get_setting(f'research.followups.v3.{run}') == ['rss'] for run in (2, 3, 4))
+        assert store.get_setting('search.tavily_debits.settled') is None
+        assert store.get_setting('search.tavily_debits.pending')['plan_usage_floor'] == 8
+        assert store.get_setting('search.tavily_debits.legacy') == {'checked_at': 1}
+    finally:
+        store.close()

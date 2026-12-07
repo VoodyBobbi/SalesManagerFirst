@@ -166,7 +166,7 @@ def test_company_summary_uses_saved_count_and_source_totals(window):
 
 def test_configured_sources_in_cooldown_reach_scheduler_and_exhausted_summary(window, monkeypatch, qtbot):
     monkeypatch.setattr(window.research, 'available_sources', lambda kind: [], raising=False)
-    monkeypatch.setattr(window.research, 'configured_sources', lambda kind: ['rss'], raising=False)
+    monkeypatch.setattr(window.research, 'configured_sources', lambda kind, **_: ['rss'], raising=False)
     monkeypatch.setattr(window.research, 'research_market', lambda *args: {
         'status': 'complete', 'message': 'Поиск завершён. Доступные источники исчерпаны. Найдено товаров: 0.'}, raising=False)
     window.start_market()

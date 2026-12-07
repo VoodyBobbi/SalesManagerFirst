@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from sales_manager.research.normalization import buyer_segments, documented_buyer_applications
 from sales_manager.research.providers import RSSProvider, SearchResult, buyer_query_relevant, buyer_query_terms
 from sales_manager.research.service import ResearchService
 from sales_manager.storage import Store
@@ -50,6 +51,23 @@ def test_search_region_is_context_and_short_product_names_match_whole_words():
                                     'Узбекистан выпустил новые автомобили', 'Узбекистан')
     assert not buyer_query_relevant('un Oʻzbekiston', 'Oʻzbekiston universiteti', 'Узбекистан')
     assert buyer_query_relevant('un Oʻzbekiston', 'Un yetkazib berish', 'Узбекистан')
+
+
+def test_unknown_product_keeps_sales_purchasing_production_and_commercial_use(service):
+    tasks = service._company_tasks('полиэфирная сетка', ['Россия'], {'exa': object()})
+    queries = [item['query'] for item in tasks if item.get('provider') == 'exa']
+    assert all(any(role in query for query in queries)
+               for role in ('магазин', 'дистрибьютор', 'закупка', 'переработчик', 'коммерческое применение'))
+
+
+def test_foreign_product_application_requires_an_affirmative_link_to_the_product():
+    product = 'peliculă antireflex'
+    text = 'Peliculă antireflex este utilizată pentru fabricarea afișajelor industriale.'
+    assert list(documented_buyer_applications(product, text))[0][0] == 'fabricarea afișajelor industriale'
+    assert buyer_segments(product, evidence=[text], technical_only=True) == ['fabricarea afișajelor industriale']
+    assert not list(documented_buyer_applications(product, text.replace('este', 'nu este')))
+    assert not buyer_segments(product, evidence=[text.replace('Peliculă antireflex', 'Sticlă optică')],
+                              technical_only=True)
 
 
 @pytest.fixture

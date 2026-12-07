@@ -55,7 +55,8 @@ def test_additional_language_queries_and_claims():
         (product, fact), = localized_claims(text, COUNTRY_NAMES)
         assert product == 'велосипед' and fact['country'] == recognized_countries([iso])[0]
         assert fact['value'] == 15 and fact['excerpt'] == text
-    assert not list(localized_claims('In Germany, sales of bicycle parts increased by 15 % in 2026.', COUNTRY_NAMES))
+    (product, _), = localized_claims('In Germany, sales of bicycle parts increased by 15 % in 2026.', COUNTRY_NAMES)
+    assert product == 'bicycle parts'
     assert not list(localized_claims('In Germany, sales of bicycles will increase by 15 % in 2026.', COUNTRY_NAMES))
 
 

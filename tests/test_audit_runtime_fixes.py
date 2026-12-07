@@ -149,7 +149,7 @@ def test_crash_recovery_uses_current_interrupted_state(tmp_path):
     try:
         run = recovered.one('SELECT * FROM job_runs WHERE id=?', (run_id,))
         assert run['status'] == 'interrupted' and run['reason'] == 'interrupted'
-        assert 'автоматически' in run['message']
+        assert 'по команде пользователя' in run['message']
         assert recovered.one('SELECT status FROM job_queue')['status'] == 'pending'
     finally:
         recovered.close()

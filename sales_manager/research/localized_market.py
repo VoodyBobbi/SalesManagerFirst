@@ -7,7 +7,7 @@ from urllib.parse import unquote, urlsplit
 
 from .geography import COUNTRY_NAMES
 from .market_numbers import NUMBER, parse_number
-from .normalization import market_product_kind
+from .normalization import market_product_kind, validate_product_name
 
 # Search hints are not observations. Keep exact singular/collective names in
 # language-specific groups, without guessing a product from a broad category.
@@ -159,6 +159,47 @@ def localized_product_kind(name, language):
         if all(word in _PRODUCT_QUALIFIERS or word in _ARTICLES for word in rest):
             best = (len(form), product)
     return best[1]
+
+
+_PRODUCT_TEXT = r"[^\W_]+(?:[ '-][^\W_]+){0,6}"
+_ENTITY_RISK = re.compile(
+    r'\b(?:and|or|not|never|expected|projections?|forecasts?|other|products?|goods|services?|shares?|'
+    r'stocks?|bonds?|loans?|people|customers?|assets?|property|exports?|shipments?|'
+    r'und|oder|nicht|kein\w*|prognose\w*|waren|produkte|dienstleistungen|aktien|export\w*|'
+    r'et|ou|pas|aucun\w*|prévu\w*|prévisions?|produits|services|actions|export\w*|'
+    r'no|ni|previst\w*|proyecci\w*|productos|servicios|acciones|'
+    r'non|prodotti|servizi|azioni|esport\w*|geen|producten|diensten|aandelen|uitvoer\w*|'
+    r'não|produtos|serviços|ações|exporta\w*|și|sau|nu|produse|servicii|acțiuni|'
+    r'и|или|товары|услуги|акции|экспорт\w*|ixrac\w*|eksport\w*|արտահան\w*|'
+    r'жана|же|және|немесе|ва|ё|və|yaxud|we|ýa|yoki|'
+    r'և|կամ)\b')
+_COORDINATION = {'es': {'y', 'u', 'o', 'e'}, 'it': {'e', 'o'}, 'nl': {'en', 'of'}, 'pt': {'e', 'ou'}}
+_FOREIGN_FORMS = frozenset(form for mapping in _PRODUCTS_BY_LANGUAGE.values() for form in mapping)
+
+
+def _reported_product_name(name, language):
+    """Keep the literal subject of a proven assertion when no category is known."""
+    if kind := localized_product_kind(name, language):
+        return kind
+    name = _key(name)
+    if language == 'en':
+        name = name.removeprefix('the ')
+        # A greedy subject can absorb an auxiliary or an adverb.
+        name = re.sub(r'(?:\s+(?:have|has|had|[a-z]+ly))+$', '', name)
+        if kind := localized_product_kind(name, language):
+            return kind
+    if name in _FOREIGN_FORMS:
+        return ''
+    if kind := market_product_kind(name):
+        return kind
+    if (language == 'ru' or not re.fullmatch(_PRODUCT_TEXT, name) or not any(c.isalpha() for c in name)
+            or len(name) < 3 or _ENTITY_RISK.search(name)
+            or _COORDINATION.get(language, set()).intersection(name.split())):
+        return ''
+    try:
+        return validate_product_name(name)
+    except ValueError:
+        return ''
 _COUNTRY = r'(?P<country>[^,;:.!?\d]{2,60}?)'
 _COUNTRY_ALIASES = r'(?P<country>' + '|'.join(
     re.escape(alias) for alias in sorted({_key(alias) for country, aliases in COUNTRY_NAMES.items()
@@ -201,7 +242,7 @@ _VOLUME_TEMPLATES = {
     'pt': r'em\s+<country>,\s*foram vendid[oa]s\s+<units>\s+(?:de\s+)?<product>\s+em\s+<year>',
 }
 _VOLUME_GERMAN_YEAR_FIRST = r'<year>\s+wurden\s+in\s+<country>\s+<units>\s+<product>\s+verkauft'
-_PRODUCT = r"(?P<product>[^\W_]+(?:[ '-][^\W_]+){0,6})"
+_PRODUCT = rf'(?P<product>{_PRODUCT_TEXT})'
 
 
 def _compile_slots(template, *, country=_COUNTRY):
@@ -700,27 +741,18 @@ def _claims(text):
             rejected['localized_unconfirmed_claim'] += 1
             continue
         language, metric, groups = slots
-        name = groups['product']
-        product = localized_product_kind(name, language)
-        # A greedy product group can absorb an auxiliary or an -ly adverb
-        # ("smartphones have unexpectedly grown"). Peel only grammatical
-        # trailing tokens and keep the longest name that maps to a known good.
-        while not product and len(name.split()) > 1:
-            words = name.split()
-            if words[-1] not in ('have', 'has') and not words[-1].endswith('ly'):
-                break
-            name = ' '.join(words[:-1])
-            product = localized_product_kind(name, language)
-        product = product or market_product_kind(name)
+        measurement = _measurement(groups, language, metric, candidate)
+        if measurement is None:
+            rejected['localized_value_invalid'] += 1
+            continue
+        product = _reported_product_name(groups['product'], language)
         if not product:
             rejected['localized_product_unproven'] += 1
-        elif measurement := _measurement(groups, language, metric, candidate):
-            value, unit = measurement
-            output.append((product, _key(groups['country']), groups.get('period') or groups['year'],
-                           value, metric, unit, excerpt,
-                           approximate_claim(candidate, groups.get('amount', ''))))
-        else:
-            rejected['localized_value_invalid'] += 1
+            continue
+        value, unit = measurement
+        output.append((product, _key(groups['country']), groups.get('period') or groups['year'],
+                       value, metric, unit, excerpt,
+                       approximate_claim(candidate, groups.get('amount', ''))))
     return tuple(output), tuple(rejected.items())
 
 

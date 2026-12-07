@@ -5,7 +5,7 @@ from collections import defaultdict
 
 from sales_manager.research.normalization import clean_text, company_identity
 
-from .contacts import company_emails, is_service_mailbox
+from .contacts import is_service_mailbox, ranked_contact_emails
 from .diagnostics import log_market
 
 
@@ -82,14 +82,24 @@ def visible_companies(store, product_id, include_rejected=False, include_history
                        (product_id, int(include_history), int(include_rejected),
                         scope, run_id, scope, scope, run_id, run_id))
     if ready_only:
-        def supported(row):
-            if row['fit_status'] != 'FIT' or not row['reason']:
-                return False
-            return any(store.one("SELECT 1 FROM sources WHERE id=? AND url<>'' AND text<>''", (sid,))
-                       for sid in _source_ids(row))
-        rows = [row for row in rows if supported(row)]
+        candidates = [(row, _source_ids(row)) for row in rows if row['fit_status'] == 'FIT' and row['reason']]
+        source_ids = {source_id for _, ids in candidates for source_id in ids}
+        if source_ids:
+            confirmed = {item['id'] for item in store.query(
+                "SELECT id FROM sources WHERE id IN (SELECT value FROM json_each(?)) AND url<>'' AND text<>''",
+                (json.dumps(list(source_ids)),))}
+            rows = [row for row, ids in candidates if ids & confirmed]
+        else:
+            rows = []
+    emails = defaultdict(list)
+    if rows:
+        company_ids = json.dumps([row['id'] for row in rows])
+        for contact in store.query(
+                "SELECT company_id,value FROM company_contacts "
+                "WHERE company_id IN (SELECT value FROM json_each(?)) AND kind='email'", (company_ids,)):
+            emails[contact['company_id']].append(contact['value'])
     for row in rows:
-        contacts = company_emails(store, row['id'])
+        contacts = ranked_contact_emails(emails[row['id']])
         row['sendable_email'] = next((item['email'] for item in contacts if not is_service_mailbox(item['email'])), '')
         row['email'] = row['sendable_email'] or (contacts[0]['email'] if contacts else '')
     if duplicates := _duplicate_map_cards(rows):

@@ -1,11 +1,14 @@
 """A late model response must not replace a draft changed by another UI action."""
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 import pytest
 
 from sales_manager.ai import AIService
+from sales_manager.ai.service import PossiblyChargedError, ReviewAwaitingReconciliation
 from sales_manager.storage import Store, now
 
 
@@ -148,3 +151,48 @@ def test_regeneration_after_definitive_refusal_preserves_attempt_and_mail_snapsh
     assert regenerated['body'] == 'Предлагаем обсудить смартфоны для вашего ассортимента.'
     assert ai.store.query('SELECT * FROM outbound_attempts') == attempts
     assert ai.store.query('SELECT * FROM mail_messages') == messages
+
+
+def test_cancel_after_transmission_keeps_uncertain_usage_and_blocks_duplicate_offer(offer_case):
+    original, pid, cid, offer_id, response = offer_case
+    store = original.store
+    before = store.one('SELECT * FROM offers WHERE id=?', (offer_id,))
+    cancel, started, release = threading.Event(), threading.Event(), threading.Event()
+    attempts = []
+
+    class Secrets:
+        def get(self, key, default=''):
+            return 'test-credential' if key == 'gigachat_key' else default
+
+    def request(http_request):
+        if http_request.url.path.endswith('/oauth'):
+            return httpx.Response(200, json={'access_token': 'test-token', 'expires_at': int(time.time()) + 600})
+        attempts.append(http_request.url.path)
+        started.set()
+        assert release.wait(5)
+        return httpx.Response(200, json={**response, 'usage': {'prompt_tokens': 10, 'completion_tokens': 5}})
+
+    with httpx.Client(transport=httpx.MockTransport(request)) as client:
+        ai = AIService(store, Secrets(), client)
+
+        def generate():
+            try:
+                return ai.generate_offer(pid, cid, force=True, cancel=cancel)
+            finally:
+                store.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(generate)
+            try:
+                assert started.wait(3)
+                cancel.set()
+                with pytest.raises(PossiblyChargedError):
+                    result.result(timeout=3)
+                assert store.get_setting('ai.unconfirmed_tokens') > 0
+                assert store.get_setting('ai.uncertain_requests') == 1
+                assert store.one('SELECT * FROM offers WHERE id=?', (offer_id,)) == before
+                with pytest.raises(ReviewAwaitingReconciliation):
+                    ai.generate_offer(pid, cid, force=True)
+                assert len(attempts) == 1
+            finally:
+                release.set()

@@ -77,7 +77,7 @@ class Store:
         self._local = threading.local()
         self._retention_lock = threading.Lock()
         migrate(self.db)
-        self.execute("UPDATE job_runs SET status='interrupted',reason='interrupted',message='Поиск прерван закрытием приложения. Прогресс сохранён; исследование восстановится автоматически.' WHERE status='running'")
+        self.execute("UPDATE job_runs SET status='interrupted',reason='interrupted',message='Поиск прерван закрытием приложения. Прогресс сохранён. Продолжение доступно по команде пользователя.' WHERE status='running'")
         self.execute("UPDATE job_queue SET status='pending' WHERE status='running'")
         self.execute("UPDATE outbound_attempts SET status='uncertain' WHERE status='sending'")
         if not defer_legacy_review:
@@ -276,6 +276,34 @@ class Store:
                 if db.execute("SELECT 1 FROM job_runs WHERE status='running' LIMIT 1").fetchone():
                     return
                 db.execute('DELETE FROM cache WHERE expires_at<?', (timestamp.timestamp(),))
+                # Only terminal, superseded runs can lose their planning markers.
+                # A deferred or interrupted run may still be explicitly resumed.
+                db.execute("""
+                    DELETE FROM settings WHERE key IN (
+                        SELECT marker.key FROM settings marker JOIN job_runs run ON marker.key IN (
+                            'research.followups.v2.' || run.id, 'research.followups.v3.' || run.id)
+                        WHERE run.status='complete' AND run.updated_at<?
+                        AND NOT EXISTS (SELECT 1 FROM job_queue q WHERE q.run_id=run.id
+                                        AND q.status IN ('pending','running','deferred','reserve'))
+                        AND EXISTS (SELECT 1 FROM job_runs newer WHERE newer.id>run.id AND newer.kind=run.kind
+                                    AND newer.product_id IS run.product_id AND newer.countries=run.countries)
+                    )
+                """, (cutoff,))
+                # The keyed archives exist to carry usage floors between keys.
+                # Never remove an archive with a debit still to be reconciled.
+                db.execute("""
+                    DELETE FROM settings WHERE key GLOB 'search.tavily_debits.*' AND json_valid(value)
+                    AND CASE WHEN json_valid(value) THEN
+                        json_type(value,'$.checked_at') IN ('real','integer')
+                        AND json_extract(value,'$.checked_at')<?
+                        AND json_type(value,'$.key_usage_floor') IN ('real','integer')
+                        AND json_type(value,'$.reported_key_usage') IN ('real','integer')
+                        AND json_type(value,'$.plan_usage_floor') IN ('real','integer')
+                        AND json_type(value,'$.reported_plan_usage') IN ('real','integer')
+                        AND json_extract(value,'$.key_usage_floor')=json_extract(value,'$.reported_key_usage')
+                        AND json_extract(value,'$.plan_usage_floor')=json_extract(value,'$.reported_plan_usage')
+                    END
+                """, ((timestamp - timedelta(days=90)).timestamp(),))
                 # A damaged source list may hide a reference. Leave source versions
                 # intact while still maintaining caches, diagnostics and accounting.
                 if not db.execute("""

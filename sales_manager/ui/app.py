@@ -127,7 +127,7 @@ class Window(QMainWindow):
         super().__init__()
         configure_application(QApplication.instance())
         self.store = store or Store(defer_legacy_review=True)
-        self.secrets = secrets or Secrets()
+        self.secrets = secrets or Secrets(defer_restriction=True)
         self.research = ResearchService(self.store, self.secrets)
         self.ai = AIService(self.store, self.secrets)
         self.research.ai = self.ai
@@ -135,6 +135,7 @@ class Window(QMainWindow):
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(4)
         self.workers = set()
+        self._worker_cancels = {}
         self.research_cancel = None
         self.research_kind = None
         self.market_rows = []
@@ -145,6 +146,11 @@ class Window(QMainWindow):
         self._queued_research = None
         self._market_loaded_countries = None
         self._market_loading = False
+        self._market_progress_message = ''
+        self.market_update_timer = QTimer(self)
+        self.market_update_timer.setSingleShot(True)
+        self.market_update_timer.setInterval(1500)
+        self.market_update_timer.timeout.connect(self.refresh_market)
         self.mail_busy = False
         self.mail_review_pending = False
         self.mail_cancel = threading.Event()
@@ -154,11 +160,16 @@ class Window(QMainWindow):
         self._ai_probe = None
         self._ai_edit_generation = 0
         self._ai_reconciling = False
+        self._credential_loading = True
+        self._credential_saving = False
+        self._startup_sources_waiting = False
         self._scope_generation = 0
         self._closing = False
         self._close_started = None
         self.product_id = None
         self.company_rows = []
+        self._company_table_rows = []
+        self._company_search_values = []
         saved_countries = self.store.get_setting('research.countries', DEFAULT_COUNTRIES)
         if not isinstance(saved_countries, (list, tuple)):
             saved_countries = ()
@@ -229,6 +240,7 @@ class Window(QMainWindow):
         self.recovery_timer.setSingleShot(True)
         self.recovery_timer.timeout.connect(self.recover_research)
         self.schedule_recovery(minimum_delay=400)
+        self.load_credentials()
 
     def submit(self, function, success=None, owner=None, failed=None, finished=None, busy_message=None, silent=False,
                cancel=None, *, context=None, run_id=None, company_id=None, progress_callback=None,
@@ -238,12 +250,15 @@ class Window(QMainWindow):
         worker = Worker(function, cleanup=self.store.close, context=context or busy_message or 'Фоновая операция',
                         run_id=run_id, company_id=company_id)
         self.workers.add(worker)
+        if cancel:
+            self._worker_cancels[worker] = cancel
         owner = owner or self
         discarded = False
         def cancel_visible():
             nonlocal discarded
             discarded = True
             release_busy()
+            self._sync_research_overlay()
             cancel()
         if busy_message:
             self._foreground_worker = worker
@@ -284,10 +299,11 @@ class Window(QMainWindow):
         def cleanup():
             release_busy()
             self.workers.discard(worker)
+            self._worker_cancels.pop(worker, None)
             if not isValid(self):
                 return
             try:
-                if finished and not discarded:
+                if finished:
                     finished()
                 if busy_message and not self._closing:
                     self._sync_research_overlay()
@@ -303,6 +319,7 @@ class Window(QMainWindow):
         except RuntimeError as exc:
             release_busy()
             self.workers.discard(worker)
+            self._worker_cancels.pop(worker, None)
             error_id = log_exception(worker.context, exc, run_id=run_id, company_id=company_id)
             if not silent:
                 self.guide(humanize_error(exc, error_id), tone='error')
@@ -431,6 +448,8 @@ class Window(QMainWindow):
 
     def _clear_market_view(self):
         self._market_request += 1
+        self.market_update_timer.stop()
+        self._market_progress_message = ''
         self._market_loaded_countries = None
         self.market_rows = []
         self.market_table.clearSelection()
@@ -633,7 +652,11 @@ class Window(QMainWindow):
         layout.addLayout(row)
         row = QHBoxLayout()
         self.company_search = field('Поиск по компаниям')
-        self.company_search.textChanged.connect(self.refresh_companies)
+        self.company_search_timer = QTimer(self)
+        self.company_search_timer.setSingleShot(True)
+        self.company_search_timer.setInterval(120)
+        self.company_search_timer.timeout.connect(self.filter_company_rows)
+        self.company_search.textChanged.connect(lambda _: self.company_search_timer.start())
         self.company_filter = QComboBox()
         self.company_filter.addItems(['Все', 'Подходят', 'Нужна проверка', 'Без УТП', 'Отправлено', 'Ответили', 'Не подходят'])
         self.company_filter.currentIndexChanged.connect(self.refresh_companies)
@@ -696,7 +719,7 @@ class Window(QMainWindow):
             self.update_resume_labels()
 
     def refresh_companies(self, *_):
-        if not hasattr(self, 'company_table'):
+        if self._closing or not hasattr(self, 'company_table'):
             return
         mode = self.company_filter.currentText()
         scope = self.countries if self._scoped_view else None
@@ -705,17 +728,25 @@ class Window(QMainWindow):
                                  countries=scope) if self.product_id else []
         if mode == 'Не подходят':
             rows = [row for row in rows if row['fit_status'] == 'NOT_FIT']
-        search = self.company_search.text().strip().casefold()
-        mode = self.company_filter.currentText()
-        self.company_rows = [row for row in rows if (not search or search in ' '.join(str(row[k] or '') for k in ('name', 'email', 'phone')).casefold()) and (mode != 'Подходят' or row['fit_status'] == 'FIT') and (mode != 'Нужна проверка' or row['fit_status'] == 'INSUFFICIENT_EVIDENCE') and (mode != 'Без УТП' or not row['offer_id']) and (mode != 'Отправлено' or row['sent']) and (mode != 'Ответили' or row['replied'])]
+        predicates = {'Подходят': lambda row: row['fit_status'] == 'FIT',
+                      'Нужна проверка': lambda row: row['fit_status'] == 'INSUFFICIENT_EVIDENCE',
+                      'Без УТП': lambda row: not row['offer_id'],
+                      'Отправлено': lambda row: row['sent'], 'Ответили': lambda row: row['replied']}
+        if predicate := predicates.get(mode):
+            rows = [row for row in rows if predicate(row)]
+        self._company_table_rows = rows
+        self._company_search_values = [
+            ' '.join(str(row[key] or '') for key in ('name', 'email', 'phone')).casefold()
+            for row in rows]
+        mail_connected = bool(rows and (self.store.one('SELECT connected FROM mail_accounts WHERE id=1') or {}).get('connected'))
         for index in range(self.company_table.rowCount()):
             for column in (0, 2, 3, 5):
                 previous = self.company_table.cellWidget(index, column)
                 if previous is not None:
                     previous.hide()
                     self.company_table.removeCellWidget(index, column)
-        self.company_table.setRowCount(len(self.company_rows))
-        for index, row in enumerate(self.company_rows):
+        self.company_table.setRowCount(len(rows))
+        for index, row in enumerate(rows):
             company = CompanyLink(row['name'])
             company.clicked.connect(lambda checked=False, url=row['url']: open_site(url))
             company.setObjectName('tableLink')
@@ -753,8 +784,7 @@ class Window(QMainWindow):
                 offer = button('Отправить УТП', lambda checked=False, company_id=row['id']: self.preview_offer(company_id))
                 offer.setObjectName('cellAction')
                 offer.setToolTip('Подготовить и посмотреть письмо перед отправкой')
-                account = self.store.one('SELECT connected FROM mail_accounts WHERE id=1') or {}
-                if not account.get('connected'):
+                if not mail_connected:
                     offer.setEnabled(False)
                     offer.setToolTip('Сначала подключите почту в настройках.')
                 cell_control(self.company_table, index, 3, offer)
@@ -781,19 +811,39 @@ class Window(QMainWindow):
             history.setToolTip('История переписки')
             cell_control(self.company_table, index, 5, history)
             self.company_table.setRowHeight(index, max(50, self.fontMetrics().height() + 28))
-        self.company_empty.setVisible(not self.company_rows and self.company_research_notice.isHidden())
+        self.filter_company_rows()
         self.company_empty.setText('Нажмите «Найти компании».' if self.product_id else 'Выберите товар в «Рынке» или введите свой выше.')
+
+    def filter_company_rows(self):
+        self.company_search_timer.stop()
+        search = self.company_search.text().strip().casefold()
+        self.company_rows = []
+        updates = self.company_table.updatesEnabled()
+        self.company_table.setUpdatesEnabled(False)
+        try:
+            for index, (row, value) in enumerate(zip(self._company_table_rows, self._company_search_values)):
+                hide = search not in value
+                if hide != self.company_table.isRowHidden(index):
+                    self.company_table.setRowHidden(index, hide)
+                if not hide:
+                    self.company_rows.append(row)
+        finally:
+            self.company_table.setUpdatesEnabled(updates)
+        self.company_empty.setVisible(not self.company_rows and self.company_research_notice.isHidden())
 
     def copy_phone(self, value):
         QApplication.clipboard().setText(value)
         self.statusBar().showMessage('Телефон скопирован.', 3000)
 
     def company_details(self, row, column):
-        if 0 <= row < len(self.company_rows):
-            CompanyDialog(self.store, self.product_id, self.company_rows[row]['id'], self).exec()
+        if 0 <= row < len(self._company_table_rows) and not self.company_table.isRowHidden(row):
+            CompanyDialog(self.store, self.product_id, self._company_table_rows[row]['id'], self).exec()
             self.refresh_companies()
 
     def preview_offer(self, company_id):
+        if self._credential_loading:
+            self.guide('Загружаем настройки Windows. Откройте предложение после загрузки.')
+            return
         OfferDialog(self, company_id).exec()
         self.refresh_companies()
 
@@ -867,11 +917,16 @@ class Window(QMainWindow):
         market_resume = kind == 'market' and bool(self.store.one(
             "SELECT id FROM job_runs WHERE kind='market' AND product_id IS NULL AND countries=? AND status IN ('paused','failed','running','interrupted','complete_partial') LIMIT 1",
             (json.dumps(self.countries, ensure_ascii=False),)))
-        sources = (self.research.configured_sources(kind) if hasattr(self.research, 'configured_sources') else
-                   self.research.available_sources(kind) if hasattr(self.research, 'available_sources') else None)
-        if not manual_url and not manual_resume and not run_id and not market_resume and sources == []:
+        keys = {name: self._saved_credential_fields[name + '_key'] for name in self.source_keys}
+        sources = None
+        if not (manual_url or manual_resume or run_id or market_resume or self._credential_loading):
+            if hasattr(self.research, 'configured_sources'):
+                sources = self.research.configured_sources(kind, keys=keys)
+            elif hasattr(self.research, 'available_sources'):
+                sources = self.research.available_sources(kind)
+        if sources == []:
             diagnostic = getattr(self.research, 'no_sources_error', None)
-            message = (str(diagnostic(kind)) if diagnostic else
+            message = (str(diagnostic(kind, keys=keys)) if diagnostic else
                        'Нет доступных источников поиска. Проверьте подключения в настройках.')
             self.guide(message, settings=True)
             return
@@ -937,6 +992,19 @@ class Window(QMainWindow):
             remember_run(result)
             if current_scope():
                 self.research_done(result)
+        def progress(message):
+            prefix = 'market-progress:'
+            if (kind != 'market' or not current_scope() or token.is_set()
+                    or not message.startswith(prefix)):
+                return
+            update = json.loads(message[len(prefix):])
+            if token.run_id is not None:
+                self._market_run_id = token.run_id
+            self._market_progress_message = update['message']
+            self.market_research_notice.setText(self._market_progress_message)
+            self.market_research_notice.show()
+            if update['refresh'] and not self.market_update_timer.isActive():
+                self.market_update_timer.start()
         def failed(message):
             remember_run()
             if recovery and run_id is not None:
@@ -956,7 +1024,8 @@ class Window(QMainWindow):
         worker = self.submit(execute, succeeded,
                              finished=lambda: self.research_finished(refresh=current_scope()), failed=failed,
                              context='Исследование', busy_message=None if background else 'Идёт поиск…',
-                             cancel=None if background else self.cancel_research, run_id=run_id, priority=1)
+                             cancel=None if background else self.cancel_research, run_id=run_id, priority=1,
+                             progress_callback=progress)
         if worker is None:
             self.research_finished()
         else:
@@ -979,7 +1048,8 @@ class Window(QMainWindow):
                                     cancel=self.cancel_research)
             self.busy_overlay.cancel_button.setEnabled(not stopping)
             notice = self.company_research_notice if tab else self.market_research_notice
-            notice.setText('Остановка…' if stopping else 'Идёт поиск…')
+            notice.setText('Остановка…' if stopping else
+                           (self._market_progress_message if kind == 'market' else '') or 'Идёт поиск…')
             notice.show()
             (self.company_empty if tab else self.onboarding).hide()
             if not tab and not self.market_rows:
@@ -1033,10 +1103,13 @@ class Window(QMainWindow):
     def research_done(self, result):
         if isinstance(result, dict):
             if self.research_kind == 'market':
+                self.market_update_timer.stop()
+                self._market_progress_message = ''
                 self._market_run_id = result.get('run_id', self._market_run_id)
                 self.clear_guide()
                 message = result.get('message')
                 if (ranking := result.get('ranking')) is not None:
+                    self._market_request += 1
                     self._market_loaded_countries = tuple(self.countries)
                     self._show_market(ranking)
                 elif result.get('run_id'):
@@ -1062,6 +1135,9 @@ class Window(QMainWindow):
             self.company_research_notice.show()
 
     def research_finished(self, *, refresh=True):
+        if self.research_kind == 'market':
+            self.market_update_timer.stop()
+            self._market_progress_message = ''
         self.research_cancel = None
         self._active_research_scope = None
         self._background_research = False
@@ -1123,7 +1199,7 @@ class Window(QMainWindow):
             scope = kind, tuple(self.countries), product_id
             if self.research_cancel is not None and scope == self._active_research_scope:
                 text = ('Остановка…' if self.research_cancel.is_set() else
-                        'Идёт исследование рынка…' if kind == 'market' else
+                        (self._market_progress_message or 'Идёт исследование рынка…') if kind == 'market' else
                         'Поиск идёт. Ищем компании, которым может подойти товар.')
             elif kind == 'market' and self._market_run_id is not None:
                 text = market_summary(self.store, self._market_run_id, self.countries, rows=self.market_rows)['message']
@@ -1174,7 +1250,7 @@ class Window(QMainWindow):
             return False
         return run['reason'] != 'ai_pending' or (
             self.store.get_setting('ai.auto_assess', True)
-            and getattr(self.ai, 'research_completions_allowed', lambda: False)())
+            and self._ai_research_allowed())
 
     def _recovery_run(self):
         if not self._session_research_runs:
@@ -1263,6 +1339,7 @@ class Window(QMainWindow):
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         self._saved_credential_fields = {}
+        self._credential_fields = {}
 
         ai_group = QGroupBox('GigaChat')
         ai_group.setObjectName('aiCard')
@@ -1314,6 +1391,7 @@ class Window(QMainWindow):
         self.mail_status.setObjectName('muted')
         self.mail_status.setTextFormat(Qt.TextFormat.PlainText)
         self._mail_form_dirty = False
+        self._mail_connect_token = None
         saved_email = account.get('email', '')
         try:
             values = gmail_account_values(saved_email)
@@ -1393,10 +1471,10 @@ class Window(QMainWindow):
         layout.addWidget(scroll, 1)
         footer = QHBoxLayout()
         footer_note = label('Ключи защищены хранилищем Windows.')
-        if getattr(self.secrets, 'warnings', []):
-            warning = label('\n'.join(self.secrets.warnings))
-            warning.setObjectName('warningNotice')
-            layout.addWidget(warning)
+        self.credential_warning = label('')
+        self.credential_warning.setObjectName('warningNotice')
+        self.credential_warning.hide()
+        layout.addWidget(self.credential_warning)
         footer_note.setWordWrap(False)
         footer.addWidget(footer_note)
         footer.addStretch()
@@ -1417,9 +1495,54 @@ class Window(QMainWindow):
         self.ai_scope.currentTextChanged.connect(self._ai_connection_edited)
 
     def _load_credential_field(self, key, widget):
-        value = self.secrets.get(key)
-        widget.setText(value)
-        self._mark_credential_saved(key, widget, value)
+        self._credential_fields[key] = widget
+        self._saved_credential_fields[key] = ''
+        widget.setReadOnly(True)
+
+    def load_credentials(self):
+        keys = tuple(self._credential_fields)
+
+        def read(emit):
+            initialize = getattr(self.secrets, 'initialize', None)
+            if initialize is not None:
+                initialize()
+            return {key: self.secrets.get(key) for key in keys}
+
+        def loaded(values):
+            for key, value in values.items():
+                widget = self._credential_fields[key]
+                if not widget.text():
+                    with QSignalBlocker(widget):
+                        widget.setText(value)
+                self._mark_credential_saved(key, widget, value)
+
+        def finished():
+            self._credential_loading = False
+            if self._closing:
+                return
+            for widget in self._credential_fields.values():
+                widget.setReadOnly(False)
+            self.save_settings_button.setEnabled(True)
+            self.mail_test.setEnabled(True)
+            self.credential_warning.setText('\n'.join(getattr(self.secrets, 'warnings', [])))
+            self.credential_warning.setVisible(bool(self.credential_warning.text()))
+            self._show_mail_connection(self.store.one('SELECT connected FROM mail_accounts WHERE id=1') or {})
+            self.update_ai_status()
+            self.update_search_usage()
+            if self._startup_sources_waiting:
+                self.check_startup_sources()
+
+        self.save_settings_button.setEnabled(False)
+        self.mail_test.setEnabled(False)
+        if self.submit(read, loaded, finished=finished, context='Чтение защищённых настроек') is None:
+            finished()
+
+    def has_saved_credential(self, key):
+        return bool(self._saved_credential_fields.get(key))
+
+    def _ai_research_allowed(self):
+        allowed = getattr(self.ai, 'research_completions_allowed', None)
+        return bool(allowed and allowed(key=self._saved_credential_fields['gigachat_key']))
 
     def _mark_credential_saved(self, key, widget, value):
         self._saved_credential_fields[key] = value
@@ -1435,6 +1558,10 @@ class Window(QMainWindow):
     def check_startup_sources(self):
         if self._closing:
             return
+        if self._credential_loading:
+            self._startup_sources_waiting = True
+            return
+        self._startup_sources_waiting = False
         # Research and manual checks verify search without spending an
         # authenticated credit or anonymous search allowance at startup.
         names = iter(name for name in self.source_checks if name not in KEYED_SOURCES)
@@ -1463,6 +1590,12 @@ class Window(QMainWindow):
 
 
     def save_settings(self, *_):
+        if self._closing or self._credential_loading or self._credential_saving:
+            return False
+
+        def failed(message):
+            QMessageBox.information(self, 'Настройки', message)
+
         try:
             if self.ai_scope.currentText() not in ('GIGACHAT_API_PERS', 'GIGACHAT_API_B2B', 'GIGACHAT_API_CORP'):
                 raise ValueError('Выберите корректный доступ GigaChat.')
@@ -1478,22 +1611,44 @@ class Window(QMainWindow):
             connection = self._ai_connection_settings(self.giga_key.text().strip())
             ai_changed = 'ai.connection_generation' in connection
             settings.update(connection)
-            apply_settings(self.store, self.secrets, settings, credentials)
-            for key, value in credentials.items():
-                self._mark_credential_saved(key, fields[key], value)
-            if ai_changed:
-                self._recovery_attempted.clear()
-            self.schedule_recovery()
-            if ai_changed:
-                self.update_ai_status()
-            self.update_ai_budget()
-            self.statusBar().showMessage('Настройки сохранены.', 5000)
-            self.update_search_usage()
-            return True
+            def saved(_result):
+                for key, value in credentials.items():
+                    self._mark_credential_saved(key, fields[key], value)
+                if ai_changed:
+                    self._recovery_attempted.clear()
+                    self.update_ai_status()
+                self.schedule_recovery()
+                self.update_ai_budget()
+                self.statusBar().showMessage('Настройки сохранены.', 5000)
+                self.update_search_usage()
+
+            return self._apply_protected_settings(settings, credentials, saved, failed, 'Сохранение настроек')
         except Exception as exc:
             error_id = log_exception('Сохранение настроек', exc)
-            QMessageBox.information(self, 'Настройки', humanize_error(exc, error_id))
+            failed(humanize_error(exc, error_id))
             return False
+
+    def _apply_protected_settings(self, settings, credentials, saved, failed, context):
+        if not credentials:
+            apply_settings(self.store, self.secrets, settings, credentials)
+            saved(None)
+            return True
+        self._credential_saving = True
+        self.save_settings_button.setEnabled(False)
+        self.ai_test.setEnabled(False)
+
+        def finished():
+            self._credential_saving = False
+            if not self._closing:
+                self.save_settings_button.setEnabled(True)
+                self.update_ai_status(refresh_models=False)
+                self.update_search_usage()
+
+        if self.submit(lambda emit: apply_settings(self.store, self.secrets, settings, credentials),
+                       saved, failed=failed, finished=finished, context=context) is None:
+            finished()
+            return False
+        return True
 
     def reconcile_ai_usage(self):
         if self._closing or self._ai_reconciling:
@@ -1549,7 +1704,7 @@ class Window(QMainWindow):
             action = 'Сервис недоступен' if error else 'Нажмите «Проверить»'
         checking = self._ai_probe is not None and not self._ai_probe.is_set()
         self._show_probe_status(self.ai_status, checking, working, action)
-        self.ai_test.setEnabled(self._ai_probe is None)
+        self.ai_test.setEnabled(self._ai_probe is None and not self._credential_loading and not self._credential_saving)
         self.update_ai_budget()
 
     def update_ai_budget(self):
@@ -1613,29 +1768,38 @@ class Window(QMainWindow):
                 action = self._source_action(name, state, keys.get(name))
             self._show_probe_status(widget, checking, working, action)
             widget.setToolTip(state.get('access_note') or state.get('message') or '')
-            self.source_checks[name].setEnabled(not checking)
+            self.source_checks[name].setEnabled(not checking and (name not in self.source_keys or not self._credential_loading))
         mode = (self.research.search_mode(keys=keys) if bulk_status else self.research.search_mode()) if hasattr(self.research, 'search_mode') else 'Режим поиска: базовый — без API-ключей'
         self.search_mode_label.setText(mode)
 
     def test_ai(self):
-        if self._closing or self._ai_probe is not None:
+        if self._closing or self._credential_loading or self._credential_saving or self._ai_probe is not None:
             return
         key = self.giga_key.text().strip()
+        edited_at = self._ai_edit_generation
+
+        def saved(_result):
+            self._mark_credential_saved('gigachat_key', self.giga_key, key)
+            if edited_at != self._ai_edit_generation:
+                return
+            if key:
+                self._check_ai_connection(interactive=True)
+            else:
+                self.update_ai_status()
+                self.giga_key.setFocus()
+
+        def failed(_message):
+            self._show_probe_status(self.ai_status, False, False, 'Проверьте доступ к настройкам Windows')
+
         try:
             settings = self._ai_connection_settings(key)
             settings.update({'ai.model': self.ai_model.currentText(), 'ai.token_limit': self.ai_limit.value()})
             changed = key != self._saved_credential_fields['gigachat_key']
-            apply_settings(self.store, self.secrets, settings, {'gigachat_key': key} if changed else {})
-            self._mark_credential_saved('gigachat_key', self.giga_key, key)
+            self._apply_protected_settings(settings, {'gigachat_key': key} if changed else {},
+                                           saved, failed, 'Настройки GigaChat')
         except Exception as exc:
             log_exception('Настройки GigaChat', exc)
-            self._show_probe_status(self.ai_status, False, False, 'Проверьте доступ к настройкам Windows')
-            return
-        if not key:
-            self.update_ai_status()
-            self.giga_key.setFocus()
-            return
-        self._check_ai_connection(interactive=True)
+            failed('')
 
     def _ai_connection_edited(self, *_):
         self._ai_edit_generation += 1
@@ -1679,7 +1843,7 @@ class Window(QMainWindow):
             scope = self.ai_scope.currentText()
             # Keep explicit authorization for future token spending on paid scopes.
             if (interactive and scope != 'GIGACHAT_API_PERS'
-                    and not getattr(self.ai, 'research_completions_allowed', lambda: False)()
+                    and not self._ai_research_allowed()
                     and confirm(self, 'Разрешить GigaChat в исследованиях?',
                                 'При исследовании GigaChat может расходовать токены по вашему тарифу. '
                                 f'Разрешить использование в пределах лимита {self.ai_limit.value():,} токенов?')):
@@ -1704,21 +1868,31 @@ class Window(QMainWindow):
         if self._closing or name not in self.source_checks or name in self._source_probes:
             return
         key_widget = self.source_keys.get(name)
+        if key_widget is not None and (self._credential_loading or self._credential_saving):
+            return
         key = key_widget.text().strip() if key_widget is not None else ''
         key_name = name + '_key'
-        if key_widget is not None and key != self._saved_credential_fields[key_name]:
-            try:
-                apply_settings(self.store, self.secrets, {}, {key_name: key})
+        generation = self._source_key_generations.get(name)
+
+        def saved(_result=None):
+            if key_widget is not None:
                 self._mark_credential_saved(key_name, key_widget, key)
-            except Exception as exc:
-                log_exception('Настройки источника', exc)
-                self._show_probe_status(self.source_status[name], False, False, 'Проверьте доступ к настройкам Windows')
+            if self._source_key_generations.get(name) != generation:
                 return
-        if name == 'tavily' and not key:
-            self.update_search_usage()
-            key_widget.setFocus()
-            return
-        self._start_source_probe(name, key)
+            if name == 'tavily' and not key:
+                self.update_search_usage()
+                key_widget.setFocus()
+            else:
+                self._start_source_probe(name, key)
+
+        def failed(_message):
+            self._source_probe_errors.add(name)
+            self._show_probe_status(self.source_status[name], False, False, 'Проверьте доступ к настройкам Windows')
+
+        if key_widget is not None and key != self._saved_credential_fields[key_name]:
+            self._apply_protected_settings({}, {key_name: key}, saved, failed, 'Настройки источника')
+        else:
+            saved()
 
     def _start_source_probe(self, name, key, startup_finished=None):
         if self._closing or name in self._source_probes:
@@ -1762,7 +1936,7 @@ class Window(QMainWindow):
         return True
 
     def test_mail(self):
-        if self._closing or self.mail_busy:
+        if self._closing or self._credential_loading or self.mail_busy:
             return
         try:
             values = gmail_account_values(self.mail_email.text())
@@ -1772,6 +1946,7 @@ class Window(QMainWindow):
             return
         email_input, password_input = self.mail_email.text(), self.mail_password.text()
         self.mail_cancel = token = threading.Event()
+        self._mail_connect_token = token
         self.mail_busy = True
         self.mail_test.setEnabled(False)
         self.mail_disconnect.setEnabled(False)
@@ -1779,16 +1954,22 @@ class Window(QMainWindow):
         self.mail_password.setReadOnly(True)
         self._show_probe_status(self.mail_status, True, False, '')
 
-        def connected(sent_folder):
+        def verify_and_save(emit):
+            folder = self.mail.verify_connection(values, password, token)
+            if token.is_set():
+                return False
+            try:
+                apply_settings(self.store, self.secrets, {}, {}, values, password, sent_folder=folder)
+            except Exception:
+                raise RuntimeError(
+                    'Не удалось сохранить подключение. Проверьте защищённое хранилище Windows.') from None
+            return True
+
+        def connected(saved):
             if (self.mail_email.text(), self.mail_password.text()) != (email_input, password_input):
                 self._mail_form_edited()
                 return
-            try:
-                apply_settings(self.store, self.secrets, {}, {}, values, password, sent_folder=sent_folder)
-            except Exception as exc:
-                log_exception('Сохранение подключения Gmail', exc)
-                self._show_probe_status(self.mail_status, False, False,
-                                        'Не удалось сохранить подключение. Проверьте защищённое хранилище Windows.')
+            if not saved:
                 return
             self.mail_password.setText(password)
             self._mark_credential_saved('mail_password', self.mail_password, password)
@@ -1802,7 +1983,7 @@ class Window(QMainWindow):
                 return
             self._show_probe_status(self.mail_status, False, False, message or 'Проверка подключения не запустилась.')
 
-        if self.submit(lambda emit: self.mail.verify_connection(values, password, token), connected,
+        if self.submit(verify_and_save, connected,
                        failed=failed, finished=self.mail_finished, context='Подключение Gmail',
                        silent=True, priority=1) is None:
             failed('')
@@ -1819,6 +2000,8 @@ class Window(QMainWindow):
         self._mail_form_edited()
 
     def _mail_form_edited(self, *_):
+        if self._mail_connect_token is not None:
+            self._mail_connect_token.set()
         self._mail_form_dirty = True
         self.mail_status.setText('Нажмите «Подключить», чтобы проверить данные.')
         self.mail_status.setStyleSheet('color: ' + COLORS['muted'] + ';')
@@ -1839,6 +2022,7 @@ class Window(QMainWindow):
             self.mail_status.setStyleSheet('color: ' + COLORS['muted'] + ';')
 
     def mail_finished(self):
+        self._mail_connect_token = None
         self.mail_busy = False
         if not self._closing:
             self.mail_test.setEnabled(True)
@@ -1851,7 +2035,7 @@ class Window(QMainWindow):
     def sync_startup_mail(self):
         if self._closing:
             return
-        if (self._foreground_worker is not None and self.research_cancel is None) or self.mail_busy:
+        if self._credential_loading or (self._foreground_worker is not None and self.research_cancel is None) or self.mail_busy:
             self.startup_mail_timer.start(1000)
             return
         self.sync_mail()
@@ -1868,12 +2052,17 @@ class Window(QMainWindow):
             if manual:
                 self.guide('Чтобы проверить ответы, подключите почту в настройках: email, пароль приложения → «Подключить».', settings=True)
             return
-        self.mail_cancel.clear()
+        self.mail_cancel = token = threading.Event()
         self.mail_busy = True
         self.refresh_mail_button.setEnabled(False)
         self.mail_test.setEnabled(False)
         def sync(emit):
-            return self.mail.sync(self.mail_cancel)
+            return self.mail.sync(token)
+        def cancel_sync():
+            token.set()
+            self.mail.cancel_network()
+            if not self._closing:
+                self.guide('Отменяем проверку ответов. Уже обработанные письма сохранены.')
         def synced(_result):
             pending = self.mail.pending_opt_outs()
             if pending:
@@ -1889,7 +2078,8 @@ class Window(QMainWindow):
                 self._show_probe_status(self.mail_status, False, False, message)
 
         if self.submit(sync, synced, failed=failed, finished=self.mail_finished,
-                       busy_message='Проверяем ответы' if manual else None, silent=True) is None:
+                       busy_message='Проверяем ответы' if manual else None, silent=True,
+                       cancel=cancel_sync, discard_on_cancel=manual) is None:
             self.mail_finished()
 
     def review_external_replies(self):
@@ -1999,18 +2189,23 @@ class Window(QMainWindow):
             self._ai_probe.set()
         self.startup_mail_timer.stop()
         self.recovery_timer.stop()
+        self.market_update_timer.stop()
+        self.company_search_timer.stop()
         if self.workers or self.pool.activeThreadCount():
             self.timer.stop()
-            if self.research_cancel is not None and not self.research_cancel.is_set():
+            if self.research_cancel is not None:
                 self.research_cancel.shutdown = True
                 self.research_cancel.set()
             if self.maintenance_cancel is not None:
                 self.maintenance_cancel.set()
             if self._close_started is None:
                 self._close_started = time.monotonic()
-                self.mail_cancel.set()
-                if self.mail_busy:
-                    self.mail.cancel_network()
+                for cancel in tuple(self._worker_cancels.values()):
+                    cancel()
+                if not self.mail_cancel.is_set():
+                    self.mail_cancel.set()
+                    if self.mail_busy:
+                        self.mail.cancel_network()
                 self.tabs.setEnabled(False)
                 message = 'Завершаем текущую операцию…'
                 self.action_notice.setText(message)
@@ -2032,11 +2227,13 @@ class Window(QMainWindow):
             self.close()
         elif time.monotonic() - self._close_started >= 10:
             self.busy_overlay.stop()
+            self.action_notice.setText('Некоторые операции ещё завершаются.')
             self.force_close_button.show()
 
     def force_close(self):
         if not confirm(self, 'Закрыть принудительно?',
-                       'Операции в фоне будут прерваны. При следующем запуске проверьте письма с неизвестным статусом.',
+                       'Незавершённые операции будут прерваны. При следующем запуске проверьте письма '
+                       'с неизвестным статусом и неподтверждённый расход API.',
                        'Закрыть принудительно'):
             return
         if not self.workers and not self.pool.activeThreadCount():
@@ -2044,7 +2241,11 @@ class Window(QMainWindow):
             return
         # Exit all threads together. SQLite recovers unfinished transactions,
         # and the next Store launch marks interrupted sends as uncertain.
-        os._exit(0)
+        contexts = ', '.join(sorted({worker.context for worker in self.workers}))
+        log_exception('Принудительное завершение приложения · ' + (contexts or 'Рабочий поток'),
+                      RuntimeError('Workers did not finish during shutdown'))
+        log_app_exit(1)
+        os._exit(1)
 
 
 def acquire_lock(lock):

@@ -236,6 +236,36 @@ def test_market_progress_does_not_expose_transport_messages(window, monkeypatch,
         qtbot.waitUntil(lambda: not window.workers, timeout=5000)
 
 
+def test_market_progress_coalesces_partial_ranking_reads(window, monkeypatch, qtbot):
+    finish = threading.Event()
+    ranking_reads = []
+
+    def search(countries, emit, cancel):
+        for index in range(3):
+            message = {'message': f'Получено подтверждений: {index + 1}', 'refresh': True}
+            emit('market-progress:' + json.dumps(message))
+        assert finish.wait(5)
+        return {'status': 'complete', 'message': 'Поиск завершён.'}
+
+    def ranking(*args, **kwargs):
+        ranking_reads.append(True)
+        return {'rows': [], 'preliminary': True}
+
+    monkeypatch.setattr(window.research, 'research_market', search, raising=False)
+    monkeypatch.setattr(app, 'market_ranking', ranking)
+    window.market_update_timer.setInterval(50)
+    window.start_market()
+    try:
+        qtbot.waitUntil(lambda: window.market_research_notice.text() == 'Получено подтверждений: 3')
+        qtbot.waitUntil(lambda: ranking_reads == [True] and not window._market_loading)
+        assert window.market_research_notice.text() == 'Получено подтверждений: 3'
+        assert not window.market_update_timer.isActive()
+    finally:
+        finish.set()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert ranking_reads == [True]
+
+
 
 def test_cancelled_company_search_can_be_started_again(window, monkeypatch):
     product = window.store.ensure_product('Кофе')

@@ -4,9 +4,11 @@ param(
     [string]$OutputDirectory='',
     [ValidatePattern('^([A-Fa-f0-9]{40})?$')][string]$SigningCertificateThumbprint='',
     [string]$TimestampUrl='http://timestamp.digicert.com',
-    [string]$SignTool='signtool.exe'
+    [string]$SignTool='signtool.exe',
+    [switch]$RequireSignature
 )
 $ErrorActionPreference='Stop'
+if($RequireSignature -and -not $SigningCertificateThumbprint){throw 'Commercial release requires a code-signing certificate.'}
 $repo=Split-Path -Parent $PSScriptRoot
 if(-not $OutputDirectory){$OutputDirectory=Join-Path $repo 'dist'}
 $destination=[IO.Path]::GetFullPath($OutputDirectory)
@@ -19,7 +21,7 @@ if($LASTEXITCODE -ne 0 -or $appVersion -notmatch '^\d+\.\d+\.\d+$'){throw 'Inval
 $fileVersion=$appVersion+'.0'
 # Keep release work and tool caches inside the project.
 $buildRoot=Join-Path $repo 'build\packages'
-$stage=Join-Path $buildRoot ([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))
+$stage=Join-Path $buildRoot (([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $repo 'main.py') -Destination $stage
 # Stage only application code and named public assets. Never copy local SQLite,
@@ -76,17 +78,15 @@ VSVersionInfo(
 '@
     $versionInfo.Replace('__VERSION_TUPLE__',($appVersion.Replace('.',',')+',0')).Replace('__APP_VERSION__',$appVersion) | Set-Content -LiteralPath 'version-info.txt' -Encoding Ascii
     if($Backend -eq 'Nuitka'){
-        & $Python -m nuitka --onefile --mingw64 --enable-plugin=pyside6 --assume-yes-for-downloads --windows-console-mode=disable --windows-icon-from-ico=sales_manager/assets/app.ico --include-package=sales_manager --include-module=keyring.backends.Windows --include-package=win32ctypes --nofollow-import-to=win32ctypes.tests --include-package=truststore --include-package=certifi --include-package=pymorphy3 --include-package=dawg2_python --include-package=pymorphy3_dicts_ru --include-package-data=pymorphy3_dicts_ru --include-data-files=sales_manager/ai/certs/russian_trusted_root_ca.pem=sales_manager/ai/certs/russian_trusted_root_ca.pem --include-data-files=sales_manager/assets/app.ico=sales_manager/assets/app.ico --include-data-files=sales_manager/ui/*.svg=sales_manager/ui/ --output-dir=output --output-filename=SalesManagerFirst.exe --company-name=Argon --product-name=SalesManagerFirst --file-version=$fileVersion --product-version=$fileVersion --jobs=4 main.py
+        & $Python -m nuitka --onefile --mingw64 --enable-plugin=pyside6 --assume-yes-for-downloads --windows-console-mode=disable --windows-icon-from-ico=sales_manager/assets/app.ico --include-package=sales_manager --include-module=keyring.backends.Windows --include-package=win32ctypes --nofollow-import-to=win32ctypes.tests --include-package=truststore --include-package=certifi --include-package=pymorphy3 --include-package=dawg_python --include-package=pymorphy3_dicts_ru --include-package-data=pymorphy3_dicts_ru --include-data-files=sales_manager/ai/certs/russian_trusted_root_ca.pem=sales_manager/ai/certs/russian_trusted_root_ca.pem --include-data-files=sales_manager/assets/app.ico=sales_manager/assets/app.ico --include-data-files=sales_manager/ui/*.svg=sales_manager/ui/ --output-dir=output --output-filename=SalesManagerFirst.exe --company-name=Argon --product-name=SalesManagerFirst --file-version=$fileVersion --product-version=$fileVersion --jobs=4 main.py
         $built=Join-Path $stage 'output\SalesManagerFirst.exe'
     } else {
-        & $Python -m PyInstaller --noconfirm --clean --onefile --windowed --name SalesManagerFirst --icon sales_manager/assets/app.ico --version-file version-info.txt --collect-submodules sales_manager --collect-submodules keyring.backends --collect-submodules truststore --collect-data certifi --collect-submodules pymorphy3 --collect-submodules dawg2_python --collect-all pymorphy3_dicts_ru --add-data 'sales_manager/ai/certs/russian_trusted_root_ca.pem;sales_manager/ai/certs' --add-data 'sales_manager/assets/app.ico;sales_manager/assets' --add-data 'sales_manager/ui/*.svg;sales_manager/ui' --exclude-module PySide6.QtTest --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick --distpath output --workpath work --specpath . main.py
+        & $Python -m PyInstaller --noconfirm --clean --onefile --windowed --name SalesManagerFirst --icon sales_manager/assets/app.ico --version-file version-info.txt --collect-submodules sales_manager --collect-submodules keyring.backends --collect-submodules truststore --collect-data certifi --collect-submodules pymorphy3 --collect-submodules dawg_python --collect-all pymorphy3_dicts_ru --add-data 'sales_manager/ai/certs/russian_trusted_root_ca.pem;sales_manager/ai/certs' --add-data 'sales_manager/assets/app.ico;sales_manager/assets' --add-data 'sales_manager/ui/*.svg;sales_manager/ui' --exclude-module PySide6.QtTest --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick --distpath output --workpath work --specpath . main.py
         $built=Join-Path $stage 'output\SalesManagerFirst.exe'
     }
     if($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $built)){throw "$Backend build failed."}
     if($SigningCertificateThumbprint){
-        & $SignTool sign /sha1 $SigningCertificateThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $built
-        if($LASTEXITCODE -ne 0){throw 'SignTool failed.'}
-        if((Get-AuthenticodeSignature -FilePath $built).Status -ne 'Valid'){throw 'Authenticode signature is invalid.'}
+        & (Join-Path $PSScriptRoot 'sign-exe.ps1') -Exe $built -Thumbprint $SigningCertificateThumbprint -TimestampUrl $TimestampUrl -SignTool $SignTool
     }
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
     $exePath=Join-Path $destination 'SalesManagerFirst.exe'

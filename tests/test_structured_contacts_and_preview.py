@@ -103,6 +103,7 @@ def test_local_draft_preserves_citations_and_requires_manual_send(qtbot, tmp_pat
     qtbot.addWidget(window)
     window.store = store
     window.secrets = SimpleNamespace(get=lambda *_: '')
+    window.has_saved_credential = lambda _name: False
     window.ai = AIService(store, window.secrets)
     monkeypatch.setattr(window.ai, '_completion', lambda *_: (_ for _ in ()).throw(AssertionError()))
     window.product_id = store.ensure_product('кофе')['id']

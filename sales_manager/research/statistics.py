@@ -3,12 +3,12 @@ from collections import defaultdict
 from contextlib import contextmanager
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
 from unicodedata import combining, normalize
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin, urlsplit
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile, ZipFile
 
@@ -89,6 +89,7 @@ class ContractRegister:
     columns: tuple[str, ...]
     signed_status: str
     max_bytes: int = 5_000_000
+    expected_year: int | None = None
 
 
 @dataclass(frozen=True)
@@ -194,12 +195,74 @@ _UZ_TRADE_WORKBOOK = TradeWorkbookRegister(
      'количество', 'единица измерения', 'тип контракта', 'состояние исполнения сделки'),
     'внутренний',
 )
-STATISTICS_SOURCES = {source.url: source for source in
-                      (*RETAIL_TABLES.values(), *_ANNUAL_INDICATORS, _TAJ_RETAIL_REPORT, _UZ_MARKET_REPORT,
-                       _MD_CONTRACT_REGISTER, _TM_EXCHANGE_REGISTER, _UZ_TRADE_WORKBOOK)}
+_TAJ_ARCHIVE = 'https://www.stat.tj/ru/elektronnye-versii-publikaczij-arhiv/'
+_UZ_ARCHIVE = 'https://www.moysklad.uz/poleznoe/marketplejsy/'
+_MD_ARCHIVE = 'https://dataset.gov.md/dataset/c00989c5-4053-4e9b-a736-fca0d3efb2c3'
+_LEGACY_STATISTICS = {source.url: source for source in (_TAJ_RETAIL_REPORT, _UZ_MARKET_REPORT, _MD_CONTRACT_REGISTER)}
+STATISTICS_SOURCES = {source.url: source for source in (
+    *RETAIL_TABLES.values(), *_ANNUAL_INDICATORS,
+    replace(_TAJ_RETAIL_REPORT, url=_TAJ_ARCHIVE, alternate_url=''),
+    replace(_UZ_MARKET_REPORT, url=_UZ_ARCHIVE),
+    replace(_MD_CONTRACT_REGISTER, url=_MD_ARCHIVE),
+    _TM_EXCHANGE_REGISTER, _UZ_TRADE_WORKBOOK,
+)}
 
-def is_statistics_url(url):
-    return url in STATISTICS_SOURCES
+
+def _statistical_document(source, url):
+    parts = urlsplit(url)
+    if parts.scheme != 'https' or parts.query or parts.fragment:
+        return False
+    if isinstance(source, RetailIndexReport):
+        return parts.netloc in ('stat.tj', 'www.stat.tj') and bool(
+            re.fullmatch(r'/wp-content/uploads/20\d\d/\d\d/[^/]+\.pdf', parts.path, re.I))
+    if isinstance(source, PublishedSalesReport):
+        return parts.netloc in ('moysklad.uz', 'www.moysklad.uz') and bool(
+            re.fullmatch(r'/poleznoe/marketplejsy/[^/]+/?', parts.path))
+    if isinstance(source, ContractRegister):
+        return parts.netloc == 'dataset.gov.md' and bool(re.fullmatch(
+            rf'{re.escape(urlsplit(_MD_ARCHIVE).path)}/resource/[\da-f-]{{36}}/download/[^/]+\.xlsx', parts.path, re.I))
+    return False
+
+
+def statistics_candidates(source, html, as_of):
+    """Discover bounded, same-publisher downloads from catalog descriptions."""
+    candidates = {}
+    for link in BeautifulSoup(html, 'html.parser').find_all('a', href=True):
+        url = urljoin(source.url, str(link['href']).split('#', 1)[0])
+        label = clean_text(link.get_text(' ', strip=True))
+        if not _statistical_document(source, url):
+            continue
+        year = None
+        if isinstance(source, RetailIndexReport):
+            if not re.search(r'торговл\w* и услуг', label):
+                continue
+            years = re.findall(r'\b20\d{2}\b', label)
+            if not years or not as_of.year - 1 <= int(years[-1]) <= as_of.year:
+                continue
+            year = int(years[-1])
+        elif isinstance(source, ContractRegister):
+            name = urlsplit(url).path.rsplit('/', 1)[-1]
+            years = re.findall(r'20\d{2}', name)
+            if 'contract' not in name.casefold() or not years or not as_of.year - 1 <= int(years[-1]) <= as_of.year:
+                continue
+            year = int(years[-1])
+        elif 'uzum' not in label or not re.search(r'прода|спрос|ниши|аналит', label):
+            continue
+        candidates.setdefault(url, year)
+    return sorted(candidates.items(), key=lambda item: -(item[1] or 0))[:3]
+
+
+def statistics_profile(url):
+    exact = STATISTICS_SOURCES.get(url) or _LEGACY_STATISTICS.get(url)
+    if exact:
+        return exact
+    return next((source for source in (_TAJ_RETAIL_REPORT, _UZ_MARKET_REPORT, _MD_CONTRACT_REGISTER)
+                 if _statistical_document(source, url)), None)
+
+def is_statistics_url(url, text=''):
+    return (url in STATISTICS_SOURCES or url in _LEGACY_STATISTICS
+            or bool(text and f'Документ статистики · {url}' in text.splitlines()
+                    and statistics_profile(url)))
 
 # Keep whole groups with a clearly identifiable product. A joint total for
 # dissimilar goods, services or parent/child categories is not allocated.
@@ -458,7 +521,7 @@ def retail_table_facts(content, table, as_of):
 def _index_excerpt_fact(report, excerpt):
     match = _INDEX_ROW.fullmatch(excerpt)
     if (not match or match['country'] != report.country or match['scope'] != report.scope
-            or int(match['page']) not in report.pages):
+            or not 2 <= int(match['page']) <= 128):
         return None
     label = _LABELS.get(clean_text(match['label']))
     product = market_product_kind(label) if label else ''
@@ -540,8 +603,10 @@ def _published_excerpt_fact(report, excerpt):
 
 def _published_sales_facts(content, report, as_of):
     document = BeautifulSoup(content.decode('utf-8'), 'html.parser')
-    if report.sample_date > as_of or report.date_clause not in clean_text(' '.join(document.stripped_strings)):
+    sample_date = _sample_date(' '.join(document.stripped_strings))
+    if sample_date is None or not as_of - timedelta(days=366) <= sample_date <= as_of:
         raise FetchError('В публикации не подтверждена дата отбора данных.')
+    report = replace(report, sample_date=sample_date)
     profiles = {table.heading: table for table in report.tables}
     facts = {}
     for html_table in document.select('table', limit=32):
@@ -560,6 +625,21 @@ def _published_sales_facts(content, report, as_of):
     if not facts:
         raise FetchError('В публикации нет сопоставимых строк продаж.')
     return facts
+
+
+_RU_MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа',
+              'сентября', 'октября', 'ноября', 'декабря')
+
+
+def _sample_date(text):
+    match = re.search(r'\b(\d{1,2}) (' + '|'.join(_RU_MONTHS) + r') (20\d{2}) '
+                      r'года мы (?:изучили|собрали|выгрузили) данные\b', clean_text(text))
+    if not match:
+        return None
+    try:
+        return date(int(match[3]), _RU_MONTHS.index(match[2]) + 1, int(match[1]))
+    except ValueError:
+        return None
 
 
 def _registry_text(value):
@@ -602,7 +682,8 @@ def _contract_register_facts(content, source, as_of, checkpoint):
                     if index % 512 == 0:
                         checkpoint()
                     status, number, signed, buyer, seller, price, *_, subject, code, _seller_id = row
-                    if not (isinstance(signed, date) and max(2025, as_of.year - 1) <= signed.year <= as_of.year
+                    if not (isinstance(signed, date) and as_of.year - 1 <= signed.year <= as_of.year
+                            and (source.expected_year is None or signed.year == source.expected_year)
                             and date(signed.year, signed.month, signed.day) <= as_of):
                         continue
                     identity = tuple(_registry_text(str(value)) if value is not None else ''
@@ -919,16 +1000,15 @@ def statistics_facts(content, source, as_of, *, checkpoint=lambda: None):
         if document.is_encrypted or not 1 <= len(document.pages) <= 128:
             raise FetchError('Объём или формат отчёта о продажах не поддерживается.')
         facts = {}
-        for number in source.pages:
-            if not 2 <= number <= len(document.pages):
-                continue
-            texts = [document.pages[index].extract_text(
-                extraction_mode='layout', layout_mode_space_vertically=False)
-                for index in (number - 2, number - 1)]
-            for product, fact in _retail_index_rows(source, number, *texts, as_of):
+        previous = ''
+        for number, page in enumerate(document.pages, 1):
+            checkpoint()
+            current = page.extract_text(extraction_mode='layout', layout_mode_space_vertically=False)
+            for product, fact in _retail_index_rows(source, number, previous, current, as_of):
                 if product in facts:
                     raise FetchError(f'Неоднозначная строка в отчёте о продажах: {product}.')
                 facts[product] = [fact]
+            previous = current
     except (PdfReadError, ValueError, IndexError, TypeError, KeyError, OverflowError) as exc:
         raise FetchError('Не удалось прочитать отчёт о продажах.') from exc
     if not facts:
@@ -938,7 +1018,7 @@ def statistics_facts(content, source, as_of, *, checkpoint=lambda: None):
 
 def validate_retail_excerpt(item):
     """Check the exact saved row against the known publisher, dimensions and value."""
-    source = STATISTICS_SOURCES.get(item['url'])
+    source = statistics_profile(item['url'])
     excerpt = item['excerpt']
     if source is None or excerpt not in (item.get('text') or '').splitlines():
         return ''
@@ -947,6 +1027,12 @@ def validate_retail_excerpt(item):
     elif isinstance(source, RetailIndexReport):
         parsed = _index_excerpt_fact(source, excerpt)
     elif isinstance(source, PublishedSalesReport):
+        method = next((line for line in item['text'].splitlines() if line.startswith('Дата отбора · ')), '')
+        if method:
+            try:
+                source = replace(source, sample_date=date.fromisoformat(method.removeprefix('Дата отбора · ')))
+            except ValueError:
+                return ''
         parsed = _published_excerpt_fact(source, excerpt)
     elif isinstance(source, ContractRegister):
         parsed = _contract_excerpt_fact(source, excerpt)

@@ -38,7 +38,7 @@ def test_failed_source_is_attempted_once_while_healthy_plan_drains(research):
     assert research.store.one('PRAGMA integrity_check')['integrity_check'] == 'ok'
 
 
-def test_adapter_failure_limit_survives_restarts_without_dropping_healthy_work(tmp_path, monkeypatch):
+def test_adapter_backoff_survives_restarts_and_preserves_healthy_and_deferred_work(tmp_path, monkeypatch):
     monkeypatch.setattr('sales_manager.research.service.MARKET_RETRY_GRACE', 0)
     passed_seconds = 0
     clock = SimpleNamespace(time=lambda: time.time() + passed_seconds, monotonic=time.monotonic)
@@ -60,11 +60,9 @@ def test_adapter_failure_limit_survives_restarts_without_dropping_healthy_work(t
                 assert result['run_id'] == saved_run
                 recovered = True
             saved_run = result['run_id']
-            if result['status'] == 'complete':
-                assert result['pending'] == 0 and result['deferred'] == 0
-                assert store.one("SELECT COUNT(*) n FROM job_queue WHERE status='skipped'")['n'] > 0
-                break
             assert result['status'] == 'paused'
+            assert result['deferred'] > 0
+            assert store.one("SELECT COUNT(*) n FROM job_queue WHERE status='skipped'")['n'] == 0
             ready = store.one("""SELECT MIN(ready) ready FROM (
                 SELECT MAX(COALESCE(json_extract(payload,'$.ready_at'),0),
                            COALESCE(json_extract(payload,'$.lane_ready_at'),0)) ready
@@ -72,8 +70,8 @@ def test_adapter_failure_limit_survives_restarts_without_dropping_healthy_work(t
         finally:
             store.close()
         passed_seconds += max(0, ready - clock.time()) + 1
-    assert recovered and result['status'] == 'complete'
-    assert broken.search.call_count == ADAPTER_MAX_FAILURES
+    assert recovered and result['status'] == 'paused'
+    assert ADAPTER_MAX_FAILURES <= broken.search.call_count < len(tasks)
     assert healthy.search.call_count == 8
 
 

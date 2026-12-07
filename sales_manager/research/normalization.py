@@ -5,6 +5,7 @@ The vocabulary generates queries; entries are never treated as market results.
 import re
 import unicodedata
 from functools import lru_cache
+from itertools import zip_longest
 
 from .geography import COUNTRIES, COUNTRY_CODES, COUNTRY_QIDS, COUNTRY_PATTERNS
 
@@ -706,16 +707,22 @@ _APPLICATIONS = (
     (r'\bдля\s+(?:смартфон|телефон|мобильн)\w*',
      ('магазин аксессуаров для мобильной техники', 'дистрибьютор мобильных аксессуаров', 'магазин мобильной техники')),
 )
-_APPLICATION_TEXT = re.compile(
-    r'\b(?:(?:применя\w*|использу\w*|эксплуатир\w*)\s+(?:в|на)|'
-    r'(?:used|deployed|installed)\s+(?:in|at|by)|eingesetzt\s+in|utilis[ée]\w*\s+dans)'
-    r'\s+([^\W\d_][^\d.,:;!?\n]{3,63})')
-
 _DOCUMENTED_APPLICATION = re.compile(
     r'\b(?:применя(?:ют|ется|ются)|использу(?:ют|ется|ются)|предназначен\w*)\s+'
     r'(?:при|для|в процессе|на этапе|в отрасли|в|на)\s+'
-    r'|\b(?:is|are)\s+(?:used|deployed|installed|designed)\s+(?:for|during|in|by)\s+',
+    r'|\b(?:is|are)\s+(?:used|deployed|installed|designed)\s+(?:for|during|in|at|by)\s+'
+    r'|\b(?:wird|werden)\s+(?:eingesetzt|verwendet)\s+(?:in|bei|für|zur|zum)\s+'
+    r'|\b(?:est|sont)\s+(?:utilis|employ)[ée]e?s?\s+(?:dans|pour|par)\s+'
+    r'|\b(?:se\s+(?:utilizan?|folosește|utilizează)|(?:este|sunt)\s+utiliza(?:t[ăe]?|ți)|'
+    r'(?:es|son)\s+utilizad[oa]s?)\s+(?:en|para|por|în|pentru|la)\s+',
     re.I,
+)
+_POSSIBLE_OR_DENIED_APPLICATION = re.compile(
+    r'\b(?:не|никогда|not|never|may|might|could|может|возможно|pas|jamais|pourrait|'
+    r'no|nunca|podría|nu|niciodată|poate|nicht|niemals|könnte)\b', re.I)
+_GENERAL_BUYER_DIRECTIONS = (
+    'магазин каталог', 'закупка тендер заказчик', 'оптовый дистрибьютор ассортимент',
+    'предприятие коммерческое применение', 'производитель переработчик',
 )
 
 
@@ -726,8 +733,7 @@ def documented_buyer_applications(product, text):
             continue
         lead = clause[:match.start()].strip()
         if (len(lead) > 160 or not matches_product(product, lead)
-                or re.search(r'\b(?:не|никогда|not|never|may|might|could|может|возможно)\b',
-                             clause, re.I)):
+                or _POSSIBLE_OR_DENIED_APPLICATION.search(clause)):
             continue
         tail = re.split(r'\b(?:котор\w*|чтобы|поскольку|путём|с помощью|where|when|without|because)\b|[,()]',
                         clause[match.end():], maxsplit=1, flags=re.I)[0].strip()
@@ -751,7 +757,7 @@ def product_context(product):
     kind = normalize_product(name)
     related = _broad_kind(name)
     category = next((label for label, products in CATEGORIES.items() if (related or kind) in products), '')
-    purpose = re.search(r'\b(?:для|к|ко)\s+(.+)$', kind)
+    purpose = re.search(r'\b(?:для|к|ко|for|pour|pentru|für|para)\s+(.+)$', name)
     return {'name': name, 'kind': kind, 'category': category,
             'related_kind': related if related != kind else '', 'purpose': purpose[1] if purpose else ''}
 
@@ -759,7 +765,7 @@ def product_context(product):
 def buyer_segments(product, *, evidence=(), technical_only=False):
     context = product_context(product)
     kind = context['kind']
-    catalog = _catalog_buyer_segments(kind)
+    catalog = _catalog_buyer_segments(kind) + _catalog_buyer_segments(context['related_kind'])
     sections = [clean_text(value)[:500] for value in evidence if isinstance(value, str)][:8]
     combined = ' '.join([context['name'], *sections])
     specialist = [segment for pattern, segments in _APPLICATIONS if re.search(pattern, combined) for segment in segments]
@@ -767,24 +773,19 @@ def buyer_segments(product, *, evidence=(), technical_only=False):
     # has to supply its own evidence to receive FIT.
     reported = []
     for excerpt in sections:
-        for candidate in _APPLICATION_TEXT.findall(excerpt):
-            words = re.split(r'\s+(?:и|или|для|с|чтобы|котор\w*|при|and|or|for|und|oder|et)\s+',
-                             candidate.strip(), maxsplit=1)[0].split()[:4]
-            name = ' '.join(words)
-            if len(words) >= 2 and not UNSAFE.search(name):
-                if application := _product_noun_phrase(name):
-                    reported.append(application + ' закупки')
-                elif re.fullmatch(r'[^\W\d_]+(?:[ -][^\W\d_]+){1,3}', name):
-                    reported.append(name)
-    related = _catalog_buyer_segments(context['related_kind']) if context['related_kind'] else []
-    if choices := list(dict.fromkeys([*specialist, *reported, *catalog, *related])):
+        for application, _ in documented_buyer_applications(product, excerpt):
+            term = _product_noun_phrase(application)
+            reported.append(term + ' закупки' if term else application)
+    purpose = context['purpose']
+    # Keep both the established channels and specialized uses eligible for the
+    # bounded search, even if a single source lists many applications.
+    choices = list(dict.fromkeys(segment for group in zip_longest(catalog, specialist, reported)
+                                for segment in group if segment))
+    if choices:
         return choices[:6]
     if technical_only:
         return []
-    if purpose := context['purpose']:
-        return [f'организация {purpose}', 'закупка тендер заказчик', 'оптовый дистрибьютор ассортимент']
-    return ['магазин каталог', 'закупка тендер заказчик',
-            'оптовый дистрибьютор ассортимент']
+    return ([f'организация {purpose}'] if purpose else []) + list(_GENERAL_BUYER_DIRECTIONS)
 
 def osm_filters(product):
     p = normalize_product(product)

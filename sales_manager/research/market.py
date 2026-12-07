@@ -118,7 +118,7 @@ SEPARATE_BASELINE = re.compile(r'[.!?]\s+для\s+сравнения\s*:|'
 HYPOTHETICAL_PURCHASE = re.compile(r'\b(?:вместо\s+того\s+чтобы|в\s+случае\s+(?:покупки|приобретения))\b', re.I)
 MARKET_START = date(2025, 1, 1)
 MARKET_PERIOD_LABEL = f'с {MARKET_START.year} года по настоящее время'
-MARKET_RULES_VERSION = 'market-facts-v28'
+MARKET_RULES_VERSION = 'market-facts-v29'
 MARKET_ACTIVITY_DAYS = 400
 YEAR_RANGE = re.compile(r'\b(20\d{2})\s*(?:[-–—]|\s+(?:до|по)\s+)\s*(20\d{2})\b', re.I)
 _TONNE = r'\b(?:тонн(?:[ауые]|ами|ах)?|tonnes?)\b'
@@ -1277,10 +1277,11 @@ def _structured(product, entry, text, published_at):
 
 def extract_observations(product, text, country='', published_at='', metadata=None, *, title='', reject=None):
     """Extract explicit typed numbers, otherwise keep one public demand signal."""
+    product_kind = market_product_kind(product)
     output = [item for kind, item in localized_claims(text, COUNTRY_NAMES, published_at)
-              if kind == market_product_kind(product)]
+              if (kind == product_kind if product_kind else clean_text(kind) == clean_text(product))]
     output.extend(item for kind, item in reported_sales_growth(text, published_at)
-                  if kind == market_product_kind(product))
+                  if kind == product_kind)
     for entry in (metadata or {}).get('measurements', []):
         item = _structured(product, entry, text, published_at)
         if item:
@@ -1502,7 +1503,9 @@ def measurement_basis(item):
     qualifier = 'около ' if item.get('approximate') else ''
     measure = (f"{METRICS.get(item['metric'], item['metric'])}: {qualifier}{_format_number(item['value'])} "
                f"{UNITS.get(item['unit'], item['unit'])}")
-    return ' · '.join(part for part in (measure, scope, period, item['country']) if part)
+    historical = next((line for line in (item.get('text') or '').splitlines()
+                       if line.startswith('Встроенный исторический снимок · ')), '')
+    return ' · '.join(part for part in (measure, scope, period, item['country'], historical) if part)
 
 
 DEMAND_METRICS = {'sales', 'purchases', 'orders', 'searches',
@@ -1521,16 +1524,20 @@ def _parsed_declines(product, content, published_at, title):
     return tuple(market_declines(product, content, published_at, title=title))
 
 
-def _validated_claim(item, as_of, *, store=None):
+def _validated_claim(item, as_of, *, store=None, localized_only=False):
     excerpt = item.get('excerpt') or ''
-    if is_statistics_url(item['url']) and _current_fact(item, as_of):
+    if not localized_only and is_statistics_url(item['url'], item.get('text')) and _current_fact(item, as_of):
         if checked := validate_retail_excerpt(item):
             return dict(excerpt=checked, approximate=False)
         return None
     # Local-language claims use their own strict grammar, including a named
     # country; do not require Russian lexical matching for those excerpts.
-    local = any(kind == market_product_kind(item['name']) for kind, _ in
+    name = item['name']
+    kind = market_product_kind(name) or clean_text(name)
+    local = any(clean_text(candidate) == kind and fact['metric'] == item['metric'] for candidate, fact in
                 localized_claims(excerpt, COUNTRY_NAMES, item['published_at']))
+    if localized_only and not local:
+        return None
     if not usable_market_excerpt(excerpt) or not (local or _has_product(item['name'], excerpt)) or not _current_fact(item, as_of):
         return None
     if item['metric'] == 'imports':
@@ -1662,6 +1669,7 @@ def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
     placeholders = ','.join('?' for _ in countries)
     product_kinds = {}
     representative = {}
+    literal_names = {}
 
     def valid_name(saved_id, name, field):
         try:
@@ -1679,7 +1687,10 @@ def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
         if not valid_name(saved_id, name, 'name'):
             continue
         kind = market_product_kind(name)
-        if not kind or (kind != name and not valid_name(saved_id, kind, 'kind')):
+        if not kind:
+            literal_names[saved_id] = clean_text(name)
+            continue
+        if kind != name and not valid_name(saved_id, kind, 'kind'):
             continue
         product_kinds[saved_id] = kind
         canonical = clean_text(name) == kind
@@ -1689,9 +1700,10 @@ def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
     selected_ids = ''
     if product_id is not None:
         kind = product_kinds.get(product_id)
-        if not kind:
+        if not kind and product_id not in literal_names:
             return []
-        ids = [saved_id for saved_id, saved_kind in product_kinds.items() if saved_kind == kind]
+        ids = ([saved_id for saved_id, saved_kind in product_kinds.items() if saved_kind == kind]
+               if kind else [product_id])
         selected_ids = ' AND {alias}.product_id IN (' + ','.join('?' for _ in ids) + ')'
         params += tuple(ids)
     scope_clause = ''
@@ -1716,9 +1728,14 @@ def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
                                params + (json.dumps(countries, ensure_ascii=False),) if scoped else params)
     output = []
     for item in observations:
-        if item['product_id'] not in product_kinds:
+        saved_id = item['product_id']
+        literal = literal_names.get(saved_id)
+        if saved_id not in product_kinds and not literal:
             continue
-        if claim := _validated_claim(item, as_of, store=store):
+        if claim := _validated_claim(item, as_of, store=store, localized_only=bool(literal)):
+            if literal:
+                product_kinds[saved_id] = literal
+                representative.setdefault(literal, (saved_id, True, item['name']))
             approximate = claim['approximate'] if item['approximate'] is None else bool(item['approximate'])
             output.append({**item, 'excerpt': claim['excerpt'], 'approximate': approximate})
     # Recheck legacy records from their saved text, without changing or deleting history.
@@ -1733,7 +1750,7 @@ def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
             WHERE o.product_id=ms.product_id AND (o.source_id=ms.source_id OR l.source_id=ms.source_id))
         ORDER BY ms.created_at DESC,ms.id DESC''', params)
     for source in legacy:
-        if source['product_id'] not in product_kinds:
+        if source['product_id'] not in product_kinds or source['product_id'] in literal_names:
             continue
         text = source['text'] or source['description'] or source['title'] or ''
         for extracted in _parsed_market_text(source['name'], text, source['country'], source['published_at'], source['title']):
@@ -1745,7 +1762,7 @@ def _accepted_facts(store, countries, as_of, product_id=None, *, scoped=False):
     unique = {}
     for item in output:
         kind = product_kinds[item['product_id']]
-        context = (item['excerpt'] if is_statistics_url(item['url']) else
+        context = (item['excerpt'] if is_statistics_url(item['url'], item.get('text')) else
                    _event_context(item.get('text') or '', item.get('title') or '', item['excerpt']))
         item['event_key'] = event_key(kind, item['metric'], item['value'], item['unit'],
                                      item['period'], item['country'], item['excerpt'], context)

@@ -4,6 +4,7 @@ import hashlib
 import os
 import sys
 import tempfile
+import threading
 from ctypes import wintypes
 
 from sales_manager.core.diagnostics import log_exception
@@ -53,7 +54,7 @@ class Secrets:
     credential_names = ('gigachat_key', 'tavily_key', 'exa_key', 'serper_key',
                          'firecrawl_key', 'jina_key', 'mail_password')
 
-    def __init__(self, service=None):
+    def __init__(self, service=None, *, defer_restriction=False):
         if service:
             self.service = service
         if sys.platform != 'win32':
@@ -66,7 +67,17 @@ class Secrets:
         self._directory = app_data_directory() / 'credentials'
         self.warnings = []
         self._read_failures = {}
-        self._restrict_existing_entries()
+        self._restriction_pending = True
+        self._initialization_lock = threading.Lock()
+        if not defer_restriction:
+            self.initialize()
+
+    def initialize(self):
+        if getattr(self, '_restriction_pending', False):
+            with self._initialization_lock:
+                if self._restriction_pending:
+                    self._restrict_existing_entries()
+                    self._restriction_pending = False
 
     def _restrict_existing_entries(self):
         """Restrict older app entries without deleting or relocating credentials.
@@ -152,6 +163,7 @@ class Secrets:
 
     def snapshot(self, key):
         """Keep the encrypted local record for rollback, including corrupt data."""
+        self.initialize()
         from keyring.backends.Windows import pywintypes
 
         path, entropy = self._local_entry(key)
@@ -208,6 +220,7 @@ class Secrets:
                     log_exception('Удаление временной зашифрованной записи', error)
 
     def set(self, key, value):
+        self.initialize()
         if not value:
             self.delete(key)
             return
@@ -235,6 +248,7 @@ class Secrets:
         self._read_failures.pop(key, None)
 
     def delete(self, key):
+        self.initialize()
         import keyring.errors
         path, _ = self._local_entry(key)
         self._local_content(path)

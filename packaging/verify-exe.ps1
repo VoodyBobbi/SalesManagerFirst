@@ -8,7 +8,7 @@ $versionText=Get-Content -LiteralPath (Join-Path $repo 'sales_manager\__init__.p
 if($versionText -notmatch "__version__\s*=\s*'([^']+)'"){throw 'Application version missing.'}
 $expectedVersion=$Matches[1]
 $exeVersion=(Get-Item -LiteralPath $Exe).VersionInfo.ProductVersion
-if($exeVersion -ne $expectedVersion){throw 'Windows EXE version does not match source version. Rebuild the application.'}
+if($exeVersion -notin @($expectedVersion, "$expectedVersion.0")){throw 'Windows EXE version does not match source version. Rebuild the application.'}
 $manifestFiles=@()
 $main=Join-Path $repo 'main.py'
 $manifestFiles+=,[pscustomobject]@{path='main.py';sha256=(Get-FileHash -LiteralPath $main -Algorithm SHA256).Hash.ToLowerInvariant()}

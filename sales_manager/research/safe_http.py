@@ -16,7 +16,7 @@ import ssl
 import threading
 import time
 from collections import OrderedDict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from email.message import Message
 from email.utils import parsedate_to_datetime
@@ -375,6 +375,16 @@ class SafeFetcher:
 
     def set_task_deadline(self, deadline):
         self._task.deadline = deadline
+
+    @contextmanager
+    def limit_task_time(self, seconds):
+        previous = getattr(self._task, 'deadline', None)
+        deadline = time.monotonic() + seconds
+        self._task.deadline = min(previous, deadline) if previous is not None else deadline
+        try:
+            yield
+        finally:
+            self._task.deadline = previous
 
     def _check_cancel(self):
         if self.cancel_check is not None:

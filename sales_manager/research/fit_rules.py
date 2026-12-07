@@ -8,7 +8,7 @@ from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_
                             PRODUCTS, clean_text, market_product_kind, mentions_product, normalize_product,
                             osm_filters, product_phrase)
 
-RULE_VERSION = 'activity-fit-v24'
+RULE_VERSION = 'activity-fit-v25'
 
 # A label is recorded only with a matching saved passage or a structured OSM tag.
 ACTIVITIES = (
@@ -70,12 +70,19 @@ OSM_LABELS = {'honey_trade': 'торговля мёдом', 'apparel': 'прод
 
 OWN_PURCHASE = r'\b(?:закупаем|покупаем|we (?:buy|purchase|source)|wir (?:kaufen|beziehen)|nous achetons|compramos)\b'
 OWN_USE = r'\b(?:используем|эксплуатируем|развёртываем|развертываем|оснащаем|we (?:use|operate|install)|nous utilisons|wir (?:verwenden|betreiben)|utilizamos)\b'
-OWN_SALE = r'\b(?:прода[её]м|поставля[её]м|предлагаем|реализуем|we (?:sell|supply|stock|import|offer))\b'
+_RO_SALE_VERBS = r'(?:vindem|comercializ[ăa]m|distribuim)'
+_RO_COLLECTIONS = r'colec[țţt]iile'
+_RO_COLLECTION_VERBS = r'(?:cuprind|includ|reunesc)'
+_RO_OWN_ASSORTMENT = rf'\b(?:{_RO_SALE_VERBS}|{_RO_COLLECTIONS} noastre\s+{_RO_COLLECTION_VERBS})\b'
+_RO_CURRENT_COLLECTION = re.compile(rf'\b{_RO_COLLECTIONS} actuale\s+{_RO_COLLECTION_VERBS}\b', re.I)
+_RO_CATALOG_TITLE = re.compile(r'\b(?:cump[ăa]r[ăa]|magazin online|catalog de produse)\b', re.I)
+OWN_SALE = (r'\b(?:прода[её]м|поставля[её]м|предлагаем|реализуем|we (?:sell|supply|stock|import|offer))\b|'
+            + _RO_OWN_ASSORTMENT)
 ASSORTMENT = (r'магазин|каталог|прода[её]м|продаж|поставля[её]м|ассортимент|дистрибьют|'
               r'\bоптом\b|\bоптов\w*\s+(?:поставк|торговл)\w*|'
               r'\b(?:wholesal\w*|distribut\w*|supplier|we (?:sell|supply|stock|import)|shop|catalogue?|'
               r'großhandel|fachhandel|lieferant|sortiment|vente|grossiste|fournisseur|'
-              r'distribuidor\w*|proveedor\w*|mayorista\w*|tienda)\b')
+              r'distribuidor\w*|proveedor\w*|mayorista\w*|tienda)\b|' + _RO_OWN_ASSORTMENT)
 SALE_HEADING = re.compile(r'^\s*(?:wholesale\s+)?sales?\s+of\s+', re.I)
 SALE_ITEM_SEPARATOR = re.compile(r'\s*,\s*(?:and\s+)?|\s+(?:and|&)\s+', re.I)
 TECHNICAL_SALE_CONTEXT = re.compile(
@@ -217,6 +224,7 @@ def _denied_assortment(sentence):
     """A denial is evidence to review, not an affirmative assortment claim."""
     value = clean_text(sentence)
     return bool(re.search(
+        rf'\bnu\s+{_RO_SALE_VERBS}\b|'
         r'\bне\s+(?:продаем|продает|продают|поставляем|поставляет|реализу\w*|предлага\w*|'
         r'занима\w*\s+(?:оптов\w*\s+|розничн\w*\s+)?(?:продаж\w*|торговл\w*))|'
         r'\b(?:продаж\w*|поставк\w*|реализаци\w*|торговл\w*)[^.!?;]{0,100}\bне\s+'
@@ -252,6 +260,7 @@ def _own_activity(text, start, end, code=''):
         return False
     if re.search(r'\b(?:our clients?|our customers?|customer story|case study|'
                  r'unser(?:e|er) kund\w*|not (?:a|an|in|selling)|do not (?:sell|use|buy|stock))\b|'
+                 r'\b(?:clien[țţt]ii|partenerii) no[șşs]tri\b|'
                  r'\bнаш\w*\s+(?:клиент|партнер)\w*|'
                  r'\b(?:клиент|партнер)\w*\s*[:—–-]|'
                  r'\b(?:клиент|партнер)\w*\s+(?:(?:компани|организаци)\w*\s*[:—–-]|'
@@ -519,6 +528,9 @@ def evaluate_fit(product_name, pages, metadata, country):
         sale_heading = SALE_HEADING.match(sentence)
         sale_item = bool(sale_heading and _sale_heading_lists(product, sentence[sale_heading.end():]))
         assortment = sale_item if sale_heading else re.search(ASSORTMENT, sentence, re.I)
+        if not assortment and _RO_CURRENT_COLLECTION.search(sentence):
+            # A deictic collection reference needs the page's commerce context.
+            assortment = _RO_CATALOG_TITLE.search(page.get('title') or '')
         # A following phrase such as «для нашего предприятия» describes the
         # purpose of a purchase, not a new product type. Require the purchased
         # noun immediately after the verb so «чехлы для смартфонов» cannot

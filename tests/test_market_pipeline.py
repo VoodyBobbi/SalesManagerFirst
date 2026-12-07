@@ -6,7 +6,7 @@ import pytest
 
 from sales_manager.research.providers import ProviderError, QuotaError, RateLimitError, SearchResult
 from sales_manager.research.service import Paused, ResearchService
-from sales_manager.research.market import market_evidence
+from sales_manager.research.market import market_assessment_facts, market_evidence
 from sales_manager.storage import Store
 
 
@@ -20,6 +20,32 @@ def service(tmp_path):
 
 def task(provider):
     return {'phase': 'search', 'provider': provider, 'query': 'кофе', 'country': 'Россия', 'market': True}
+
+
+def test_unlisted_foreign_goods_are_saved_and_revalidated_without_ai(service, monkeypatch):
+    year = datetime.now(timezone.utc).year
+    cases = (
+        ('Moldova', 'Молдова', 'membrane ceramice',
+         f'În {year}, vânzările de membrane ceramice au crescut cu 9,5% în Moldova.'),
+        ('Uzbekistan', 'Узбекистан', 'peristaltik nasoslar',
+         f'{year}-yilda 2 400 peristaltik nasoslar Oʻzbekistonda sotildi.'),
+        ('Armenia', 'Армения', 'կավե սալիկներ',
+         f'Կավե սալիկներ վաճառքը Հայաստանում {year} թվականին աճել է 11%-ով։'),
+    )
+    published = datetime.now(timezone.utc).isoformat()
+    results = [SearchResult(f'https://publisher.test/{market}', 'Report', text, published_at=published,
+                            metadata={'syndicated_text': text}) for market, _, _, text in cases]
+    providers = {'independent': object()}
+    monkeypatch.setattr(service, '_search', lambda *_args, **_kwargs: results)
+    countries = [country for _, country, _, _ in cases]
+    service._run('market', None, countries,
+                 [{'phase': 'search', 'provider': 'independent', 'query': 'market facts', 'country': '',
+                   'selected_countries': countries, 'market': True}], providers, lambda _: None, None)
+    facts = market_assessment_facts(service.store, countries)
+    assert {(fact['product'], fact['country'], fact['value']) for fact in facts} == {
+        (cases[0][2], 'Молдова', 9.5), (cases[1][2], 'Узбекистан', 2400), (cases[2][2], 'Армения', 11),
+    }
+    assert all(fact['excerpt'] in {case[3] for case in cases} for fact in facts)
 
 
 def test_one_unavailable_source_finishes_and_keeps_details_in_diagnostics(service):

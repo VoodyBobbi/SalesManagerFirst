@@ -620,7 +620,7 @@ def test_manual_usage_reconciliation_requires_confirmation(window, monkeypatch, 
     assert window.store.one("SELECT input_tokens FROM usage_log WHERE operation='manual_reconciliation'")['input_tokens'] == 70
 
 
-def test_balance_and_unconfirmed_usage_are_distinct(window):
+def test_balance_and_unconfirmed_usage_are_distinct(window, qtbot):
     # The fixture must create a usable visible application window, not just
     # a detached settings label.
     assert window.isVisible()
@@ -629,6 +629,7 @@ def test_balance_and_unconfirmed_usage_are_distinct(window):
     window.tabs.setCurrentIndex(2)
     window.giga_key.setText('test-key')
     assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     app.QApplication.processEvents()
     assert window.ai_status.isVisible()
     window.store.set_setting('ai.checked_at', now())
@@ -662,6 +663,7 @@ def test_gmail_credentials_are_saved_only_after_connection_and_restored(window, 
     other.timer.stop()
     other.startup_mail_timer.stop()
     qtbot.addWidget(other)
+    qtbot.waitUntil(lambda: not other._credential_loading)
     assert other.mail_email.text() == 'owner@gmail.com'
     assert other.mail_password.text() == 'abcdefghijklmnop'
     assert other.mail_status.text() == 'Работает'
@@ -814,6 +816,7 @@ def test_source_list_keeps_unsaved_keys_and_shows_all_checks(window, qtbot):
     assert window.source_keys['tavily'].text() == 'test-key-not-a-real-account'
     assert not hasattr(window, 'source_enabled')
     assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     assert window.secrets.get('tavily_key') == 'test-key-not-a-real-account'
     assert window.store.get_setting('search.gdelt_enabled')
 
@@ -920,7 +923,9 @@ def test_semantic_review_error_is_visible_inside_company_dialog(window, qtbot, m
     product = window.store.ensure_product('Коробки')['id']
     target = company(window.store, product)
     window.store.execute("UPDATE company_fit SET status='INSUFFICIENT_EVIDENCE',potential=1 WHERE company_id=?", (target,))
-    window.secrets.set('gigachat_key', 'isolated-test-key')
+    window.giga_key.setText('isolated-test-key')
+    assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     def assess(*args, **kwargs):
         raise ValueError('GigaChat недоступен. Повторите проверку.')
     monkeypatch.setattr(window.ai, 'assess_fit', assess, raising=False)
@@ -970,9 +975,11 @@ def test_connecting_gigachat_fills_only_an_untouched_blank_draft(window, qtbot, 
         dialog.subject.setText('Моя тема')
         assert dialog.save()
     dialog.close()
-    window.secrets.set('gigachat_key', 'test')
+    window.giga_key.setText('test')
+    assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     calls = []
-    def generate(product_id, company_id, force=False):
+    def generate(product_id, company_id, force=False, *, cancel=None):
         calls.append((product_id, company_id, force))
         window.store.execute("UPDATE offers SET subject='УТП из фактов',body='Содержание УТП' WHERE id=?", (dialog.offer['id'],))
         return window.store.one('SELECT * FROM offers')
@@ -1171,6 +1178,7 @@ def test_settings_credential_failure_is_visible_and_retains_connected_mailbox(wi
     window.test_mail()
     qtbot.waitUntil(lambda: not window.workers)
     assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     window.store.execute('UPDATE mail_accounts SET last_uid=42 WHERE id=1')
     original_set = window.secrets.set
     fail_once = [True]
@@ -1186,7 +1194,8 @@ def test_settings_credential_failure_is_visible_and_retains_connected_mailbox(wi
     window.giga_key.setText('new-giga')
     window.source_keys['tavily'].setText('new-tavily')
     window.mail_password.setText('new-password')
-    assert not window.save_settings()
+    assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     assert shown == ['Credential Manager недоступен']
     assert window.store.get_setting('sender.name') == 'Сохранённое имя'
     assert window.store.one('SELECT connected,last_uid FROM mail_accounts') == {'connected': 1, 'last_uid': 42}

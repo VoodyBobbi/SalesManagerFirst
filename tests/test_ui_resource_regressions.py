@@ -113,7 +113,9 @@ def test_rejected_ai_generation_has_editable_draft_after_one_call(window, monkey
     product_id = window.store.ensure_product('Кофе')['id']
     company_id = company(window.store, product_id)
     window.open_product(product_id)
-    window.secrets.set('gigachat_key', 'test-key')
+    window.giga_key.setText('test-key')
+    assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     generate = Mock(side_effect=ValueError('Неподтверждённые цифры'))
     monkeypatch.setattr(window.ai, 'generate_offer', generate, raising=False)
     draft = OfferDialog(window, company_id)
@@ -125,6 +127,141 @@ def test_rejected_ai_generation_has_editable_draft_after_one_call(window, monkey
     draft.subject.setText('Тема')
     draft.body.setPlainText('Проверенный текст')
     assert draft.save()
+
+
+def test_search_filters_cached_company_rows_and_keeps_actions_on_the_correct_row(window, monkeypatch, qtbot):
+    product = window.store.ensure_product('Картон')['id']
+    first = company(window.store, product, name='Альфа', email='info@first.ru')
+    second = company(window.store, product, name='Бета', email='info@second.ru')
+    window.open_product(product)
+    queries = []
+    window.store.db.set_trace_callback(queries.append)
+    selected = []
+
+    class CompanyCard:
+        def __init__(self, _store, _product, company_id, _parent):
+            selected.append(company_id)
+
+        def exec(self):
+            pass
+
+    monkeypatch.setattr(app, 'CompanyDialog', CompanyCard)
+    first_widget = window.company_table.cellWidget(0, 0)
+    try:
+        for value in ('sec', 'second', 'info@second.ru'):
+            window.company_search.setText(value)
+        assert [row['id'] for row in window.company_rows] == [first, second]
+        qtbot.waitUntil(lambda: [row['id'] for row in window.company_rows] == [second])
+        assert not queries
+        assert window.company_table.isRowHidden(0)
+        assert window.company_table.cellWidget(0, 0) is first_widget
+        window.company_details(1, 0)
+        assert selected == [second]
+    finally:
+        window.store.db.set_trace_callback(None)
+
+
+def test_search_preflight_uses_loaded_credential_snapshot(window, monkeypatch):
+    from sales_manager.research.service import ResearchService
+
+    window.research = ResearchService(window.store, window.secrets)
+    for name in window.source_status:
+        window.store.set_setting(f'search.{name}_enabled', False)
+    window.store.set_setting('search.tavily_enabled', True)
+
+    def unexpected_read(*args):
+        raise AssertionError('The UI thread opened protected credentials')
+
+    monkeypatch.setattr(window.secrets, 'get', unexpected_read)
+    window.start_market()
+    assert 'Нет доступных источников поиска' in window.action_notice.text()
+    assert not window.workers
+
+
+def test_cancel_offer_restores_edits_and_ignores_late_completion(window, monkeypatch, qtbot):
+    from sales_manager.ui import dialogs
+
+    product = window.store.ensure_product('Картон')['id']
+    company_id = company(window.store, product)
+    window.open_product(product)
+    draft = OfferDialog(window, company_id)
+    qtbot.addWidget(draft)
+    draft.show()
+    draft.subject.setText('Правки пользователя')
+    started, release = threading.Event(), threading.Event()
+
+    def generate(_product, _company, *, force, cancel):
+        assert force
+        started.set()
+        assert release.wait(5)
+        assert cancel.is_set()
+        return {**draft.offer, 'subject': 'Устаревший результат'}
+
+    monkeypatch.setattr(dialogs, 'confirm', lambda *args: True)
+    monkeypatch.setattr(window.ai, 'generate_offer', generate, raising=False)
+    draft.regenerate.click()
+    try:
+        qtbot.waitUntil(started.is_set)
+        window.busy_overlay.cancel_button.click()
+        assert draft.save_button.isEnabled() and draft.subject.isEnabled()
+        assert 'отменена' in draft.notice.text()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert draft.subject.text() == 'Правки пользователя'
+
+
+def test_manual_mail_cancel_releases_interface_and_discards_late_result(window, monkeypatch, qtbot):
+    window.store.execute("INSERT INTO mail_accounts(id,email,connected) VALUES(1,'owner@gmail.com',1)")
+    started, release = threading.Event(), threading.Event()
+    closed = []
+
+    def sync(cancel):
+        started.set()
+        assert release.wait(5)
+        assert cancel.is_set()
+        return 'Устаревший результат'
+
+    monkeypatch.setattr(window.mail, 'sync', sync, raising=False)
+    monkeypatch.setattr(window.mail, 'cancel_network', lambda: closed.append(True), raising=False)
+    window.sync_mail(manual=True)
+    try:
+        qtbot.waitUntil(started.is_set)
+        window.busy_overlay.cancel_button.click()
+        assert window.tabs.isEnabled() and window.busy_overlay.isHidden()
+        assert not window.refresh_mail_button.isEnabled() and closed == [True]
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert window.refresh_mail_button.isEnabled()
+    assert 'Устаревший результат' not in window.statusBar().currentMessage()
+
+
+def test_force_close_records_failure_without_waiting_for_sqlite(window, monkeypatch, qtbot):
+    entered, release = threading.Event(), threading.Event()
+    diagnostics, exit_codes = [], []
+
+    def blocked(emit):
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(app, 'confirm', lambda *args: True)
+    monkeypatch.setattr(app, 'log_exception', lambda context, error: diagnostics.append(context))
+    monkeypatch.setattr(app, 'log_app_exit', exit_codes.append)
+    monkeypatch.setattr(app.os, '_exit', exit_codes.append)
+    window.submit(blocked, context='Изолированная операция')
+    try:
+        qtbot.waitUntil(entered.is_set)
+        window.close()
+        window._close_started -= 11
+        window._finish_close()
+        assert window.force_close_button.isVisible()
+        window.force_close_button.click()
+        assert exit_codes == [1, 1]
+        assert 'Изолированная операция' in diagnostics[0]
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not window.isVisible())
 
 
 def test_editing_new_product_does_not_write_or_rebuild_each_character(window, monkeypatch):

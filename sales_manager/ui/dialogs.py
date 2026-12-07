@@ -1,6 +1,7 @@
 """Company evidence, mail preview and history, always rendered as plain text."""
 import json
 import re
+import threading
 from html import escape
 from urllib.parse import urlsplit
 
@@ -263,7 +264,7 @@ class CompanyDialog(QDialog):
                 if (latest.get('fit_key') or '').startswith('manual:'):
                     assess.setEnabled(False)
                     return
-                if not parent.secrets.get('gigachat_key'):
+                if not parent.has_saved_credential('gigachat_key'):
                     parent.guide('Для оценки применимости введите ключ GigaChat в настройках и нажмите «Проверить».', settings=True)
                     self.reject()
                     return
@@ -780,13 +781,11 @@ class OfferDialog(QDialog):
         self.notice.setText('Разрешение для выбранного адреса сохранено.')
         return True
 
-    def generate_from_evidence(self, *, force=False):
+    def generate_from_evidence(self, *, force=False, cancel=None):
         refresh = getattr(getattr(self.window, 'research', None), 'refresh_offer_evidence', None)
         if callable(refresh):
-            refresh(self.product_id, self.company_id)
-        if force:
-            return self.window.ai.generate_offer(self.product_id, self.company_id, force=True)
-        return self.window.ai.generate_offer(self.product_id, self.company_id)
+            refresh(self.product_id, self.company_id, cancel=cancel)
+        return self.window.ai.generate_offer(self.product_id, self.company_id, force=force, cancel=cancel)
 
     def create_local_draft(self, *, automatic=False):
         if not self.offer or self.delivery_locked():
@@ -841,12 +840,12 @@ class OfferDialog(QDialog):
                  and not self.store.one('SELECT 1 FROM outbound_attempts WHERE offer_id=? LIMIT 1', (row['id'],)))
         if row and not blank:
             self.loaded(row)
-        elif not self.window.secrets.get('gigachat_key'):
+        elif not self.window.has_saved_credential('gigachat_key'):
             self.open_manual_draft()
             if not self.create_local_draft(automatic=True):
                 self.notice.setText('Заполните черновик вручную или найдите подтверждение применимости товара для компании. GigaChat можно подключить в настройках.')
         else:
-            self._submit_generation(lambda emit: self.generate_from_evidence())
+            self._submit_generation()
 
     def open_manual_draft(self):
         timestamp = now()
@@ -907,7 +906,8 @@ class OfferDialog(QDialog):
         notice_tone(self.notice, 'error')
         self.notice.setText(message + ' Черновик можно заполнить или исправить вручную.')
         self.local_draft_button.setVisible(not self.delivery_locked() and callable(getattr(self.window.ai, '_card', None)))
-        self.settings_button.setVisible('ключ' in message.casefold() or 'подключ' in message.casefold() or 'квот' in message.casefold())
+        self.settings_button.setVisible(any(term in message.casefold()
+                                           for term in ('ключ', 'подключ', 'квот', 'сверк')))
 
     def regenerate_offer(self):
         if self.delivery_locked():
@@ -915,12 +915,24 @@ class OfferDialog(QDialog):
         if not confirm(self, 'Переписать УТП?', 'Текущий текст будет заменён. Продолжить?', 'Переписать'):
             return
         # Explicit regeneration never silently overwrites an approved or edited offer.
-        self._submit_generation(lambda emit: self.generate_from_evidence(force=True))
+        self._submit_generation(force=True)
 
-    def _submit_generation(self, task):
-        worker = self.window.submit(task, self.loaded, owner=self, failed=self.generation_error,
+    def _submit_generation(self, *, force=False):
+        token = threading.Event()
+
+        def cancel():
+            token.set()
+            if self.window._closing or not isValid(self):
+                return
+            if self.offer is None:
+                self.open_manual_draft()
+            self.set_busy(False)
+            self.notice.setText('Подготовка УТП отменена. Отправленный запрос GigaChat может расходовать токены.')
+
+        worker = self.window.submit(lambda emit: self.generate_from_evidence(force=force, cancel=token),
+                                    self.loaded, owner=self, failed=self.generation_error,
                                     busy_message='GigaChat составляет коммерческое предложение',
-                                    company_id=self.company_id)
+                                    company_id=self.company_id, cancel=cancel, discard_on_cancel=True)
         if worker is None:
             self.generation_error('Дождитесь окончания другой операции и повторите подготовку УТП.')
         else:

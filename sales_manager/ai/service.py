@@ -479,8 +479,9 @@ class AIService:
             self._market_transport.cached_only = previous_cache_policy
             self._market_transport.research = previous_research
 
-    def research_completions_allowed(self):
-        key = self.secrets.get('gigachat_key')
+    def research_completions_allowed(self, *, key=None):
+        if key is None:
+            key = self.secrets.get('gigachat_key')
         scope = self.store.get_setting('ai.scope', 'GIGACHAT_API_PERS')
         limit = self.store.get_setting('ai.token_limit')
         authorization = self.store.get_setting('ai.research_authorization')
@@ -945,8 +946,13 @@ class AIService:
         data = {**offer, 'source_ids': ids, 'body': _without_signature(offer['body'], card['signature'])}
         return _numeric_warnings(data, cited_card, offer=True)
 
-    def generate_offer(self, product_id, company_id, force=False):
+    def generate_offer(self, product_id, company_id, force=False, *, cancel=None):
+        def checkpoint():
+            if cancel is not None and cancel.is_set():
+                raise RuntimeError('Подготовка УТП отменена.')
+
         with self._lock:
+            checkpoint()
             old = self.store.one('SELECT * FROM offers WHERE product_id=? AND company_id=?',
                                  (product_id, company_id))
             # Human edits and already generated drafts are never silently overwritten.
@@ -990,7 +996,12 @@ class AIService:
                 'Никакой автоматической отправки, только черновик.'
             )
             review_key = f'offer:{product_id}:{company_id}:{cache_key}'
-            result = self._review_completion([review_key], model, system, prompt, OFFER_SCHEMA, 'offer', force=force)
+            if cancel is None:
+                result = self._review_completion([review_key], model, system, prompt, OFFER_SCHEMA, 'offer')
+            else:
+                with self.market_transport(checkpoint, time.monotonic() + 45):
+                    result = self._review_completion([review_key], model, system, prompt, OFFER_SCHEMA, 'offer')
+            checkpoint()
             try:
                 choice = result['choices'][0]
                 if not isinstance(choice, dict):
@@ -1008,6 +1019,7 @@ class AIService:
             # even an explicit regeneration cannot replace those later actions.
             with self.store.db as db:
                 db.execute('BEGIN IMMEDIATE')
+                checkpoint()
                 current_row = db.execute('SELECT * FROM offers WHERE product_id=? AND company_id=?',
                                          (product_id, company_id)).fetchone()
                 current = dict(current_row) if current_row else None
@@ -1031,6 +1043,7 @@ class AIService:
                                values + (product_id, company_id, timestamp))
                 saved = db.execute('SELECT * FROM offers WHERE product_id=? AND company_id=?',
                                    (product_id, company_id)).fetchone()
+                checkpoint()
             return {**dict(saved), 'warnings': data['warnings']}
 
     def _completion(self, model, system, prompt, schema, operation):

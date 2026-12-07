@@ -55,6 +55,10 @@ class ProviderError(RuntimeError):
         self.retry_after = retry_after
         self.diagnostic_reason = reason
 
+class UncertainDispatchError(ProviderError):
+    """The outcome of one billable request is unknown."""
+
+
 class NoSourcesError(ProviderError):
     def __init__(self, reason=''):
         super().__init__(reason or NO_SOURCES_MESSAGE)

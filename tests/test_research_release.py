@@ -8,7 +8,7 @@ import pytest
 from sales_manager.core.contacts import company_emails
 from sales_manager.research.extraction import parse_feed, parse_page
 from sales_manager.research.providers import SearchResult
-from sales_manager.research.safe_http import FetchError, SafeFetcher
+from sales_manager.research.safe_http import FetchError, SafeFetcher, TransientFetchError
 from sales_manager.research.service import ResearchService
 from sales_manager.storage import Store, now
 
@@ -96,6 +96,40 @@ def test_unavailable_first_site_keeps_original_link(service, provider):
     service._company(pid, SearchResult('https://offline.ru/', 'Офлайн', country='Россия', metadata=metadata),
                      True, lambda _: None)
     assert service.store.one('SELECT url FROM companies')['url'] == 'https://offline.ru/'
+
+
+def test_automatic_company_verification_recovers_from_an_unavailable_landing_page(service):
+    pid = service.store.ensure_product('керамзитовый гравий')['id']
+    entry, home, catalog = 'https://buyer.ru/removed', 'https://buyer.ru/', 'https://buyer.ru/catalog'
+    home_page = saved_page(service, 'Наши магазины в России.', url=home)
+    home_page['links'] = [catalog, entry]
+    catalog_page = saved_page(service, 'Поставляем керамзитовый гравий.', ['sales@buyer.ru'], catalog)
+    service.store.set_setting('search.page_limit', 3)
+    service._page = Mock(side_effect=[TransientFetchError('Превышено время загрузки.'), home_page, catalog_page])
+    task = {'phase': 'company', 'manual': False,
+            'result': SearchResult(entry, 'Результат поиска', country='Россия').to_dict()}
+
+    result = service._run('companies', pid, ['Россия'], [task], {}, lambda _: None, None)
+
+    assert result['status'] == 'complete'
+    assert [call.args[0] for call in service._page.call_args_list] == [entry, home, catalog]
+    company = service.store.one('SELECT id,url FROM companies')
+    fit = service.store.one('SELECT status,source_ids FROM company_fit WHERE company_id=?', (company['id'],))
+    assert company['url'] == home and fit['status'] == 'FIT'
+    assert catalog_page['source_id'] in json.loads(fit['source_ids'])
+    assert [row['email'] for row in company_emails(service.store, company['id'])] == ['sales@buyer.ru']
+
+
+def test_automatic_company_fallback_rejects_an_unrelated_homepage(service):
+    pid = service.store.ensure_product('керамзитовый гравий')['id']
+    entry = 'https://buyer.ru/removed'
+    unrelated = saved_page(service, 'Поставляем керамзитовый гравий.', ['sales@different.ru'], 'https://different.ru/')
+    service._page = Mock(side_effect=[FetchError('Страница удалена.'), unrelated])
+    service._company(pid, SearchResult(entry, 'Результат поиска', country='Россия'), False, lambda _: None)
+    fit = service.store.one('SELECT status,reason,source_ids FROM company_fit')
+    assert fit['status'] == 'INSUFFICIENT_EVIDENCE'
+    assert 'Страница удалена' in fit['reason'] and 'сайт другой организации' in fit['reason']
+    assert unrelated['source_id'] not in json.loads(fit['source_ids'])
 
 
 @pytest.mark.parametrize('kind', [None, 17, False, {}, {'Organization': True}, [None, 17, {}]])

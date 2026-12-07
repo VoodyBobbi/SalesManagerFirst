@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      live_sources:
+        description: Run the keyless public-source integration check
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,23 +49,82 @@ jobs:
             dist/SHA256SUMS.txt
             dist/release-info.json
 
+  live-sources:
+    if: github.event_name == 'workflow_dispatch' && inputs.live_sources
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Fetch and verify public market data
+        run: |
+          python packaging/check_public_statistics.py build/public-statistics.json
+          if ($LASTEXITCODE -eq 2) {
+            Write-Output '::warning::Public statistics temporarily unavailable. Live integration is inconclusive.'
+            exit 0
+          }
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Public-statistics-live
+          path: build/public-statistics.json
+
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
-    runs-on: windows-latest
+    runs-on: [self-hosted, Windows, X64, commercial-signing]
+    environment: commercial-release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v5
         with:
           name: SalesManagerFirst-Windows-x64
           path: dist
-      - name: Publish verified build
+      - name: Sign verified build
+        env:
+          SIGNING_THUMBPRINT: ${{ vars.CODE_SIGNING_THUMBPRINT }}
+        run: |
+          $info = Get-Content dist/release-info.json -Raw | ConvertFrom-Json
+          if ($env:GITHUB_REF_NAME -cne "v$($info.version)") { throw 'Tag does not match the EXE version.' }
+          $exe = (Resolve-Path dist/SalesManagerFirst.exe).Path
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($hash -cne $info.exe_sha256 -or (Get-Content dist/SHA256SUMS.txt -Raw).Trim() -cne "$hash  SalesManagerFirst.exe") {
+            throw 'Release checksum mismatch.'
+          }
+          if (!$env:SIGNING_THUMBPRINT) { throw 'Commercial release requires a code-signing certificate.' }
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+          $tool = Get-ChildItem $sdk -Filter signtool.exe -Recurse |
+            Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$tool) { throw 'Windows SDK SignTool was not found.' }
+          ./packaging/sign-exe.ps1 -Exe $exe -Thumbprint $env:SIGNING_THUMBPRINT -SignTool $tool.FullName
+          ./packaging/verify-exe.ps1 -Exe $exe
+          $info.exe_sha256 = (Get-FileHash $exe -Algorithm SHA256).Hash
+          $info.exe_bytes = (Get-Item $exe).Length
+          $info.authenticode_status = 'Valid'
+          "$($info.exe_sha256)  SalesManagerFirst.exe" | Set-Content dist/SHA256SUMS.txt -Encoding Ascii
+          $info | ConvertTo-Json | Set-Content dist/release-info.json -Encoding UTF8
+      - name: Publish signed build
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           $info = Get-Content dist/release-info.json -Raw | ConvertFrom-Json
+          $signature = Get-AuthenticodeSignature dist/SalesManagerFirst.exe
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) { throw 'Commercial signature verification failed.' }
           if ($env:GITHUB_REF_NAME -cne "v$($info.version)") { throw 'Tag does not match the EXE version.' }
           $hash = (Get-FileHash dist/SalesManagerFirst.exe -Algorithm SHA256).Hash
           $checksum = (Get-Content dist/SHA256SUMS.txt -Raw).Trim()

@@ -41,6 +41,7 @@ def window(qtbot, tmp_path, monkeypatch):
     view.startup_mail_timer.stop()
     qtbot.addWidget(view)
     view.show()
+    qtbot.waitUntil(lambda: not view._credential_loading)
     yield view
     qtbot.waitUntil(lambda: not isValid(view) or not view.workers, timeout=5000)
     if isValid(view):
@@ -53,6 +54,7 @@ def test_old_gigachat_response_cannot_restore_balance_after_change(window, qtbot
     entered, release = threading.Event(), threading.Event()
     window.giga_key.setText('old-test-key')
     assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     window.store.set_setting('ai.balance', {'balance': [{'value': 123}]})
     window.store.set_setting('ai.checked_at', 'old-date')
 
@@ -73,9 +75,11 @@ def test_old_gigachat_response_cannot_restore_balance_after_change(window, qtbot
     else:
         window.ai_scope.setCurrentText('GIGACHAT_API_B2B')
     assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     if change == 'key_back':
         window.giga_key.setText('old-test-key')
         assert window.save_settings()
+        qtbot.waitUntil(lambda: not window._credential_saving)
     assert window.store.get_setting('ai.balance') is None
     assert window.store.get_setting('ai.checked_at') == ''
     assert window.ai_status.text().startswith('Не работает')
@@ -87,16 +91,48 @@ def test_old_gigachat_response_cannot_restore_balance_after_change(window, qtbot
     assert 'ошибка прежнего подключения' not in window.ai_status.text()
 
 
-def test_queued_check_with_old_generation_does_not_issue_requests(window, monkeypatch):
+def test_queued_check_with_old_generation_does_not_issue_requests(window, monkeypatch, qtbot):
     window.giga_key.setText('old-test-key')
     assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     old_generation = window.store.get_setting('ai.connection_generation')
     window.giga_key.setText('new-test-key')
     assert window.save_settings()
+    qtbot.waitUntil(lambda: not window._credential_saving)
     def unexpected(*args, **kwargs):
         raise AssertionError('Запрос прежнего подключения запущен после его замены')
     monkeypatch.setattr(window.ai, '_request', unexpected)
     assert 'прежнего подключения' in window.ai.test(expected_generation=old_generation)
+
+
+def test_slow_protected_write_leaves_the_event_loop_running(window, monkeypatch, qtbot):
+    from PySide6.QtCore import QTimer
+
+    entered, release = threading.Event(), threading.Event()
+    main_thread = threading.get_ident()
+    original_set = window.secrets.set
+    timer_fired = []
+
+    def store_key(key, value):
+        assert threading.get_ident() != main_thread
+        entered.set()
+        assert release.wait(5)
+        original_set(key, value)
+
+    monkeypatch.setattr(window.secrets, 'set', store_key)
+    window.giga_key.setText('isolated-slow-credential')
+    assert window.save_settings()
+    try:
+        qtbot.waitUntil(entered.is_set)
+        QTimer.singleShot(10, lambda: timer_fired.append(True))
+        qtbot.waitUntil(lambda: bool(timer_fired))
+        assert not window.save_settings_button.isEnabled()
+        assert window.secrets.get('gigachat_key') == ''
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not window._credential_saving)
+    assert window.save_settings_button.isEnabled()
+    assert window.secrets.get('gigachat_key') == 'isolated-slow-credential'
 
 
 def test_settings_buttons_keep_provider_and_save_actions_independent(window, qtbot, monkeypatch):

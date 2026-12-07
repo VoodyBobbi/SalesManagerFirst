@@ -11,7 +11,8 @@ from sales_manager.research.safe_http import DnsFetchError, FetchError, FetchRes
 from sales_manager.research.service import ResearchService
 from sales_manager.research.statistics import (
     RETAIL_TABLES, STATISTICS_SOURCES, ContractRegister, ExchangeRegister, RetailIndexReport, PublishedSalesReport,
-    _retail_index_rows, exchange_trades, retail_index_snapshot_facts, retail_table_facts, statistics_facts,
+    _retail_index_rows, exchange_trades, retail_index_snapshot_facts, retail_table_facts,
+    statistics_candidates, statistics_facts,
     TradeWorkbookRegister, trade_workbook_facts, validate_retail_excerpt,
 )
 from sales_manager.storage import Store
@@ -112,7 +113,7 @@ def test_retail_pdf_uses_previous_year_index_with_unchanged_scope():
                                       page, date(2026, 11, 28)))
 
 
-def test_statistical_dns_failure_uses_same_publisher_then_current_snapshot(tmp_path, monkeypatch):
+def test_statistical_dns_failure_uses_candidate_then_labels_current_snapshot(tmp_path, monkeypatch):
     import sales_manager.research.service as orchestration
 
     class Clock(datetime):
@@ -121,6 +122,7 @@ def test_statistical_dns_failure_uses_same_publisher_then_current_snapshot(tmp_p
             return cls(2026, 11, 29, tzinfo=tz)
 
     report = next(source for source in STATISTICS_SOURCES.values() if isinstance(source, RetailIndexReport))
+    document = 'https://www.stat.tj/wp-content/uploads/2026/10/retail-2026.pdf'
     monkeypatch.setattr(orchestration, 'datetime', Clock)
     with closing(Store(tmp_path / 'research.sqlite3')) as store:
         service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
@@ -131,13 +133,17 @@ def test_statistical_dns_failure_uses_same_publisher_then_current_snapshot(tmp_p
             raise DnsFetchError('Временная ошибка DNS')
 
         monkeypatch.setattr(service.fetcher, 'fetch_statistics_pdf', fetch)
+        monkeypatch.setattr(service.fetcher, 'fetch_document', lambda url: FetchResult(
+            url, 200, f'<a href="{document}">Основные показатели торговли и услуг 2026</a>'.encode()))
         countries = [report.country]
         provider = service._providers()['rss']
         task = service._market_feed_task(report.url, 'retail_table', report.country, countries)
         service._run('market', None, countries, [task], {'rss': provider}, lambda _message: None, None)
-        assert urls == [report.url, report.alternate_url]
+        assert urls == [document]
         assert store.one('SELECT COUNT(*) AS n FROM market_observations')['n'] == len(report.snapshot.rows)
-        assert store.one('SELECT url FROM sources')['url'] == report.url
+        source = store.one('SELECT url,title,text FROM sources')
+        assert source['url'] != report.url and 'Исторический снимок' in source['title']
+        assert f'Встроенный исторический снимок · 2025 · SHA-256 {report.snapshot.sha256}' in source['text']
         assert store.one('SELECT status FROM job_queue')['status'] == 'done'
         assert not retail_index_snapshot_facts(report, date(2027, 1, 1))
 
@@ -244,6 +250,25 @@ def test_public_sales_table_keeps_sample_period_and_separate_card_counts():
         assert not validate_retail_excerpt({**stored, 'value': 800})
 
 
+def test_next_uzum_publication_validates_new_url_and_sample_date():
+    report = next(source for source in STATISTICS_SOURCES.values() if isinstance(source, PublishedSalesReport))
+    today = date(2027, 11, 28)
+    document = report.url + 'novoe-issledovanie/'
+    catalog = f'''<a href="https://another.example/novoe-issledovanie/">Аналитика Uzum Market</a>
+        <a href="{document}">Продажи и спрос на Uzum Market</a>'''
+    assert statistics_candidates(report, catalog, today) == [(document, None)]
+    headers = ''.join(f'<th>{label}</th>' for label in report.tables[0].heading)
+    article = f'''<p>7 ноября 2027 года мы собрали данные SellerPro.</p><table>
+        <tr>{headers}</tr><tr><td>Подсолнечное масло</td><td>50</td><td>40</td></tr></table>'''
+    fact, = statistics_facts(article.encode(), report, today)['растительное масло']
+    assert fact['period'] == 'P30D/2027-11-07'
+    row = {**fact, 'name': 'растительное масло', 'url': document,
+           'text': f"Документ статистики · {document}\nДата отбора · 2027-11-07\n{fact['excerpt']}"}
+    assert validate_retail_excerpt(row) == fact['excerpt']
+    with pytest.raises(FetchError):
+        statistics_facts(article.replace('2027', '2028').encode(), report, today)
+
+
 def test_contract_register_counts_distinct_signed_goods_and_retains_the_evidence(tmp_path, monkeypatch):
     report = next(source for source in STATISTICS_SOURCES.values() if isinstance(source, ContractRegister))
     book = Workbook()
@@ -279,11 +304,15 @@ def test_contract_register_counts_distinct_signed_goods_and_retains_the_evidence
     store = Store(tmp_path / 'contracts.sqlite3')
     try:
         service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+        download = report.url + f'/resource/12345678-0000-0000-0000-123456789abc/download/contracte-{stamp.year}.xlsx'
 
         def fetch(url, *, max_bytes):
             assert max_bytes == report.max_bytes
+            assert url == download
             return FetchResult(url, 200, stream.getvalue())
 
+        monkeypatch.setattr(service.fetcher, 'fetch_document', lambda url: FetchResult(
+            url, 200, f'<a href="{download}">Contracte {stamp.year}</a>'.encode()))
         monkeypatch.setattr(service.fetcher, 'fetch_spreadsheet', fetch)
         countries = [report.country]
         task = service._market_feed_task(report.url, 'retail_table', report.country, countries)

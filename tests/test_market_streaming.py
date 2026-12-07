@@ -303,6 +303,28 @@ def test_repeated_adapter_failures_defer_only_its_lane(market, monkeypatch):
         AND json_extract(payload,'$.provider')='unavailable'""")
 
 
+def test_saved_backoff_keeps_market_tasks_for_later_without_retiring_them(market, monkeypatch):
+    store, research = market
+    countries = ['Молдова']
+    signature = json.dumps(countries, ensure_ascii=False)
+    run = store.execute("""INSERT INTO job_runs(kind,status,countries,created_at,updated_at)
+        VALUES('market','paused',?,?,?)""", (signature, now(), now()))
+    start = time.time()
+    cooled = {'phase': 'search', 'provider': 'unavailable', 'query': 'paused', 'country': countries[0]}
+    research._enqueue(run, {**cooled, 'query': 'previous-failure', 'adapter_attempted_at': start,
+                            'adapter_failure_streak': module.ADAPTER_MAX_FAILURES, 'lane_ready_at': start + 300})
+    store.execute("UPDATE job_queue SET status='failed' WHERE run_id=?", (run,))
+    research._enqueue(run, cooled)
+    research._enqueue(run, {**cooled, 'provider': 'healthy', 'query': 'alternative'})
+    visits = []
+    monkeypatch.setattr(research, '_handle', lambda _run, _product, task, *_: visits.append(task['query']))
+    research._run('market', None, countries, [], {'unavailable': object(), 'healthy': object()},
+                  lambda _: None, None, run_id=run)
+    assert visits == ['alternative']
+    assert store.one("""SELECT status FROM job_queue WHERE run_id=? AND
+        json_extract(payload,'$.query')='paused'""", (run,))['status'] == 'deferred'
+
+
 def test_full_region_does_not_suppress_followups_for_another_market(market, monkeypatch):
     store, research = market
     countries = ['Россия', 'Молдова']

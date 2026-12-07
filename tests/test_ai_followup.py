@@ -165,6 +165,7 @@ def test_company_card_keeps_manual_draft_after_automated_fit(buyer, qtbot):
     store, ai, pid, cid, sid, extra, quote, result, calls = buyer
     parent = QWidget()
     parent.ai, parent.secrets = ai, Keys()
+    parent.has_saved_credential = lambda key: bool(parent.secrets.get(key))
     parent.refresh_companies = lambda: None
 
     def submit(task, done, *, finished, **options):

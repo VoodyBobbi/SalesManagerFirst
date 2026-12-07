@@ -1,6 +1,8 @@
 """Confirmation depth is separate from discovery expansion and has its own budget."""
 import json
+import time
 from collections import Counter
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from sales_manager.research import service as module
@@ -85,6 +87,53 @@ def test_confirmation_budget_is_bounded_even_with_many_thin_goods(tmp_path, monk
         for _ in range(30):
             research._confirm_discovered_market_signals(run, ['Россия'], providers, set())
         assert len(confirmation_tasks(store)) == module.MARKET_CONFIRMATION_LIMIT
+    finally:
+        store.close()
+
+
+def test_confirmation_earns_more_budget_only_from_new_exact_target_facts(tmp_path, monkeypatch):
+    rows = [{'name': f'Товар {index}', 'index_inputs': [dict(country='Россия', index=65,
+             independent_publishers=1, independent_events=1, activity_sources=[])]} for index in range(10)]
+    store, research, run = make_service(tmp_path, monkeypatch, rows)
+    try:
+        providers = {'exa': object(), 'tavily': object()}
+        for _ in range(module.MARKET_CONFIRMATION_LIMIT):
+            assert research._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+        assert not research._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+        task = json.loads(confirmation_tasks(store)[0]['payload'])
+        product = store.ensure_product(task['confirmation_product'])
+        source = store.put_source('https://new-confirmation.example/report', 'Отчёт', 'Измерение', now())
+        research._enqueue(run, {'phase': 'market_page', 'result': SearchResult(
+            'https://new-confirmation.example/report', 'Отчёт', metadata={
+                'market_source_id': source, 'signal_confirmation': product['name'],
+                'signal_confirmation_country': 'Россия', 'signal_confirmation_adapter': task['provider'],
+                'signal_confirmation_key': 'one-query',
+            }).to_dict()})
+        store.execute("UPDATE job_queue SET status='done' WHERE task_key LIKE 'market_page:%'")
+        store.execute('''INSERT INTO market_observations(product_id,source_id,metric,value,unit,period,country,
+            published_at,excerpt,measured,event_key,created_at,approximate)
+            VALUES(?,?,'sales_growth',10,'percent',?,'Россия',?,'Измерение',1,'new-event',?,1)''',
+            (product['id'], source, str(datetime.now(timezone.utc).year), now(), now()))
+        assert not research._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+        store.execute("UPDATE market_observations SET approximate=0 WHERE event_key='new-event'")
+        assert research._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+        assert research._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+        assert not research._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+    finally:
+        store.close()
+
+
+def test_confirmation_uses_alternative_while_preferred_lane_is_cooling(tmp_path, monkeypatch):
+    rows = [{'name': 'Мука', 'index_inputs': [dict(country='Узбекистан', index=65,
+             independent_publishers=1, independent_events=1, activity_sources=[])]}]
+    store, research, run = make_service(tmp_path, monkeypatch, rows)
+    try:
+        research._market_cooldown = {('adapter', 'exa'): time.time() + 300}
+        research._market_metrics = {'useful': Counter(exa=12), 'counts': Counter()}
+        providers = {'exa': object(), 'rss': SimpleNamespace(search=lambda: None)}
+        assert research._confirm_discovered_market_signals(run, ['Узбекистан'], providers, set())
+        task, = [json.loads(row['payload']) for row in confirmation_tasks(store)]
+        assert task['provider'] == 'rss'
     finally:
         store.close()
 

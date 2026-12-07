@@ -182,7 +182,7 @@ def test_force_close_is_offered_only_after_wait_and_needs_confirmation(window, q
         assert not exit_calls
         monkeypatch.setattr(app, 'confirm', lambda *args: True)
         window.force_close_button.click()
-        assert exit_calls == [0]
+        assert exit_calls == [1]
     finally:
         gate.set()
     qtbot.waitUntil(lambda: not window.isVisible())

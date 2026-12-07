@@ -118,6 +118,7 @@ def test_locked_dpapi_file_allows_startup_and_unrelated_settings(tmp_path, monke
         window = app.Window(store=store, secrets=keys)
         qtbot.addWidget(window)
         window.tabs.setCurrentIndex(2)
+        qtbot.waitUntil(lambda: not window._credential_loading)
         assert window.giga_key.text() == '' and 'недоступен' in window.giga_key.toolTip()
         window.sender_name.setText('Новая компания')
         window.save_settings_button.click()

@@ -25,6 +25,23 @@ def test_explaining_material_use_does_not_make_the_publisher_a_buyer():
     assert evaluate_fit('мука', [page], {}, 'Россия')['status'] == 'FIT'
 
 
+@pytest.mark.parametrize(('title', 'text', 'accepted'), [
+    ('Dale ceramice. Cumpără în Moldova', 'Colecțiile actuale reunesc dale ceramice pentru terase.', True),
+    ('Tendințe în design', 'Colecțiile actuale reunesc dale ceramice pentru terase.', False),
+    ('Despre companie', 'Comercializăm dale ceramice pentru terase.', True),
+    ('Despre companie', 'Nu comercializăm dale ceramice pentru terase.', False),
+    ('Despre companie', 'Clienții noștri spun: «Comercializăm dale ceramice pentru terase».', False),
+])
+def test_romanian_assortment_requires_company_activity(title, text, accepted):
+    url = 'https://supplier.md/catalog'
+    page = {'url': url, 'title': title, 'text': text, 'source_id': 1}
+    result = evaluate_fit('dale ceramice', [page], {}, 'Молдова')
+    assert (result['status'] == 'FIT') is accepted
+    if accepted:
+        fact, = result['profile']['activities']
+        assert (fact['code'], fact['source_url'], fact['source_id']) == ('documented_assortment', url, 1)
+
+
 def test_documented_application_requires_independent_evidence_and_owned_process():
     product = 'керамическая мембрана'
     publication = 'Керамическая мембрана используется при очистке промышленных стоков.'

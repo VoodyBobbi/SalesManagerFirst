@@ -2,21 +2,34 @@
 import hashlib
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from sales_manager.research.access import provider_access, verify_free_access
+from sales_manager.research.access import PROOF_TTL, free_access_allowed, provider_access, verify_free_access
 from sales_manager.research.registry import ADAPTERS
 from sales_manager.research.service import ResearchService
 from sales_manager.storage import Store
 
 
 def tavily_proof(allowed=True):
+    checked_at = time.time()
     return {
         'provider': 'tavily', 'allowed': allowed, 'key_valid': True, 'remaining': 10,
         'key_hash': hashlib.sha256(b'key').hexdigest(),
-        'checked_at': time.time(), 'expires_at': time.time() + 600,
+        'checked_at': checked_at, 'expires_at': checked_at + PROOF_TTL,
         'proof_version': 'free-access-v2', 'billing_mode': 'free_no_overage',
         'billing_scope': 'tavily/search', 'search_cost': 1,
     }
+
+
+def test_tavily_proof_expires_at_exact_deadline():
+    stamp = 1_800_000_000.0
+    with patch('sales_manager.research.access.time.time', return_value=stamp):
+        proof = tavily_proof()
+    with patch('sales_manager.research.access.time.time', return_value=stamp + PROOF_TTL - .001):
+        assert free_access_allowed('tavily', 'key', proof)
+        assert not free_access_allowed('tavily', 'key', {**proof, 'expires_at': stamp + PROOF_TTL + .001})
+    with patch('sales_manager.research.access.time.time', return_value=stamp + PROOF_TTL):
+        assert not free_access_allowed('tavily', 'key', proof)
 
 
 def state(**changes):

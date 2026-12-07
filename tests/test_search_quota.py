@@ -50,7 +50,7 @@ def test_tavily_only_returns_credits_for_known_unbilled_outcomes(tmp_path, monke
     import time
     from sales_manager.research import service as module
     from sales_manager.research.access import verify_free_access
-    from sales_manager.research.providers import QuotaError, RateLimitError, TavilyProvider, TransientProviderError
+    from sales_manager.research.providers import QuotaError, RateLimitError, TavilyProvider, TransientProviderError, UncertainDispatchError
     from sales_manager.storage import Store
 
     store = Store(tmp_path / 'quota.sqlite3')
@@ -80,7 +80,7 @@ def test_tavily_only_returns_credits_for_known_unbilled_outcomes(tmp_path, monke
     request = Mock(side_effect=error, return_value={'results': []})
     monkeypatch.setattr(module, 'json_http', request)
     if error is not None:
-        with pytest.raises(type(error)):
+        with pytest.raises(UncertainDispatchError if outcome == 'timeout_after_send' else type(error)):
             provider.search('ноутбуки', 'Россия')
     else:
         assert provider.search('ноутбуки', 'Россия') == []
@@ -89,6 +89,7 @@ def test_tavily_only_returns_credits_for_known_unbilled_outcomes(tmp_path, monke
     assert proof['remaining'] == remaining
 
     if outcome == 'timeout_after_send':
+        service._active_run_id = 42  # New run, same unknown dispatch.
         with pytest.raises(module.ProviderError, match='ещё не подтверждён'):
             provider.search('ноутбуки', 'Россия')
         request.assert_called_once()
@@ -97,6 +98,9 @@ def test_tavily_only_returns_credits_for_known_unbilled_outcomes(tmp_path, monke
         request.return_value = account
         assert service._verify_access('tavily', 'test-key')['remaining'] == 9
         assert request.call_args.args == ('GET', 'https://api.tavily.com/usage')
+        request.return_value = {'results': []}
+        assert provider.search('фильтры', 'Россия') == []
+        assert request.call_args.args == ('POST', 'https://api.tavily.com/search')
     store.close()
 
 
@@ -135,6 +139,32 @@ def test_unproven_billing_blocks_source_regardless_of_quota(tmp_path, balance):
     keys['tavily_key'] = 'rotated-secret'
     assert service.provider_status('tavily')['quota'] is None
     store.close()
+
+
+def test_tavily_check_only_reads_free_allowance(tmp_path, monkeypatch):
+    from sales_manager.research.service import ResearchService
+    from sales_manager.storage import Store
+
+    store = Store(tmp_path / 'quota.sqlite3')
+    service = ResearchService(store, Mock(get=lambda _name: 'test-key'))
+    inspection = Mock(return_value={
+        'key': {'limit': 10, 'usage': 2},
+        'account': {'current_plan': 'Researcher', 'plan_limit': 1000, 'plan_usage': 2,
+                    'paygo_limit': 0, 'paygo_usage': 0},
+    })
+    search = Mock(side_effect=AssertionError('The test button may not make a search.'))
+    monkeypatch.setattr(service, '_access_request', inspection)
+    monkeypatch.setattr(service, '_json', search)
+    try:
+        assert 'Остаток: 8' in service.test_provider('tavily')
+        inspection.assert_called_once()
+        assert inspection.call_args.args == ('GET', 'https://api.tavily.com/usage')
+        search.assert_not_called()
+        state = service.provider_status('tavily')
+        assert state['quota'] == 8 and state['status'] == 'Доступ подтверждён'
+        assert state['operation_verified'] is False
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize(('plan_usage', 'key_usage', 'expected'), [(990, 1, 9), (1, 8, 1)])

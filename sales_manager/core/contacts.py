@@ -70,7 +70,11 @@ def email_purpose(value):
 
 def company_emails(store, company_id):
     rows = store.query("SELECT value FROM company_contacts WHERE company_id=? AND kind='email' ORDER BY id", (company_id,))
-    values = {normalize_email(row['value']) for row in rows if is_contact_email(row['value'])}
+    return ranked_contact_emails(row['value'] for row in rows)
+
+
+def ranked_contact_emails(values):
+    values = {normalize_email(value) for value in values if is_contact_email(value)}
     return [{'email': value, 'purpose': email_purpose(value)[1]} for value in sorted(values, key=lambda v: (email_purpose(v)[0], v))]
 
 
