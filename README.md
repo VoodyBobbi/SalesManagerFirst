@@ -56,5 +56,5 @@ py -3.12 -m venv .venv
 
 ## Данные пользователя
 
-Рабочая база расположена в `%LOCALAPPDATA%\Argon\SalesManagerFirst\sales.sqlite3`. Ключи и пароли хранятся отдельно в Windows Credential Manager. При системном сбое записи Windows шифрует их через DPAPI для текущей учётной записи в папке `credentials`. Ход поиска и ошибки записываются в `%LOCALAPPDATA%\Argon\SalesManagerFirst\logs\app.log`.
+Рабочая база расположена в `%LOCALAPPDATA%\Argon\SalesManagerFirst\sales.sqlite3`. Ключи и пароли хранятся в Windows Credential Manager. При системном сбое записи приложение сохраняет в SQLite только шифротекст Windows DPAPI, привязанный к текущей учётной записи. Прежние файлы из `credentials` переносятся при запуске. Ход поиска и ошибки записываются в `%LOCALAPPDATA%\Argon\SalesManagerFirst\logs\app.log`.
 

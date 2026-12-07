@@ -59,6 +59,31 @@ def test_unknown_product_keeps_sales_purchasing_production_and_commercial_use(se
     assert all(any(role in query for query in queries)
                for role in ('магазин', 'дистрибьютор', 'закупка', 'переработчик', 'коммерческое применение'))
 
+@pytest.mark.parametrize(('product', 'keywords', 'statement', 'rule'), [
+    ('полиэфирная сетка', 'Ключевые слова для поиска компании: продажа; полиэфирная сетка',
+     'Закупаем полиэфирную сетку для нашего производства.', 'documented_purchase'),
+    ('peliculă antireflex', 'Cuvinte cheie: distribuim peliculă antireflex',
+     'Folosim peliculă antireflex.', 'documented_use'),
+    ('ceramic fuses', 'Keywords: catalogue ceramic fuses',
+     'We sell ceramic fuses.', 'documented_assortment'),
+])
+def test_keyword_lists_need_independent_commercial_evidence(product, keywords, statement, rule):
+    from sales_manager.research.fit_rules import evaluate_fit
+    page = {'url': 'https://company.example/', 'source_id': 1, 'text': keywords}
+    assert evaluate_fit(product, [page], {}, '')['status'] != 'FIT'
+    assert evaluate_fit(product, [dict(page, text=keywords + '\n' + statement)], {}, '')['profile']['rule'] == rule
+
+def test_own_sale_statement_takes_precedence_over_a_matching_sector():
+    from sales_manager.research.fit_rules import evaluate_fit
+
+    text = 'Наш магазин стройматериалов работает круглый год.'
+    page = {'url': 'https://company.example/', 'source_id': 1, 'text': text}
+    assert evaluate_fit('краска', [page], {}, '')['profile']['rule'] == 'activity:construction'
+    page['text'] += '\nУ нас можно купить краску, валики и готовые грунтовки.'
+    result = evaluate_fit('краска', [page], {}, '')
+    assert result['profile']['rule'] == 'documented_assortment'
+    assert 'можно купить' in result['reason']
+
 
 def test_foreign_product_application_requires_an_affirmative_link_to_the_product():
     product = 'peliculă antireflex'

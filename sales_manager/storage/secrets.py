@@ -1,18 +1,16 @@
 """Windows credentials with local DPAPI protection if the vault cannot write."""
 import ctypes
 import hashlib
-import os
+import re
+import sqlite3
 import sys
-import tempfile
 import threading
 from ctypes import wintypes
 
 from sales_manager.core.diagnostics import log_exception
 
-from .store import app_data_directory
-
-
 _VAULT_WRITE_UNAVAILABLE = {8, 14, 1312, 1450, 1455}
+_LEGACY_FILE = re.compile(r'([a-f0-9]{64})\.dpapi')
 
 
 class _UnavailableCredential(RuntimeError):
@@ -54,7 +52,7 @@ class Secrets:
     credential_names = ('gigachat_key', 'tavily_key', 'exa_key', 'serper_key',
                          'firecrawl_key', 'jina_key', 'mail_password')
 
-    def __init__(self, service=None, *, defer_restriction=False):
+    def __init__(self, store, service=None, *, defer_restriction=False):
         if service:
             self.service = service
         if sys.platform != 'win32':
@@ -64,7 +62,8 @@ class Secrets:
         # keyring defaults to enterprise persistence, which may roam with a
         # domain profile. Keep new/updated entries on this computer only.
         self.backend.persist = 'local machine'
-        self._directory = app_data_directory() / 'credentials'
+        self.store = store
+        self._directory = store.path.parent / 'credentials'
         self.warnings = []
         self._read_failures = {}
         self._restriction_pending = True
@@ -76,8 +75,53 @@ class Secrets:
         if getattr(self, '_restriction_pending', False):
             with self._initialization_lock:
                 if self._restriction_pending:
+                    self._migrate_legacy_files()
                     self._restrict_existing_entries()
                     self._restriction_pending = False
+
+    def _migrate_legacy_files(self):
+        """Copy the existing ciphertext before removing its old location."""
+        try:
+            if self._directory.is_symlink() or self._directory.is_junction():
+                return
+            paths = tuple(self._directory.iterdir())
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            log_exception('Чтение прежнего хранилища ключей Windows', error)
+            return
+
+        db = self.store.db
+        migrated = []
+        try:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                for path in paths:
+                    match = _LEGACY_FILE.fullmatch(path.name)
+                    if not match or path.is_symlink() or not path.is_file():
+                        continue
+                    try:
+                        content = self._legacy_content(path)
+                    except _UnavailableCredential as error:
+                        log_exception('Перенос прежней зашифрованной записи Windows', error)
+                        continue
+                    if content is not None:
+                        db.execute('INSERT OR IGNORE INTO protected_credentials VALUES(?,?)',
+                                   (bytes.fromhex(match[1]), content))
+                        migrated.append(path)
+        except (OSError, sqlite3.Error) as error:
+            log_exception('Перенос защищённых ключей в базу', error)
+            return
+        for path in migrated:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                log_exception('Удаление перенесённой зашифрованной записи Windows', error)
+        try:
+            self._directory.rmdir()
+        except OSError:
+            # Unknown or inaccessible entries stay in place for a later launch.
+            pass
 
     def _restrict_existing_entries(self):
         """Restrict older app entries without deleting or relocating credentials.
@@ -153,7 +197,7 @@ class Secrets:
             self._read_failures[key] = message
 
     @staticmethod
-    def _local_content(path):
+    def _legacy_content(path):
         try:
             return path.read_bytes()
         except FileNotFoundError:
@@ -161,25 +205,40 @@ class Secrets:
         except OSError as error:
             raise _UnavailableCredential('Файл ключа Windows недоступен. Проверьте доступ и повторите.') from error
 
+    def _legacy_path(self, target):
+        return self._directory / (target.hex() + '.dpapi')
+
+    def _target(self, key):
+        return hashlib.sha256(f'{self.service}\0{key}'.encode('utf-8')).digest()
+
+    def _local_record(self, target):
+        row = self.store.one('SELECT protected FROM protected_credentials WHERE target=?', (target,))
+        if row is not None:
+            return True, row['protected']
+        content = self._legacy_content(self._legacy_path(target))
+        return content is not None, content
+
     def snapshot(self, key):
         """Keep the encrypted local record for rollback, including corrupt data."""
         self.initialize()
         from keyring.backends.Windows import pywintypes
 
-        path, entropy = self._local_entry(key)
+        target = self._target(key)
         try:
-            content = self._local_content(path)
-            if content is None:
+            local, content = self._local_record(target)
+            if not local:
                 try:
                     value = self.backend.get_password(self.service, key) or ''
                 except (OSError, UnicodeError, pywintypes.error) as error:
                     raise _UnavailableCredential('Не удалось прочитать ключ Windows Credential Manager.') from error
-            else:
+            elif content is not None:
                 try:
-                    value = _protect(content, entropy, decrypt=True).decode('utf-8')
+                    value = _protect(content, target, decrypt=True).decode('utf-8')
                 except (OSError, UnicodeError) as error:
-                    self._record_read_failure(key, 'Файл ключа Windows не расшифрован. Введите новый ключ.', error)
+                    self._record_read_failure(key, 'Ключ Windows не расшифрован. Введите новый ключ.', error)
                     return None, content
+            else:
+                value = ''
         except _UnavailableCredential as error:
             self._record_read_failure(key, str(error), error)
             raise
@@ -191,49 +250,37 @@ class Secrets:
         if content is None:
             self.set(key, value)
         else:
-            path, _ = self._local_entry(key)
-            if self._local_content(path) != content:
-                self._write_local(path, content)
+            target = self._target(key)
+            if self._local_record(target)[1] != content:
+                self._write_local(target, content)
 
-    def _local_entry(self, key):
-        entropy = hashlib.sha256(f'{self.service}\0{key}'.encode('utf-8')).digest()
-        return self._directory / (entropy.hex() + '.dpapi'), entropy
+    def _write_local(self, target, protected):
+        self._change_local(
+            'INSERT INTO protected_credentials VALUES(?,?) '
+            'ON CONFLICT(target) DO UPDATE SET protected=excluded.protected', (target, protected))
 
-    @staticmethod
-    def _write_local(path, protected):
-        temporary = None
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
-                temporary = file.name
-                file.write(protected)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary, path)
-        except OSError as error:
-            raise RuntimeError('Не удалось сохранить ключ в защищённом хранилище Windows.') from error
-        finally:
-            if temporary is not None and os.path.exists(temporary):
-                try:
-                    os.unlink(temporary)
-                except OSError as error:
-                    log_exception('Удаление временной зашифрованной записи', error)
+    def _change_local(self, sql, params):
+        db = self.store.db
+        if db.in_transaction:
+            db.execute(sql, params)
+        else:
+            with db:
+                db.execute(sql, params)
 
     def set(self, key, value):
         self.initialize()
         if not value:
             self.delete(key)
             return
-        path, entropy = self._local_entry(key)
-        # Once present, this entry is authoritative. Updating it atomically
-        # avoids reviving an older vault copy after a restart or rollback.
-        if self._local_content(path) is None:
+        target = self._target(key)
+        # A local record takes precedence over any older vault copy.
+        if not self._local_record(target)[0]:
             from keyring.backends.Windows import pywintypes
             try:
                 main = self.backend._read_credential(self.service)
-                target = (self.service if main and main['UserName'] == key else
-                          self.backend._compound_name(key, self.service))
-                self.backend._set_password(target, key, value)
+                name = (self.service if main and main['UserName'] == key else
+                        self.backend._compound_name(key, self.service))
+                self.backend._set_password(name, key, value)
                 self._read_failures.pop(key, None)
                 return
             except (OSError, pywintypes.error) as error:
@@ -241,20 +288,24 @@ class Secrets:
                     raise
                 log_exception('Запись службой Windows Credential Manager', error)
         try:
-            protected = _protect(value.encode('utf-8'), entropy)
+            protected = _protect(value.encode('utf-8'), target)
         except OSError as error:
             raise RuntimeError('Не удалось зашифровать ключ средствами Windows.') from error
-        self._write_local(path, protected)
+        self._write_local(target, protected)
         self._read_failures.pop(key, None)
 
     def delete(self, key):
         self.initialize()
         import keyring.errors
-        path, _ = self._local_entry(key)
-        self._local_content(path)
+        target = self._target(key)
+        self._local_record(target)
         try:
             self.backend.delete_password(self.service, key)
         except keyring.errors.PasswordDeleteError:
             pass
-        path.unlink(missing_ok=True)
+        if self._legacy_path(target).exists():
+            # A locked copy may survive migration. Remember the deletion.
+            self._write_local(target, None)
+        else:
+            self._change_local('DELETE FROM protected_credentials WHERE target=?', (target,))
         self._read_failures.pop(key, None)

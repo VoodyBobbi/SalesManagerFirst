@@ -39,11 +39,11 @@ from .registry import ADAPTERS, market_source_names
 from .localized_market import localized_claims, local_product_name, multilingual_market_hint
 from .public_sources import (industry_catalogs, source_urls, public_source_host, navigation_links,
                              published_company_sites, select_navigation, company_directory_documents,
-                             company_sites_from_directory_pdf)
+                             company_sites_from_directory_pdf, research_page_address)
 from .reporting import coverage_message, market_summary, source_coverage
 from .access import (PROOF_TTL, PROOF_VERSION, TAVILY_SEARCH_COST, credential_hash, free_access_allowed,
                      provider_access, reconcile_tavily_allowance, tavily_balance, verify_free_access)
-from .geography import COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, canonical_countries, saved_research_countries
+from .geography import COUNTRY_CODES, COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, canonical_countries, saved_research_countries
 from .market import COUNTRY_PATTERNS, SIGNAL, TRANSACTION, country_from, normalize_search_date
 from .market import (MARKET_ACTIVITY_DAYS, MARKET_RULES_VERSION, _current_fact, article_text, event_key,
                      extract_observations, market_publication_possible, market_declines,
@@ -110,16 +110,16 @@ _TAVILY_ACCESS_CHECKS = set()
 _GDELT_REQUEST_LOCK = threading.Lock()
 _GDELT_REQUEST_CLOCK = {}
 _BUYER_ROLE_QUERIES = {
-    'be': ('аптовы гандаль імпарцёр крама', 'вытворчасць закупкі прымяненне'),
-    'kk': ('көтерме сауда импорттаушы дүкен', 'өндіріс сатып алу қолдану'),
-    'hy': ('մեծածախ ներմուծող խանութ', 'արտադրություն գնումներ կիրառություն'),
-    'az': ('topdansatış idxalçı mağaza', 'istehsal satınalma tətbiq'),
-    'ky': ('дүң соода импорттоочу дүкөн', 'өндүрүш сатып алуу колдонуу'),
-    'ro': ('angro importatori magazine', 'producători achiziții utilizare'),
-    'tg': ('савдои яклухт воридкунанда мағоза', 'истеҳсолот харид истифода'),
-    'tk': ('lomaý söwda importçy dükan', 'önümçilik satyn alyş ulanylyş'),
-    'uz': ('ulgurji savdo importchi doʻkon', 'ishlab chiqarish xarid qoʻllash'),
-    'en': ('distributor importer', 'wholesale retail', 'industry applications procurement'),
+    'be': ('купіць', 'аптовы гандаль', 'закупкі'),
+    'kk': ('сатып алу', 'көтерме сауда', 'өндіріс'),
+    'hy': ('գնել', 'մեծածախ', 'գնումներ'),
+    'az': ('almaq', 'topdansatış', 'satınalma'),
+    'ky': ('сатып алуу', 'дүң соода', 'өндүрүш'),
+    'ro': ('magazin', 'distribuitor', 'achiziții'),
+    'tg': ('харидан', 'савдои яклухт', 'харид'),
+    'tk': ('satyn almak', 'lomaý söwda', 'önümçilik'),
+    'uz': ('sotib olish', 'ulgurji savdo', 'xarid'),
+    'en': ('buy', 'distributor', 'procurement'),
 }
 _MARKET_DEMAND_TERMS = {
     'be': 'продажы аб’ём', 'kk': 'сатылым көлемі', 'hy': 'վաճառքի ծավալ',
@@ -485,9 +485,11 @@ class ResearchService:
                     del _TAVILY_DISPATCHES[scope]
 
     def _provider_request(self, method, url, *, dispatch=None, tavily_binding=None, **kwargs):
-        def request():
-            if tavily_binding is not None and not self._tavily_current(*tavily_binding):
+        def verify_binding():
+            if not self._tavily_current(*tavily_binding):
                 raise InvalidKeyError('Подключение Tavily изменилось.')
+
+        def request():
             if dispatch is not None and not dispatch.set_running_or_notify_cancel():
                 raise Paused('Запрос отменён до отправки.')
             return json_http(method, url, **kwargs)
@@ -495,7 +497,8 @@ class ResearchService:
         probe_deadline = getattr(self, '_probe_deadline', None)
         if self._market_deadline is not None or probe_deadline or getattr(self, '_company_scope', None):
             # Give up the wait promptly on cancellation. A timed-out
-            # transport holds its slot until exit and never writes to SQLite.
+            # transport holds its slot until exit. Keep the SQLite and vault
+            # checks on the caller, which closes its connection on shutdown.
             failure = TransientProviderError('Превышено время ответа источника.',
                                              reason='application_endpoint_deadline')
             busy = TransientProviderError('Все сетевые операции источников временно заняты.',
@@ -511,10 +514,11 @@ class ResearchService:
                     timeout = 8 if probe_deadline else 9
                 else:
                     timeout = 13 if getattr(self, '_company_scope', None) else 30
+                preparation = {'before_start': verify_binding} if tavily_binding is not None else {}
                 return _bounded_call(slots, 'research-provider-http',
                                      timed_request,
                                      min(probe_deadline or math.inf, time.monotonic() + timeout),
-                                     self._check_cancelled, busy, failure)
+                                     self._check_cancelled, busy, failure, **preparation)
             except Paused:
                 if self._market_deadline is not None:
                     cancel_provider_http()
@@ -532,6 +536,8 @@ class ResearchService:
         watcher.start()
         try:
             self._check_cancelled()
+            if tavily_binding is not None:
+                verify_binding()
             result = request()
         except Exception:
             if self._cancel.is_set() and dispatch is None:
@@ -887,7 +893,7 @@ class ResearchService:
         return 'Режим поиска: расширенный' if extended else 'Режим поиска: базовый — без API-ключей'
 
     def _search(self, name, provider, query, country, limit=10, force=False, *, selected_countries=(), channel='',
-                exclude_domains=()):
+                exclude_domains=(), confirmation_product=''):
         topic = clean_text(query)
         if name == 'gdelt' and callable(getattr(provider, 'topic_for', None)):
             translated = provider.topic_for(query)
@@ -907,6 +913,9 @@ class ResearchService:
             key = _key(prefix, [name, topic, scope, limit, credential])
         if exclude_domains:
             key = _key('search:excluded-domains:', [key, sorted(set(exclude_domains))])
+        regional_confirmation = confirmation_product and name == 'rss' and isinstance(provider, RSSProvider)
+        if regional_confirmation:
+            key = _key('rss-confirmation:v1:', [key, confirmation_product])
         cached = None
         if not (force or self._force_refresh):
             cached = self._cache(key)
@@ -947,6 +956,14 @@ class ResearchService:
                     results = provider.market_search(query, scope, limit=limit, discover_hs=True) if isinstance(provider, ComtradeProvider) else provider.market_search(query, scope, limit=limit)
                 elif name == 'gdelt' and company_scope and isinstance(provider, GDELTProvider):
                     results = provider.buyer_search(query, country, limit=limit)
+                elif regional_confirmation:
+                    # Restrict the in-memory feed hits before applying the page
+                    # budget. Otherwise one irrelevant publisher can fill it.
+                    def accept(item):
+                        summary = f'{item.title} {item.snippet}'
+                        return (domain_of(item.url) not in exclude_domains and self._market_confirmation_candidate(
+                            item, summary, confirmation_product, country))
+                    results = provider.search(query, country, limit=limit, accept=accept)
                 elif channel and name == 'overpass' and callable(getattr(type(provider), 'discover', None)):
                     results = provider.discover(query, country, limit=limit, channel=channel)
                 else:
@@ -1252,17 +1269,24 @@ class ResearchService:
                                 for url in industry_catalogs(country, directions))
                     else:
                         tasks.append({'phase': 'search', 'provider': provider, 'query': product_name, 'country': country})
-            for segment in directions:
-                for provider in route:
-                    tasks.append({'phase': 'search', 'provider': provider,
-                                  'query': self._buyer_query(product_name, segment, country), 'country': country})
+            if language == 'ru' or kind in PRODUCTS or re.search(r'[А-Яа-яЁё]', product_name):
+                for segment in directions:
+                    for provider in route:
+                        tasks.append({'phase': 'search', 'provider': provider,
+                                      'query': self._buyer_query(product_name, segment, country), 'country': country})
             if language != 'ru':
                 roles = _BUYER_ROLE_QUERIES.get(language, _BUYER_ROLE_QUERIES['en'])
+                regional = route or [p for p in ('wikidata', 'mediawiki') if p in providers]
                 for index, role in enumerate(roles):
-                    for provider in (*route, *(p for p in ('wikidata', 'mediawiki') if p in providers)):
+                    for provider in regional:
                         tasks.append({'phase': 'search', 'provider': provider, 'query':
                                       f'{localized} {role} {COUNTRY_NAMES[country][-1]}',
-                                      'country': country, 'priority': 2 + index})
+                                      'country': country, 'priority': 1 + index})
+                if language not in ('en', 'ro') and localized == product_name and re.search(r'[A-Za-z]', product_name):
+                    for provider in route:
+                        tasks.append({'phase': 'search', 'provider': provider, 'query':
+                                      f'{product_name} distributor {COUNTRY_ENGLISH[country]}',
+                                      'country': country, 'priority': 1})
             if 'gdelt' in providers:
                 tasks.append({'phase': 'search', 'provider': 'gdelt', 'query': product_name, 'country': country})
         if (route or any(name in providers for name in ('wikidata', 'mediawiki', 'rss'))
@@ -1373,8 +1397,8 @@ class ResearchService:
             log_market('buyer_language_hint', run_id, country=country,
                        source=hint['source'])
             roles = _BUYER_ROLE_QUERIES.get(language, _BUYER_ROLE_QUERIES['en'])
-            for provider in (*route, *(p for p in ('wikidata', 'mediawiki')
-                                        if p in providers and p not in blocked)):
+            regional = route or [p for p in ('wikidata', 'mediawiki') if p in providers and p not in blocked]
+            for provider in regional:
                 for role in roles:
                     self._enqueue(run_id, {'phase': 'search', 'provider': provider,
                         'query': f'{term} {role} {COUNTRY_NAMES[country][-1]}',
@@ -1672,8 +1696,22 @@ class ResearchService:
 
     def _market_adapter_ready(self, name, blocked):
         now = time.time()
-        return (name not in blocked and self.provider_status(name).get('retry_until', 0) <= now
+        return (name not in blocked and name not in self._unavailable
+                and self.provider_status(name).get('retry_until', 0) <= now
                 and getattr(self, '_market_cooldown', {}).get(('adapter', name), 0) <= now)
+
+    def _market_confirmation_yields(self, run_id):
+        return self.store.query("""SELECT DISTINCT
+            json_extract(q.payload,'$.result.metadata.signal_confirmation_key') AS query_key,
+            json_extract(q.payload,'$.result.metadata.signal_confirmation_adapter') AS adapter
+            FROM job_queue q JOIN job_runs r ON r.id=q.run_id
+            JOIN market_observations o ON o.source_id=json_extract(q.payload,'$.result.metadata.market_source_id')
+            JOIN products p ON p.id=o.product_id
+            WHERE q.run_id=? AND q.status='done' AND json_extract(q.payload,'$.phase')='market_page'
+                AND query_key IS NOT NULL AND p.name=json_extract(q.payload,'$.result.metadata.signal_confirmation')
+                AND o.country=json_extract(q.payload,'$.result.metadata.signal_confirmation_country')
+                AND o.created_at>=r.created_at AND o.measured=1 AND o.approximate=0
+                AND o.metric NOT IN ('imports','demand_decline')""", (run_id,))
 
     def _confirm_discovered_market_signals(self, run_id, countries, providers, blocked):
         web = [name for name in self._web_route(providers) if self._market_adapter_ready(name, blocked)]
@@ -1692,17 +1730,7 @@ class ResearchService:
         # A query earns more work only when a distinct publication supplies a
         # new exact observation for the queried product and market. A reprint,
         # another product in the same article, and a cached hit earn nothing.
-        yielding = self.store.query("""SELECT DISTINCT
-            json_extract(q.payload,'$.result.metadata.signal_confirmation_key') AS query_key,
-            json_extract(q.payload,'$.result.metadata.signal_confirmation_adapter') AS adapter
-            FROM job_queue q JOIN job_runs r ON r.id=q.run_id
-            JOIN market_observations o ON o.source_id=json_extract(q.payload,'$.result.metadata.market_source_id')
-            JOIN products p ON p.id=o.product_id
-            WHERE q.run_id=? AND q.status='done' AND json_extract(q.payload,'$.phase')='market_page'
-                AND query_key IS NOT NULL AND p.name=json_extract(q.payload,'$.result.metadata.signal_confirmation')
-                AND o.country=json_extract(q.payload,'$.result.metadata.signal_confirmation_country')
-                AND o.created_at>=r.created_at AND o.measured=1 AND o.approximate=0
-                AND o.metric NOT IN ('imports','demand_decline')""", (run_id,)) if attempted else ()
+        yielding = self._market_confirmation_yields(run_id) if attempted else ()
         bonus = min(MARKET_CONFIRMATION_LIMIT, 2 * len(yielding))
         budget = MARKET_CONFIRMATION_LIMIT + bonus - len(attempted)
         if budget <= 0:
@@ -1742,8 +1770,8 @@ class ResearchService:
             language = COUNTRY_LANGUAGES[country]
             choices = sorted(prospects[country], key=lambda item: (tried[country, item[1]], item[0], item[1]))
             for unscored_sources, product, publishers in choices:
-                localized = local_product_name(product, language) or product
-                terms = _MARKET_DEMAND_TERMS.get(language)
+                localized = local_product_name(product, language)
+                terms = _MARKET_DEMAND_TERMS.get(language) if localized else None
                 sales = (f'"{localized}" {terms} {COUNTRY_NAMES[country][-1]}' if terms else
                          f'"{product}" объём продаж {country}')
                 english = local_product_name(product, 'en') or product
@@ -1767,7 +1795,7 @@ class ResearchService:
                     task = {'phase': 'search', 'provider': source, 'query': query,
                             'confirmation_product': product, 'confirmation_variant': prior,
                             'country': country, 'market': True, 'followup': 'confirm_signal',
-                            'selected_countries': countries}
+                            'selected_countries': countries, 'priority': 1}
                     if source == 'gdelt':
                         task['search_scope'] = [country]
                     if publishers:
@@ -2095,7 +2123,10 @@ class ResearchService:
         # Spend the same five-link allowance on the matched branch's records
         # when the portal offered a single product-specific category.
         limit = 5 if depth == 0 or task.get('focused_catalog') else 2
-        selected = select_navigation(links, query, limit=limit, prefer_matches=catalog and depth == 0)
+        product_listing = bool(catalog and depth and query and
+                               (task.get('focused_catalog') or matches_product(query, result.title)))
+        selected = select_navigation(links, query, limit=limit, prefer_matches=catalog and depth == 0,
+                                     prefer_records=product_listing)
         for item in selected:
             try:
                 url = validate_url(item['url'])
@@ -2271,6 +2302,9 @@ class ResearchService:
                    'useful_providers': dict(metrics['useful']),
                    'work_seconds': {name: round(value, 3) for name, value in metrics['timings'].items()},
                    'requests_per_batch': self._batch_size, 'batches': (self._requests + self._batch_size - 1) // self._batch_size}
+        details['confirmation_yielding_queries'] = (len(self._market_confirmation_yields(run_id))
+                                                   if work['confirmation_done'] else 0)
+        details['confirmation_bonus_planned'] = max(0, work['confirmation_tasks'] - MARKET_CONFIRMATION_LIMIT)
         details['facts_rejected'] = (metrics['counts']['facts_extracted'] - metrics['counts']['facts_accepted'])
         details['claim_rejections'] = sum(value for field, value in metrics['counts'].items()
                                           if field.startswith('rejected_'))
@@ -2443,6 +2477,7 @@ class ResearchService:
             cooldown_wait = MARKET_RETRY_GRACE
             discovery_limit = ''
             planned_at_limit = False
+            last_confirmation_batch = 0
             self._market_cooldown = cooldown
             self._market_adapter_failures = Counter()
             if existing:
@@ -2523,7 +2558,7 @@ class ResearchService:
                     priority = {'buyer_profile': 4 if company_pool else 0, 'company': 1,
                                 'discovery': 1, 'market_page': 1, 'fit_review': 5 if company_pool else 3}
                     pending.sort(key=lambda row: (4 if row['_payload'].get('rss_remaining') or row['_payload'].get('cursor') else
-                        priority.get(row['_payload']['phase'], row['_payload'].get('priority', 2)),
+                        row['_payload'].get('priority', priority.get(row['_payload']['phase'], 2)),
                         market_turns[row['_payload']['phase'], row.get('_market_country', '')],
                         not bool(row.get('_market_kinds', set()) - inspected_kinds[row.get('_market_country', '')]),
                         row['id']))
@@ -2568,6 +2603,12 @@ class ResearchService:
                                            for row, _ in active_sources.values())
                         can_produce = (len(active_sources) - active_pages < MARKET_SOURCE_WORKERS
                                        and pages_ready < min(RSS_PAGE_BATCH, max(8, self._batch_size)))
+                        observations = self._market_metrics['counts']['new_observations']
+                        if (not discovery_limit and rows and can_produce
+                                and observations - last_confirmation_batch >= MARKET_FEED_BATCH):
+                            last_confirmation_batch = observations
+                            if self._confirm_discovered_market_signals(run_id, countries, providers, blocked):
+                                continue
                         self._market_metrics['counts']['max_page_backlog'] = max(
                             pages_ready, self._market_metrics['counts']['max_page_backlog'])
                         available_slots = [row for row in rows if row.get('_lane') not in busy
@@ -2617,6 +2658,11 @@ class ResearchService:
                                 "SELECT 1 FROM job_queue WHERE run_id=? AND status='deferred' LIMIT 1", (run_id,)):
                             self._review_market(countries, emit)
                             self._check_cancelled()
+                            with self.store.db as db:
+                                retired_reserve = db.execute("""UPDATE job_queue SET status='skipped',
+                                    error='Резерв не понадобился после завершения доступных направлений'
+                                    WHERE run_id=? AND status='reserve'""", (run_id,)).rowcount
+                            self._market_count('reserve_pages_retired', retired_reserve)
                         break
                     todo = rows[0]
                     # Round-robin coverage: each adapter gets an initial turn before
@@ -2634,6 +2680,7 @@ class ResearchService:
                                     and not row['_payload'].get('rss_remaining')]
                         if kind == 'market' and previous_phase == 'market_page' and searches:
                             todo = min(searches, key=lambda row: (
+                                row['_payload'].get('followup') != 'confirm_signal',
                                 market_turns['search', row.get('_market_country', '')],
                                 search_turns.get(row['_payload'].get('provider'), 0), row['id']))
                     payload = todo['_payload']
@@ -2929,6 +2976,8 @@ class ResearchService:
         if phase == 'company':
             result = payload['result']
             metadata = result.get('metadata', {})
+            if not payload.get('manual') and not research_page_address(result['url']):
+                return False
             identity = _market_url(metadata.get('source_url') or result['url'])
         if phase == 'discovery':
             identity = [_market_url(payload['url']), payload['country']]
@@ -2941,6 +2990,11 @@ class ResearchService:
             scope = result.get('metadata', {}).get('selected_countries')
             identity = [_market_url(result['url']), sorted(set(scope)) if scope else '']
         task_key = phase + ':' + _key('', identity)
+        if phase == 'market_reserve' and lookup(
+                'SELECT 1 FROM job_queue WHERE run_id=? AND task_key=?',
+                (run_id, task_key.replace('market_reserve:', 'market_page:', 1))):
+            self._market_count('duplicate_publications')
+            return False
         if phase == 'fit_review':
             execute("""INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,'pending')
                 ON CONFLICT(run_id,task_key) DO UPDATE SET status='pending',error='' WHERE job_queue.status='done'""",
@@ -3050,6 +3104,9 @@ class ResearchService:
                                if task['provider'] in ('gdelt', 'comtrade') else {})
                     if task.get('channel'):
                         options['channel'] = task['channel']
+                    if task['provider'] == 'rss' and task.get('confirmation_product'):
+                        options['confirmation_product'] = task['confirmation_product']
+                        options['exclude_domains'] = task.get('exclude_domains', ())
                     if task['provider'] == 'exa' and isinstance(provider, ExaProvider):
                         if task.get('exclude_domains'):
                             options['exclude_domains'] = task['exclude_domains']
@@ -3093,10 +3150,9 @@ class ResearchService:
                             continue
                         summary = f'{result.title} {result.snippet}'
                         target = task['country']
-                        region = country_from(summary, fallback=target, market_fact=True)
-                        confirmation_match = region == target and self._market_confirmation_candidate(
+                        confirmation_match = self._market_confirmation_candidate(
                             result, summary, confirmation_product, target)
-                        if region != target or (task['provider'] == 'rss' and not confirmation_match):
+                        if not confirmation_match:
                             self._market_count('confirmation_hits_screened')
                             continue
                         result.metadata['signal_confirmation'] = confirmation_product
@@ -3145,7 +3201,13 @@ class ResearchService:
                             'result': result.to_dict(), 'country': task['country'],
                             'query': task.get('product_query', task['query'])})
                     else:
-                        self._enqueue(run_id, {'phase': 'company', 'result': result.to_dict(), 'manual': False})
+                        candidate = {'phase': 'company', 'result': result.to_dict(), 'manual': False}
+                        product_name = getattr(self, '_buyer_navigation_query', '')
+                        if product_name and not is_marketplace(result.url) and matches_product(
+                                product_name, f'{result.title} {result.snippet}'):
+                            # Verify product-specific pages before generic leads, using the same evidence rules.
+                            candidate['priority'] = 0
+                        self._enqueue(run_id, candidate)
             emit(f'{task.get("selected_provider", task["provider"])}: найдено ссылок — {len(results)}.')
             if 'rss_remaining' in task:
                 remaining = task.pop('rss_remaining')[RSS_PAGE_BATCH:]
@@ -3213,6 +3275,7 @@ class ResearchService:
                         product['name'], evidence_text))):
                     task['application_hints'] = list(dict.fromkeys(hints))
             directory = bool(result and result.metadata.get('provider') == 'catalog')
+            procurement = bool(result and result.metadata.get('provider') == 'procurement')
             news = bool(result and result.metadata.get('provider') in ('rss', 'gdelt'))
             country = task['country']
             query_topic = (application or {}).get('direction') or task.get('query', '')
@@ -3221,12 +3284,19 @@ class ResearchService:
                 # article itself concerns the product or the searched buyer
                 # role. Otherwise every partner, advertiser and cited site
                 # would be crawled as a potential buyer.
-                if not (matches_product(product['name'], text)
-                        or buyer_query_relevant(query_topic, text, country)):
+                origin = urlsplit(task['url']).hostname or ''
+                region_suffixes = {code.lower() for code in COUNTRY_CODES.values()}
+                suffix = origin.rsplit('.', 1)[-1]
+                foreign_publication = (country in COUNTRY_CODES and suffix in region_suffixes
+                                       and suffix != COUNTRY_CODES[country].lower()
+                                       and country_from(text) != country)
+                if (foreign_publication or not (matches_product(product['name'], text)
+                                                or buyer_query_relevant(query_topic, text, country))):
                     log_market('buyer_news_links_skipped', run_id, url=task['url'], links=len(candidates))
                     candidates = []
             domains = set()
             inspected = 0
+            portal = domain_of(task['url'])
             for url in candidates:
                 self._check_cancelled()
                 try:
@@ -3236,15 +3306,15 @@ class ResearchService:
                 if is_directory(url) or public_source_host(url):
                     continue
                 domain = domain_of(url)
-                if domain in domains:
+                if domain in domains or (procurement and domain.endswith('.' + portal)):
                     continue
                 domains.add(domain)
                 metadata = {'discovered_from': task['url'], 'discovery_source_id': source_id}
                 if application:
                     metadata['application'] = application
-                self._enqueue(run_id, {'phase': 'company', 'result': SearchResult(url,
-                    country=task['country'], metadata=metadata).to_dict(), 'manual': False})
-                inspected += 1
+                if self._enqueue(run_id, {'phase': 'company', 'result': SearchResult(url,
+                        country=task['country'], metadata=metadata).to_dict(), 'manual': False}):
+                    inspected += 1
                 if not directory and inspected >= 8:
                     break
             route = [provider for provider in (*self._web_route(providers), 'wikidata', 'mediawiki')
@@ -3470,13 +3540,13 @@ class ResearchService:
         url = validate_url(url)
         market = getattr(self, '_active_kind', None) == 'market'
         company_scope = getattr(self, '_company_scope', None)
-        page_key = _key('company-page:v7:', [url, country, company_scope]) if company_scope else _key('page:v17:', [url, country])
+        page_key = _key('company-page:v8:', [url, country, company_scope]) if company_scope else _key('page:v17:', [url, country])
         portal_hints = [hint for name in ('catalog', 'procurement')
                         for hint in source_urls(name, countries=(), configured=
                             self.store.get_setting('search.' + name + '_urls', []))]
         directory_query = getattr(self, '_buyer_navigation_query', '') if company_scope and public_source_host(url, portal_hints) else ''
         if directory_query:
-            page_key = _key('company-directory:v2:', [url, country, directory_query])
+            page_key = _key('company-directory:v3:', [url, country, directory_query])
         key = _key(MARKET_PAGE_CACHE, _market_url(url)) if market else page_key
         cached = None if self._force_refresh else self._cache(key)
         if cached and cached.get('error') and not cached.get('permanent'):
@@ -3520,7 +3590,9 @@ class ResearchService:
                 page['external_links'] = external_links(raw.text, raw.url, publication=page.get('publication', False))
                 page['source_id'] = self.store.put_source(raw.url, page['title'], page['text'])
             if public_source_host(raw.url, portal_hints):
-                page['public_navigation'] = navigation_links(raw.text, raw.url, query=directory_query)
+                product_listing = bool(directory_query and matches_product(directory_query, page['title']))
+                page['public_navigation'] = navigation_links(raw.text, raw.url, query=directory_query,
+                                                             prefer_records=product_listing)
                 if not market:
                     sites = published_company_sites(raw.text, raw.url)
                     if probe_deadline is None and company_scope:
@@ -3969,6 +4041,8 @@ class ResearchService:
     @staticmethod
     def _market_confirmation_candidate(result, summary, product, country):
         as_of = datetime.now(timezone.utc)
+        if country_from(summary, fallback=country, market_fact=True) != country:
+            return False
         if not market_publication_possible(normalize_search_date(result.published_at, as_of), as_of):
             return False
         if not (SIGNAL.search(summary) or TRANSACTION.search(summary) or MARKET_HINT.search(summary)
@@ -4375,7 +4449,10 @@ class ResearchService:
                 page_limit = (1 if preliminary else
                               3 if getattr(self, '_active_kind', None) == 'companies' and meta.get('provider') == 'overpass'
                               else max(1, min(int(self.store.get_setting('search.page_limit', 5)), 12)))
-                todo = [url for url in first['links'] if domain_of(url) == site_domain]
+                related = [url for url, label in first.get('named_links', ())
+                           if matches_product(product['name'], label)]
+                todo = list(dict.fromkeys(related + first['links']))
+                todo = [url for url in todo if domain_of(url) == site_domain and research_page_address(url)]
                 root = urlsplit(first['url'])
                 root_url = urlunsplit((root.scheme, root.netloc, '/', '', ''))
                 if fallback or root_url == first['url']:

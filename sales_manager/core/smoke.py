@@ -14,6 +14,7 @@ def smoke(directory):
     from sales_manager.core.diagnostics import configure_diagnostics, log_app_exit
     from sales_manager.storage import Store, Secrets
     from sales_manager.storage.migrations import MIGRATIONS
+    from sales_manager.storage.secrets import _protect
     from sales_manager.storage.store import app_data_directory
     from sales_manager.ui.app import Window
 
@@ -27,10 +28,19 @@ def smoke(directory):
     store = Store()
     # Namespace is separate; diagnostics never read a user's API keys or mailbox.
     diagnostic_id = hashlib.sha256(os.fsencode(destination)).hexdigest()[:16]
-    secrets = Secrets(service='Argon.SalesManagerFirst.Diagnostics.' + diagnostic_id)
+    namespace = 'Argon.SalesManagerFirst.Diagnostics.' + diagnostic_id
+    credentials = {'diagnostic_token': 'synthetic-token-' + diagnostic_id,
+                   'diagnostic_password': 'synthetic-password-' + diagnostic_id}
+    first_launch = store.get_setting('diagnostics.persistence') != 'ok'
+    if first_launch:
+        target = hashlib.sha256(f'{namespace}\0diagnostic_token'.encode()).digest()
+        legacy = profile / 'credentials' / (target.hex() + '.dpapi')
+        legacy.parent.mkdir(exist_ok=True)
+        legacy.write_bytes(_protect(credentials['diagnostic_token'].encode(), target))
+    secrets = Secrets(store, service=namespace)
     window = Window(store=store, secrets=secrets)
     window.show()
-    result = {'frozen': bool(getattr(sys, 'frozen', False) or '__compiled__' in globals()),
+    result = {'frozen': bool(getattr(sys, 'frozen', False) or '__compiled__' in globals()), 'pid': os.getpid(),
               'python': sys.version.split()[0], 'executable': sys.executable}
     bundle = getattr(sys, '_MEIPASS', None)
     result['bundled_runtime'] = (all(Path(module.__file__).resolve().is_relative_to(Path(bundle).resolve())
@@ -111,11 +121,11 @@ def smoke(directory):
             result['busy_overlay'] = result['busy_overlay'] and not overlay.isVisible() and not overlay.spinner.timer.isActive()
             result['previous_launch_persistence'] = store.get_setting('diagnostics.persistence') == 'ok'
             from sales_manager.storage.settings_save import apply_settings
-            credentials = {'diagnostic_token': 'synthetic-token-' + diagnostic_id,
-                           'diagnostic_password': 'synthetic-password-' + diagnostic_id}
+            result['legacy_dpapi_migrated'] = (not (profile / 'credentials').exists()
+                and secrets.get('diagnostic_token') == credentials['diagnostic_token'])
             result['previous_credential_persistence'] = all(secrets.get(key) == value for key, value in credentials.items())
             apply_settings(store, secrets, {}, credentials)
-            restarted_secrets = Secrets(service=secrets.service)
+            restarted_secrets = Secrets(store, service=secrets.service)
             result['credential_storage'] = all(restarted_secrets.get(key) == value for key, value in credentials.items())
             if result['previous_launch_persistence']:
                 apply_settings(store, secrets, {}, dict.fromkeys(credentials, ''))
@@ -131,6 +141,7 @@ def smoke(directory):
             result['ok'] = bool(result['persistence'] and result['gigachat_tls']
                                 and result['file_logging'] and result['bundled_runtime'] is not False
                                 and result['russian_inflections']
+                                and result['legacy_dpapi_migrated']
                                 and result['credential_storage'] and result.get('credential_cleanup', True)
                                 and result['application_icon'] and result['ui_icons']
                                 and result['market_ui'] and result['busy_overlay']
@@ -140,7 +151,6 @@ def smoke(directory):
         finally:
             (destination / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
             window.close()
-            app.quit()
 
     QTimer.singleShot(700, capture)
     app.exec()

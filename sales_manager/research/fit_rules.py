@@ -8,7 +8,7 @@ from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_
                             PRODUCTS, clean_text, market_product_kind, mentions_product, normalize_product,
                             osm_filters, product_phrase)
 
-RULE_VERSION = 'activity-fit-v25'
+RULE_VERSION = 'activity-fit-v27'
 
 # A label is recorded only with a matching saved passage or a structured OSM tag.
 ACTIVITIES = (
@@ -68,26 +68,33 @@ OSM_ACTIVITIES = {
 OSM_LABELS = {'honey_trade': 'торговля мёдом', 'apparel': 'продажа одежды',
               'furniture_maker': 'столярное производство мебели'}
 
-OWN_PURCHASE = r'\b(?:закупаем|покупаем|we (?:buy|purchase|source)|wir (?:kaufen|beziehen)|nous achetons|compramos)\b'
-OWN_USE = r'\b(?:используем|эксплуатируем|развёртываем|развертываем|оснащаем|we (?:use|operate|install)|nous utilisons|wir (?:verwenden|betreiben)|utilizamos)\b'
+OWN_PURCHASE = (r'\b(?:закупаем|покупаем|we (?:buy|purchase|source)|wir (?:kaufen|beziehen)|'
+                r'nous achetons|compramos|achizi[țţt]ion[ăa]m|cump[ăa]r[ăa]m)\b')
+OWN_USE = (r'\b(?:используем|эксплуатируем|развёртываем|развертываем|оснащаем|we (?:use|operate|install)|'
+           r'nous utilisons|wir (?:verwenden|betreiben)|utilizamos|folosim|utiliz[ăa]m)\b')
 _RO_SALE_VERBS = r'(?:vindem|comercializ[ăa]m|distribuim)'
 _RO_COLLECTIONS = r'colec[țţt]iile'
 _RO_COLLECTION_VERBS = r'(?:cuprind|includ|reunesc)'
 _RO_OWN_ASSORTMENT = rf'\b(?:{_RO_SALE_VERBS}|{_RO_COLLECTIONS} noastre\s+{_RO_COLLECTION_VERBS})\b'
 _RO_CURRENT_COLLECTION = re.compile(rf'\b{_RO_COLLECTIONS} actuale\s+{_RO_COLLECTION_VERBS}\b', re.I)
 _RO_CATALOG_TITLE = re.compile(r'\b(?:cump[ăa]r[ăa]|magazin online|catalog de produse)\b', re.I)
+_OWN_RETAIL_OFFER = r'\bу\s+нас\s+можно\s+купить\b'
 OWN_SALE = (r'\b(?:прода[её]м|поставля[её]м|предлагаем|реализуем|we (?:sell|supply|stock|import|offer))\b|'
-            + _RO_OWN_ASSORTMENT)
+            + _OWN_RETAIL_OFFER + '|' + _RO_OWN_ASSORTMENT)
 ASSORTMENT = (r'магазин|каталог|прода[её]м|продаж|поставля[её]м|ассортимент|дистрибьют|'
               r'\bоптом\b|\bоптов\w*\s+(?:поставк|торговл)\w*|'
               r'\b(?:wholesal\w*|distribut\w*|supplier|we (?:sell|supply|stock|import)|shop|catalogue?|'
               r'großhandel|fachhandel|lieferant|sortiment|vente|grossiste|fournisseur|'
-              r'distribuidor\w*|proveedor\w*|mayorista\w*|tienda)\b|' + _RO_OWN_ASSORTMENT)
+              r'distribuidor\w*|proveedor\w*|mayorista\w*|tienda)\b|' + _OWN_RETAIL_OFFER + '|' + _RO_OWN_ASSORTMENT)
 SALE_HEADING = re.compile(r'^\s*(?:wholesale\s+)?sales?\s+of\s+', re.I)
 SALE_ITEM_SEPARATOR = re.compile(r'\s*,\s*(?:and\s+)?|\s+(?:and|&)\s+', re.I)
 TECHNICAL_SALE_CONTEXT = re.compile(
     r'\b(?:классификаци|маркировк|сертификаци|регулировани)\w*|'
     r'\b(?:classification|label(?:ing|ling)|certification|regulations?|regulatory)\b', re.I)
+_KEYWORD_LIST = re.compile(
+    r'^\s*(?:ключевые\s+слова(?:\s+для\s+поиска(?:\s+компании)?)?|теги|'
+    r'(?:search\s+)?keywords(?:\s+for\s+[^:\n]{1,60})?|tags|cuvinte\s+cheie|etichete)'
+    r'\s*(?:[:：—–]|$)', re.I)
 OFFER_ADDON = re.compile(r'\b(?:аксессуар\w*|чех\w*|креплен\w*|вкладыш\w*|запчаст\w*|'
                          r'accessor\w*|cases?|covers?|mounts?|parts?|liners?)\b', re.I)
 
@@ -97,6 +104,9 @@ def technical_sale_reference(sentence):
     return bool(TECHNICAL_SALE_CONTEXT.search(sentence)
                 and re.search(r'\b(?:продаж\w*|sales?)\b', sentence, re.I)
                 and not re.search(OWN_SALE, sentence, re.I))
+
+def informational_keywords(text):
+    return bool(_KEYWORD_LIST.match(text))
 
 
 def _sale_heading_lists(product, item_text):
@@ -237,6 +247,12 @@ def _denied_assortment(sentence):
 
 def _own_activity(text, start, end, code=''):
     """Exclude explicit reporting/client examples rather than treating them as trade."""
+    line_start = text.rfind('\n', 0, start) + 1
+    heading = text[:line_start].rstrip().rsplit('\n', 1)[-1]
+    keyword_heading = _KEYWORD_LIST.match(heading)
+    if (informational_keywords(text[line_start:])
+            or keyword_heading and not heading[keyword_heading.end():].strip()):
+        return False
     left = max(0, start - 150)
     separators = [separator for separator in CONTEXT_BOUNDARY.finditer(text, left, min(len(text), start + 30))
                   if separator.end() <= start]
@@ -287,10 +303,7 @@ def _own_activity(text, start, end, code=''):
                         after, re.I) and code in ('bakery', 'confectionery', 'food_service')):
         return False
     # Client lists are often separated from their heading by a line break.
-    line_start = text.rfind('\n', 0, start) + 1
-    preceding = text[:line_start].rstrip(' \t\r\n:—–-')
-    heading = preceding.rsplit('\n', 1)[-1] if preceding else ''
-    if (re.fullmatch(r'(?:наш\w*\s+)?(?:клиент|партнер)\w*', clean_text(heading))
+    if (re.fullmatch(r'(?:наш\w*\s+)?(?:клиент|партнер)\w*', clean_text(heading.rstrip(' \t\r:—–-')))
             and not re.match(r'(?:мы|наш\w*)\b', fragment)):
         return False
     if code == 'electronics' and _denied_assortment(fragment):
@@ -411,6 +424,15 @@ def activity_profile(pages, metadata, country):
     return {'activities': facts, 'country': _company_country(pages, metadata, country), 'rule_version': RULE_VERSION}
 
 
+def _commerce_fit(profile, product_name, page, quote, code, label, relationship):
+    profile.update(rule=code, relationship=relationship)
+    profile['activities'].append({'code': code, 'label': label, 'quote': quote[:350],
+                                  'source_id': page.get('source_id'), 'source_url': page.get('url', '')})
+    return {'status': 'FIT', 'potential': False, 'profile': profile,
+            'reason': f'Факт: «{quote[:300]}». Связь: {relationship}. '
+                      f'Гипотеза: возможно новое предложение товара «{product_name}».'}
+
+
 def evaluate_fit(product_name, pages, metadata, country):
     product = normalize_product(product_name)
     # Event programs describe exhibitors and visitors. They do not establish
@@ -485,23 +507,27 @@ def evaluate_fit(product_name, pages, metadata, country):
         weak = {'manufacturer'}
         relationship = 'оборудование может использоваться на производстве; назначение требуется уточнить'
 
-    # Direct use is evidence for precise items and for the catalog families
-    # whose existing rules already treat it as a strong relationship.
+    # Explicit purchases and use take precedence over a related activity or
+    # an earlier page that lists the product for sale.
+    use_evidence = None
+    direct_object = OWN_PURCHASE + r'\s+' + product_phrase(product).pattern
     for page, start, end in _page_clauses(pages):
         text = page.get('text', '')
         sentence = text[start:end]
+        purchase = re.search(OWN_PURCHASE, sentence, re.I)
         usage = re.search(OWN_USE, sentence, re.I)
-        if (not usage or _denied_assortment(sentence) or not _own_activity(text, start, end)
-                or not mentions_product(product, sentence)):
+        if (not (purchase or usage) or _denied_assortment(sentence) or not _own_activity(text, start, end)):
             continue
-        if (product not in PRODUCTS or product in CATEGORIES[IT_EQUIPMENT]
-                or product in ('офисное кресло', 'кофе', 'чай', 'мука', 'сахар', 'дрожжи')):
-            profile.update(rule='documented_use', relationship='организация использует товар')
-            profile['activities'].append({'code': 'documented_use', 'label': 'использование организацией',
-                'quote': sentence[:350], 'source_id': page.get('source_id'), 'source_url': page.get('url', '')})
-            return {'status': 'FIT', 'potential': False, 'profile': profile,
-                    'reason': f'Факт: «{sentence[:300]}». Связь: организация использует товар. '
-                              f'Гипотеза: возможно новое предложение товара «{product_name}».'}
+        mentioned = mentions_product(product, sentence)
+        if purchase and (mentioned or re.search(direct_object, sentence, re.I)):
+            return _commerce_fit(profile, product_name, page, sentence, 'documented_purchase',
+                                 'закупки организации', 'организация закупает товар')
+        if usage and mentioned and use_evidence is None:
+            use_evidence = page, sentence
+    if use_evidence:
+        page, sentence = use_evidence
+        return _commerce_fit(profile, product_name, page, sentence, 'documented_use',
+                             'использование организацией', 'организация использует товар')
 
     relevant_facts = facts
     if product in CATEGORIES[CONSUMER_ELECTRONICS] and metadata.get('provider') == 'overpass':
@@ -516,58 +542,43 @@ def evaluate_fit(product_name, pages, metadata, country):
     else:
         matching = next((fact for fact in relevant_facts if fact['code'] in strong), None)
     potential = next((f for f in facts if f['code'] in weak), None)
-    if matching:
-        profile.update(rule='activity:' + matching['code'], relationship=relationship)
-        return {'status': 'FIT', 'potential': False, 'profile': profile,
-                'reason': f'Факт: {matching["label"]} — «{matching["quote"]}». Связь: {relationship}. Гипотеза: возможно предложение товара «{product_name}».'}
-    # Exact product evidence must refer to the company's own commerce or purchases.
+    # Exact assortment evidence must describe the organization's own trade.
     for page, start, end in _page_clauses(pages):
         text = page.get('text', '')
         sentence = text[start:end]
-        purchase = re.search(OWN_PURCHASE, sentence, re.I)
         sale_heading = SALE_HEADING.match(sentence)
         sale_item = bool(sale_heading and _sale_heading_lists(product, sentence[sale_heading.end():]))
         assortment = sale_item if sale_heading else re.search(ASSORTMENT, sentence, re.I)
         if not assortment and _RO_CURRENT_COLLECTION.search(sentence):
             # A deictic collection reference needs the page's commerce context.
             assortment = _RO_CATALOG_TITLE.search(page.get('title') or '')
-        # A following phrase such as «для нашего предприятия» describes the
-        # purpose of a purchase, not a new product type. Require the purchased
-        # noun immediately after the verb so «чехлы для смартфонов» cannot
-        # accidentally become a purchase of smartphones.
-        direct_purchase = bool(purchase and re.search(
-            OWN_PURCHASE + r'\s+' + product_phrase(product).pattern, sentence, re.I))
-        if assortment and not purchase:
-            if technical_sale_reference(sentence):
-                continue
-            terms = list(product_phrase(product).finditer(sentence))
-            if terms and all(INDIRECT_MATERIAL.search(sentence[:term.start()]) for term in terms):
-                continue
-        if (not (purchase or assortment) or _denied_assortment(sentence) or not _own_activity(text, start, end)
-                or not (mentions_product(product, sentence) or direct_purchase or sale_item)):
+        if (not assortment or technical_sale_reference(sentence) or _denied_assortment(sentence)
+                or not _own_activity(text, start, end) or not (mentions_product(product, sentence) or sale_item)):
             continue
-        if purchase:
-            code, label, relationship = 'documented_purchase', 'закупки организации', 'организация закупает товар'
-        else:
-            code, label, relationship = 'documented_assortment', 'ассортимент организации', 'товар входит в ассортимент организации'
-        profile.update(rule=code, relationship=relationship)
-        profile['activities'].append({'code': code, 'label': label,
-            'quote': sentence[:350], 'source_id': page.get('source_id'), 'source_url': page.get('url', '')})
-        return {'status': 'FIT', 'potential': False, 'profile': profile,
-                'reason': f'Факт: «{sentence[:300]}». Связь: {relationship}. Гипотеза: возможно новое предложение товара «{product_name}».'}
+        if matching and not re.search(OWN_SALE, sentence, re.I):
+            continue
+        terms = list(product_phrase(product).finditer(sentence))
+        if terms and all(INDIRECT_MATERIAL.search(sentence[:term.start()]) for term in terms):
+            continue
+        return _commerce_fit(profile, product_name, page, sentence, 'documented_assortment',
+                             'ассортимент организации', 'товар входит в ассортимент организации')
     for page in pages:
         if not (quote := _own_offer_quote(product, page)):
             continue
         code = 'documented_assortment'
-        relationship = 'товар указан в собственном каталоге организации'
+        offer_relationship = 'товар указан в собственном каталоге организации'
         availability = page['own_product_offer']['availability']
-        profile.update(rule=code, relationship=relationship)
+        profile.update(rule=code, relationship=offer_relationship)
         profile['activities'].append({'code': code, 'label': 'ассортимент организации', 'quote': quote,
             'source_id': page['source_id'], 'source_url': page['url'], 'availability': availability})
         stock = ' В карточке указано, что товара нет в наличии.' if availability in ('OutOfStock', 'SoldOut') else ''
         return {'status': 'FIT', 'potential': False, 'profile': profile,
-                'reason': f'Факт: «{quote}». Связь: {relationship}.{stock} '
+                'reason': f'Факт: «{quote}». Связь: {offer_relationship}.{stock} '
                           f'Гипотеза: возможно новое предложение товара «{product_name}».'}
+    if matching:
+        profile.update(rule='activity:' + matching['code'], relationship=relationship)
+        return {'status': 'FIT', 'potential': False, 'profile': profile,
+                'reason': f'Факт: {matching["label"]} — «{matching["quote"]}». Связь: {relationship}. Гипотеза: возможно предложение товара «{product_name}».'}
     application = metadata.get('application')
     if application and profile['country']:
         direction = product_phrase(application['direction'])

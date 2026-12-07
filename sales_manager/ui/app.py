@@ -127,7 +127,7 @@ class Window(QMainWindow):
         super().__init__()
         configure_application(QApplication.instance())
         self.store = store or Store(defer_legacy_review=True)
-        self.secrets = secrets or Secrets(defer_restriction=True)
+        self.secrets = secrets or Secrets(self.store, defer_restriction=True)
         self.research = ResearchService(self.store, self.secrets)
         self.ai = AIService(self.store, self.secrets)
         self.research.ai = self.ai
@@ -2218,8 +2218,12 @@ class Window(QMainWindow):
         else:
             self.timer.stop()
             self.close_timer.stop()
-            self.ai.close()
-            self.store.close()
+            try:
+                self.ai.close()
+            except Exception as exc:
+                log_exception('Закрытие соединения GigaChat', exc)
+            finally:
+                self.store.close()
             event.accept()
 
     def _finish_close(self):

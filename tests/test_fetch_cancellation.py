@@ -193,6 +193,7 @@ def test_close_during_http_headers_keeps_queue_resumable(qtbot, tmp_path, monkey
     qtbot.waitUntil(lambda: not view.isVisible(), timeout=1000)
     assert not view.workers
     assert stall_server.disconnected.wait(1)
+    assert sorted(item.name for item in tmp_path.glob('interrupted.sqlite3*')) == [path.name]
 
     resumed_store = Store(path)
     try:
@@ -211,3 +212,42 @@ def test_close_during_http_headers_keeps_queue_resumable(qtbot, tmp_path, monkey
         assert stall_server.paths == [b'/robots.txt', b'/', b'/robots.txt', b'/']
     finally:
         resumed_store.close()
+
+
+def test_cancelled_tavily_transport_does_not_keep_sqlite_open(tmp_path, monkeypatch):
+    from sales_manager.research import service as module
+
+    path = tmp_path / 'shutdown.sqlite3'
+    store = Store(path)
+    store.set_setting('search.tavily_generation', 'test')
+    service = ResearchService(store, EmptySecrets())
+    service._company_scope = 'test'
+    service._cancel = threading.Event()
+    entered, release, finished = (threading.Event() for _ in range(3))
+
+    def blocked_http(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+        finished.set()
+
+    def request():
+        try:
+            service._provider_request('POST', 'https://api.tavily.com/search', tavily_binding=('', 'test'))
+        finally:
+            store.close()
+
+    monkeypatch.setattr(module, 'json_http', blocked_http)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(request)
+        try:
+            assert entered.wait(2)
+            service._cancel.set()
+            with pytest.raises(Paused):
+                future.result(timeout=2)
+            store.close()
+            assert not finished.is_set()
+            assert sorted(item.name for item in tmp_path.glob('shutdown.sqlite3*')) == [path.name]
+        finally:
+            store.close()
+            release.set()
+            assert finished.wait(2)

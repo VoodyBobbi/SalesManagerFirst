@@ -73,6 +73,13 @@ _LOCAL_LISTING = re.compile(
 _DOCUMENT = re.compile(r'\.(?:pdf|zip|rar|exe|docx?|xlsx?|png|jpe?g|svg|css|js|mp4)(?:$|\?)', re.I)
 
 
+def research_page_address(url):
+    if not _origin(url):
+        return False
+    parts = urlsplit(url)
+    return not _DENIED.search(parts.path + '?' + parts.query)
+
+
 def source_urls(name, countries=None, configured=()):
     mapping = PUBLIC_SEEDS.get(name, {})
     scope = mapping if countries is None else canonical_countries(countries, preserve_order=True)
@@ -174,7 +181,13 @@ def public_source_host(url, configured=()):
     return any(host == urlsplit(seed).hostname.removeprefix('www.') for seed in seeds)
 
 
-def navigation_links(html, page_url, limit=40, *, query=''):
+def _company_record_link(url, label):
+    return bool(re.search(r'/(?:compan(?:y|ies)|organi[sz]ations?|enterprises?|firms?)/',
+                          urlsplit(url).path, re.I)
+                and re.search(r'\b(?:ООО|АО|ОАО|ТОО|SRL|LLC|Ltd|GmbH|Inc|MCHJ|ՍՊԸ)\b', label, re.I))
+
+
+def navigation_links(html, page_url, limit=40, *, query='', prefer_records=False):
     """Bounded same-origin listing/detail links, not arbitrary outbound URLs."""
     origin = _origin(page_url)
     if not origin or limit <= 0:
@@ -199,6 +212,7 @@ def navigation_links(html, page_url, limit=40, *, query=''):
         label = ' '.join(node.get_text(' ', strip=True).split())[:240]
         keywords = label + ' ' + target.path
         if not (_LISTING.search(keywords) or _LOCAL_LISTING.search(keywords)
+                or (prefer_records and _company_record_link(url, label))
                 or (query and re.search(r'/(?:rubri[ck]|categor|section)', target.path, re.I))):
             continue
         if label and not result.get(url):
@@ -206,20 +220,19 @@ def navigation_links(html, page_url, limit=40, *, query=''):
         if not query and len(result) >= limit:
             break
     links = [{'url': url, 'label': label} for url, label in result.items()]
-    return select_navigation(links, query, limit) if query else links
+    return select_navigation(links, query, limit, prefer_records=prefer_records) if query else links
 
 
-def select_navigation(links, query='', limit=8, *, prefer_matches=False):
+def select_navigation(links, query='', limit=8, *, prefer_matches=False, prefer_records=False):
     """Prefer relevant titles, retain a small exploration budget for new pages."""
     terms = [word for word in re.findall(r'[^\W\d_]+', str(query).casefold()) if len(word) >= 4]
     def relevance(item):
         label = str(item.get('label', '')).casefold()
         matches = sum(word in label or (len(word) >= 5 and word[:-2] in label) for word in terms)
-        record = bool(re.search(r'/compan(?:y|ies)/', urlsplit(item['url']).path, re.I)
-                      and re.search(r'\b(?:ООО|АО|ОАО|LLC|Ltd|GmbH|Inc)\b', label, re.I))
-        return matches, record
+        record = _company_record_link(item['url'], label)
+        return prefer_records and record, matches, record
     candidates = [item for item in links if isinstance(item, dict) and _origin(item.get('url', ''))]
     ranked = sorted(candidates, key=relevance, reverse=True)
-    if prefer_matches and ranked and relevance(ranked[0])[0]:
-        ranked = [item for item in ranked if relevance(item)[0]]
+    if prefer_matches and ranked and relevance(ranked[0])[1]:
+        ranked = [item for item in ranked if relevance(item)[1]]
     return ranked[:max(0, limit)]

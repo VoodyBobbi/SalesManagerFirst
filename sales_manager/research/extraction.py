@@ -825,20 +825,27 @@ def parse_page(html, url, country=''):
     if primary and primary['site_relation'] == 'local' and not publication and not is_directory(url) and not is_marketplace(url):
         heading = _record_text(soup.h1.get_text(' ', strip=True)) if soup.h1 else ''
         own_product = _listed_product_offer(heading, structured, url, organization_name)
-    links = []
+    links, named_links = [], {}
     for link in soup.find_all('a', href=True):
         href = str(link['href']).strip()
         if href and not href.lower().startswith(('#', 'javascript:', 'data:', 'mailto:', 'tel:')):
-            absolute = urljoin(url, href)
+            try:
+                absolute = urljoin(url, href)
+                same_site = domain_of(absolute) == site_domain
+            except ValueError:
+                continue
             if absolute.startswith(('https://', 'http://')) and len(absolute) < 2048:
                 label = link.get_text(' ', strip=True)
+                target = absolute.split('#')[0]
+                if same_site and label and len(named_links) < 200:
+                    named_links.setdefault(target, label[:180])
                 score = sum(word in (href + ' ' + label).casefold() for word in (
                     'contact', 'kontakt', 'контакт', 'about', 'компани', 'каталог', 'catalog', 'услуг', 'service',
                     'impressum', 'unternehmen', 'assortiment', 'produits', 'productos', 'produkte',
                     'stores', 'filialen', 'standorte', 'magasins', 'адреса магазинов',
                     'проект', 'project', 'филиал', 'branch', 'адрес', 'locations'))
-                if score and (domain_of(absolute) == site_domain or re.search(r'контакт|филиал|адрес|contact|branch', label, re.I)):
-                    links.append((score, absolute.split('#')[0]))
+                if score and (same_site or re.search(r'контакт|филиал|адрес|contact|branch', label, re.I)):
+                    links.append((score, target))
     # The HTML fallback can contain official mailto/tel links without JS.
     for tag in soup(['script', 'style', 'iframe', 'svg']):
         tag.decompose()
@@ -881,4 +888,5 @@ def parse_page(html, url, country=''):
             'organization_text': _visible_text(soup),
             'legal_id': legal_ids[0] if country == 'Россия' and len(legal_ids) == 1 else '',
             'legal_ids': legal_ids, 'external_legal_ids': external_legal_ids,
+            'named_links': list(named_links.items()),
             'links': list(dict.fromkeys(item[1] for item in sorted(links, reverse=True)))[:40]}

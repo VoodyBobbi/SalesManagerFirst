@@ -177,7 +177,7 @@ def public_addresses(host, port):
     return addresses
 
 
-def _bounded_call(slots, name, call, deadline, check_cancel, busy_error, timeout_error):
+def _bounded_call(slots, name, call, deadline, check_cancel, busy_error, timeout_error, *, before_start=None):
     # OS DNS and certificate checks can block independently of socket I/O.
     # Retain the slot until the call exits so repeated stops cannot accumulate threads.
     while True:
@@ -187,6 +187,13 @@ def _bounded_call(slots, name, call, deadline, check_cancel, busy_error, timeout
             raise busy_error
         if slots.acquire(timeout=min(.1, remaining)):
             break
+    try:
+        check_cancel()
+        if before_start is not None:
+            before_start()
+    except BaseException:
+        slots.release()
+        raise
     finished = threading.Event()
     result = []
 

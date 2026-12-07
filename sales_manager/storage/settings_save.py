@@ -1,9 +1,4 @@
-"""Validated settings save with SQLite rollback and best-effort credential recovery.
-
-SQLite and protected storage have no shared transaction manager. All fields
-are validated before writing either store. On any failure, the SQLite
-transaction rolls back and written secrets are restored to their old values.
-"""
+"""Save settings and DPAPI records atomically, recovering any vault writes."""
 import json
 import uuid
 from urllib.parse import urlsplit
@@ -43,6 +38,8 @@ def apply_settings(store, secrets, settings, credentials, mail_values=None, mail
         credentials = {**credentials, 'mail_password': mail_password}
     elif disconnect_mail:
         credentials = {**credentials, 'mail_password': ''}
+    if credentials and (initialize := getattr(secrets, 'initialize', None)):
+        initialize()
     with store.db as connection:
         # Serialize snapshots and recovery with other settings writers.
         connection.execute('BEGIN IMMEDIATE')
@@ -50,6 +47,7 @@ def apply_settings(store, secrets, settings, credentials, mail_values=None, mail
         old_secrets = {key: snapshot(key) if snapshot else (secrets.get(key), None) for key in credentials}
         changed = {key: value for key, value in credentials.items() if old_secrets[key][0] != value}
         touched = []
+        connection.execute('SAVEPOINT settings_changes')
         try:
             if 'tavily_key' in changed:
                 connection.execute("DELETE FROM settings WHERE key='search.tavily_status'")
@@ -88,6 +86,12 @@ def apply_settings(store, secrets, settings, credentials, mail_values=None, mail
                 secrets.set(key, value)
             connection.commit()
         except Exception as original_error:
+            if not touched:
+                raise
+            if connection.in_transaction:
+                connection.execute('ROLLBACK TO settings_changes')
+            else:
+                connection.execute('BEGIN IMMEDIATE')
             failures = []
             for key in reversed(touched):
                 try:
@@ -97,6 +101,9 @@ def apply_settings(store, secrets, settings, credentials, mail_values=None, mail
                         secrets.set(key, old_secrets[key][0])
                 except Exception:
                     failures.append(key)
+            # Vault recovery may itself need the DPAPI fallback. Commit only
+            # the recovery while continuing to hold the settings writer lock.
+            connection.commit()
             if failures:
                 raise RuntimeError('Не удалось полностью восстановить секреты после ошибки сохранения. '
                                    'Проверьте Windows Credential Manager.') from original_error

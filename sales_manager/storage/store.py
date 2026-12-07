@@ -16,7 +16,7 @@ def now():
 
 from .migrations import migrate
 
-_RELATIONSHIP_REVIEW = 'fit.relationship_reviewed_v8'
+_RELATIONSHIP_REVIEW = 'fit.relationship_reviewed_v9'
 
 _PRUNE_SOURCES = """
 WITH protected(id) AS (
@@ -95,7 +95,9 @@ class Store:
         """Retire recognisable false automatic FITs without changing manual decisions."""
         if self.get_setting(_RELATIONSHIP_REVIEW, False):
             return
-        from sales_manager.research.fit_rules import RULE_VERSION, evaluate_fit, technical_sale_reference
+        from sales_manager.research.fit_rules import (
+            RULE_VERSION, evaluate_fit, informational_keywords, technical_sale_reference,
+        )
         previous_reviewed = self.get_setting('fit.relationship_reviewed_v7', False)
         with self.db as db:
             rows = db.execute("""SELECT f.*,p.name AS product_name,c.name AS company_name
@@ -117,13 +119,16 @@ class Store:
                     technical_assortment = old_rule and rule == 'documented_assortment' and any(
                         isinstance(fact, dict) and fact.get('code') == rule
                         and technical_sale_reference(str(fact.get('quote', ''))) for fact in activities)
-                    if previous_reviewed and not technical_assortment:
+                    keyword_quote = old_rule and any(
+                        isinstance(fact, dict) and (fact.get('code') == rule or rule == 'activity:' + str(fact.get('code')))
+                        and informational_keywords(str(fact.get('quote', ''))) for fact in activities)
+                    if previous_reviewed and not (technical_assortment or keyword_quote):
                         continue
                     service_centre = any(isinstance(fact, dict) and re.search(r'сервисн\w*\s+центр', str(fact.get('quote', '')), re.I)
                                          for fact in activities)
                     baked_food = rule in ('activity:bakery', 'activity:confectionery')
                     mapped_electronics = profile.get('location_evidence') == 'mapped_location'
-                    if not ai_quote and not (old_rule and (baked_food or rule == 'documented_assortment' or
+                    if not ai_quote and not keyword_quote and not (old_rule and (baked_food or rule == 'documented_assortment' or
                             (rule == 'activity:electronics' and (service_centre or mapped_electronics)))):
                         continue
                     ids = json.loads(row['source_ids'] or '[]')
@@ -159,7 +164,7 @@ class Store:
                 except (TypeError, ValueError):
                     continue
                 if assessment['status'] == 'FIT':
-                    if technical_assortment and not ai_quote:
+                    if (technical_assortment or keyword_quote) and not ai_quote:
                         refreshed = assessment['profile']
                         profile.update({field: refreshed[field] for field in
                                         ('activities', 'rule', 'rule_version', 'relationship')})

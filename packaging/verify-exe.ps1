@@ -54,7 +54,15 @@ try {
         if(-not $process.WaitForExit(30000)){throw 'EXE did not finish diagnostics within 30 seconds.'}
         $process.WaitForExit()
         if($process.ExitCode -ne 0){throw ('EXE diagnostic exit code: '+$process.ExitCode)}
+        $profile=Join-Path $results 'LocalAppData\Argon\SalesManagerFirst'
+        $entries=@([IO.Directory]::GetFileSystemEntries($profile) | ForEach-Object {[IO.Path]::GetFileName($_)} | Sort-Object)
+        if(($entries -join ',') -ne 'logs,sales.sqlite3'){
+            throw ('Unexpected files after orderly EXE shutdown: '+($entries -join ', '))
+        }
         $report=Get-Content -LiteralPath (Join-Path $results 'result.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if($report.pid -and (Get-Process -Id $report.pid -ErrorAction SilentlyContinue)){
+            throw 'The packaged application process is still running after shutdown.'
+        }
         if(-not $report.ok -or -not $report.frozen -or -not $report.application_icon -or -not $report.credential_storage){throw 'Standalone diagnostic failed.'}
         if($report.application_version -ne $expectedVersion){throw 'EXE is older than the source application version.'}
         if($report.source_manifest_sha256 -ne $expectedManifestHash){throw 'EXE packaged source does not match the current source tree. Rebuild the application.'}
@@ -66,6 +74,7 @@ try {
         }
     }
     $report | Add-Member -NotePropertyName verified_source_manifest_sha256 -NotePropertyValue $expectedManifestHash -PassThru |
+        Add-Member -NotePropertyName profile_entries_after_exit -NotePropertyValue $entries -PassThru |
         Add-Member -NotePropertyName authenticode_status -NotePropertyValue ([string](Get-AuthenticodeSignature -FilePath $Exe).Status) -PassThru |
         ConvertTo-Json -Depth 5
 } finally {

@@ -179,11 +179,11 @@ def test_credentials_are_local_and_sqlite_copy_does_not_transfer_them(tmp_path, 
 
     monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'profile'))
     namespace = 'Argon.SalesManagerFirst.Tests.' + uuid.uuid4().hex
-    secrets = Secrets(service=namespace)
-    other_computer = Secrets(service=namespace + '.isolated')
+    store = Store()
+    secrets = Secrets(store, service=namespace)
+    other_computer = Secrets(store, service=namespace + '.isolated')
     credentials = {name: uuid.uuid4().hex for name in ('gigachat_key', 'tavily_key', 'exa_key', 'serper_key', 'firecrawl_key', 'jina_key')}
     password = uuid.uuid4().hex
-    store = Store(tmp_path / 'app.sqlite3')
     try:
         assert secrets.backend.persist == win32cred.CRED_PERSIST_LOCAL_MACHINE
         apply_settings(store, secrets, {'ai.model': 'GigaChat-2'}, credentials,
@@ -193,9 +193,10 @@ def test_credentials_are_local_and_sqlite_copy_does_not_transfer_them(tmp_path, 
             assert secrets.get(name) == value
             assert other_computer.get(name) == ''
             assert value not in dump
-            protected_file, _ = secrets._local_entry(name)
-            if protected_file.exists():
-                assert value.encode('utf-8') not in protected_file.read_bytes()
+            protected = store.one('SELECT protected FROM protected_credentials WHERE target=?',
+                                  (secrets._target(name),))
+            if protected:
+                assert value.encode('utf-8') not in protected['protected']
             else:
                 saved = secrets.backend._resolve_credential(namespace, name)
                 assert saved['Persist'] == win32cred.CRED_PERSIST_LOCAL_MACHINE
@@ -234,7 +235,11 @@ def test_existing_roaming_entries_become_local_without_losing_keys(tmp_path, mon
                 raise
             pytest.skip(f'Native Credential Manager cannot create legacy entries (WinError {error.winerror})')
         assert legacy._read_credential(namespace)['Persist'] == win32cred.CRED_PERSIST_ENTERPRISE
-        upgraded = Secrets(service=namespace)
+        store = Store()
+        try:
+            upgraded = Secrets(store, service=namespace)
+        finally:
+            store.close()
         for name, value in values.items():
             assert upgraded.get(name) == value
             assert upgraded.backend._resolve_credential(namespace, name)['Persist'] == win32cred.CRED_PERSIST_LOCAL_MACHINE
@@ -243,6 +248,8 @@ def test_existing_roaming_entries_become_local_without_losing_keys(tmp_path, mon
         assert all(record['Persist'] == win32cred.CRED_PERSIST_LOCAL_MACHINE
                    for target in targets if (record := legacy._read_credential(target)))
     finally:
+        if 'store' in locals():
+            store.close()
         for name in values:
             try:
                 legacy.delete_password(namespace, name)
@@ -265,9 +272,11 @@ def test_persistence_update_failure_keeps_previous_credential(monkeypatch, tmp_p
     monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
     monkeypatch.setattr(WinVaultKeyring, '_read_credential', lambda self, target: record if target == namespace else None)
     monkeypatch.setattr(win32cred, 'CredWrite', fail)
-    available = Secrets(service=namespace)
+    store = Store()
+    available = Secrets(store, service=namespace)
     assert available.get('gigachat_key') == value
     assert len(available.warnings) == 1
     assert 'Ключи сохранены' in available.warnings[0]
     assert value not in available.warnings[0]
     assert record['Persist'] == win32cred.CRED_PERSIST_ENTERPRISE
+    store.close()

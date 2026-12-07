@@ -256,10 +256,18 @@ ALTER TABLE market_observations ADD COLUMN approximate INTEGER CHECK(approximate
 ALTER TABLE market_observation_sources ADD COLUMN approximate INTEGER CHECK(approximate IN (0,1));
 '''
 
+PROTECTED_CREDENTIALS = '''
+CREATE TABLE protected_credentials(
+    target BLOB PRIMARY KEY CHECK(typeof(target)='blob' AND length(target)=32),
+    protected BLOB CHECK(protected IS NULL OR typeof(protected)='blob')
+) WITHOUT ROWID;
+'''
+
 MIGRATIONS = {1: SCHEMA, 2: MARKET_AND_FIT, 3: MARKET_SOURCES, 4: PREDICTABLE_ACTIONS,
               5: MARKET_PROGRESS, 6: COMPANY_LOCATIONS, 7: USAGE_ACCOUNTING, 8: MAIL_DELIVERY_AND_OPT_OUT,
               9: LEGACY_OUTBOUND_RESERVATION, 10: RESUMABLE_REVIEWS_AND_COVERAGE, 11: EMPTY_REVIEW_EXPIRY,
-              12: MAIL_REPLY_REVIEW, 13: SCOPED_COMPANY_RESULTS, 14: GMAIL_ONLY, 15: MARKET_APPROXIMATIONS}
+              12: MAIL_REPLY_REVIEW, 13: SCOPED_COMPANY_RESULTS, 14: GMAIL_ONLY, 15: MARKET_APPROXIMATIONS,
+              16: PROTECTED_CREDENTIALS}
 
 def migrate(connection):
     current = connection.execute('PRAGMA user_version').fetchone()[0]

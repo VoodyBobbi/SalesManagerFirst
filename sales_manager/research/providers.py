@@ -1301,8 +1301,11 @@ class RSSProvider:
         self._regional_items[country] = items
         return items
 
-    def search(self, query, country, limit=10):
+    def search(self, query, country, limit=10, *, accept=None):
         from .normalization import CATEGORIES, clean_text, product_candidates, normalize_product
+        if accept is not None:
+            from itertools import islice
+            return list(islice(filter(accept, self.discover(country, limit=None)), max(0, limit)))
         wanted = set(product_candidates(query))
         # A category query must also find its actual products in short RSS entries.
         category = clean_text(query)

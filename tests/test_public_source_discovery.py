@@ -71,6 +71,15 @@ def test_catalog_ranks_product_sections_before_applying_the_page_budget():
     html += '<a href="/rubrics/4">Мука пшеничная</a>'
     assert navigation_links(html, root, limit=1, query='мука')[0]['url'].endswith('/rubrics/4')
 
+def test_product_listing_retains_company_records_instead_of_more_rubrics():
+    root = 'https://directory.example/rubrics/4'
+    html = ''.join(f'<a href="/rubrics/{i}">Фильтры и комплектующие {i}</a>' for i in range(10, 80))
+    html += '<a href="/company/34">ООО «Дельта»</a><a href="/organization/36">SRL Aurora</a>'
+    assert navigation_links(html, root, limit=1, query='фильтры')[0]['url'].endswith('/rubrics/10')
+    links = navigation_links(html, root, limit=2, query='фильтры', prefer_records=True)
+    assert [item['url'] for item in links] == [
+        'https://directory.example/company/34', 'https://directory.example/organization/36']
+
 
 def test_configured_portal_is_discoverable_but_not_lookalike():
     roots = ['https://directory.example/companies']

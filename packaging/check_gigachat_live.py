@@ -1,15 +1,13 @@
 """Opt-in verified HTTPS diagnostics; never print or persist credentials.
 
-Without a saved key this only probes public endpoints. --completion explicitly
-permits one short semantic completion using the current user's stored access.
-The production database is opened read-only only to read access parameters.
+Without an explicitly supplied test key this only probes public endpoints.
+--completion permits one short semantic completion with that test key.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import sqlite3
 import sys
 import time
 
@@ -18,7 +16,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
 
 from sales_manager.ai.service import AIService, BASE, OAUTH
-from sales_manager.storage import Store, Secrets
+from sales_manager.storage import Store
+
+
+class TestCredential:
+    def __init__(self, value):
+        self.value = value
+
+    def get(self, name, default=''):
+        return self.value if name == 'gigachat_key' else default
 
 
 def probe(item):
@@ -43,28 +49,22 @@ def probe(item):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--scope', default='GIGACHAT_API_PERS')
     parser.add_argument('--completion', action='store_true')
     parser.add_argument('--output', default='build/gigachat-live.json')
     arguments = parser.parse_args()
-    secrets = Secrets()
-    names = ('gigachat_key', 'tavily_key', 'exa_key', 'serper_key', 'firecrawl_key', 'jina_key', 'mail_password')
-    report = {'credential_present': {name: bool(secrets.get(name)) for name in names}}
+    test_key = os.environ.get('SALES_MANAGER_TEST_GIGACHAT_KEY', '').strip()
+    report = {'credential_present': {'gigachat_key': bool(test_key)}}
     probes = [(label, method, url, bundled) for bundled in (False, True)
               for label, method, url in (('oauth', 'POST', OAUTH), ('models', 'GET', BASE + '/models'))]
     with ThreadPoolExecutor(max_workers=4) as pool:
         report['tls'] = list(pool.map(probe, probes))
-    if report['credential_present']['gigachat_key']:
+    if test_key:
         output = Path(arguments.output)
         output.parent.mkdir(parents=True, exist_ok=True)
         store = Store(output.parent / ('gigachat-diagnostic-' + str(time.time_ns()) + '.sqlite3'))
-        production = Path(os.environ['LOCALAPPDATA']) / 'Argon' / 'SalesManagerFirst' / 'sales.sqlite3'
-        if production.exists():
-            with sqlite3.connect(production.resolve().as_uri() + '?mode=ro', uri=True) as connection:
-                for key in ('ai.scope', 'ai.model'):
-                    row = connection.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
-                    if row:
-                        store.set_setting(key, json.loads(row[0]))
-        ai = AIService(store, secrets)
+        store.set_setting('ai.scope', arguments.scope)
+        ai = AIService(store, TestCredential(test_key))
         try:
             report['authorization_and_models'] = ai.test()
             if arguments.completion:

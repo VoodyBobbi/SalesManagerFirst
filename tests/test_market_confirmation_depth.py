@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from sales_manager.research import service as module
-from sales_manager.research.providers import SearchResult
+from sales_manager.research.providers import RSSProvider, SearchResult
 from sales_manager.research.service import ResearchService
 from sales_manager.storage import Store, now
 
@@ -190,7 +190,10 @@ def test_confirmation_verifies_relevant_page_without_figures_and_filters_known_p
                                    'Продажи муки в Польше за квартал выросли на 15%')
             off_scope = SearchResult('https://another-market.example/market',
                                      'Продажи муки в России выросли на 15%')
-            monkeypatch.setattr(research, '_search', lambda *_args, **_kwargs: [known, foreign, off_scope, regional])
+            off_product = SearchResult('https://another-product.example/market',
+                                       'Продажи автомобилей в Беларуси выросли на 15%')
+            monkeypatch.setattr(research, '_search',
+                                lambda *_args, **_kwargs: [known, foreign, off_scope, off_product, regional])
             task = {'phase': 'search', 'provider': provider, 'query': 'Мука продажи Беларусь',
                     'country': 'Беларусь', 'market': True, 'followup': 'confirm_signal',
                     'selected_countries': ['Беларусь'], 'confirmation_product': 'мука',
@@ -200,5 +203,24 @@ def test_confirmation_verifies_relevant_page_without_figures_and_filters_known_p
         assert [(item['phase'], item['result']['url']) for item in queued] == [
             ('market_page', 'https://alternate-exa.example/statistics'),
             ('market_page', 'https://alternate-rss.example/statistics')]
+    finally:
+        store.close()
+
+
+def test_rss_confirmation_filters_before_applying_the_result_limit(tmp_path, monkeypatch):
+    store, research, run = make_service(tmp_path, monkeypatch, [])
+    entries = [SearchResult(f'https://original.example/{i}', 'Продажи муки в Беларуси')
+               for i in range(12)]
+    entries += [SearchResult('https://foreign.example/item', 'Продажи муки в России выросли на 15%'),
+                SearchResult('https://unrelated.example/item', 'Продажи холодильников в Беларуси выросли на 15%'),
+                SearchResult('https://independent.example/item', 'Продажи муки в Беларуси выросли на 15%')]
+    rss = RSSProvider(lambda _url: None, [])
+    monkeypatch.setattr(rss, 'discover', lambda *args, **kwargs: entries)
+    research._active_kind = 'market'
+    research._active_run_id = run
+    try:
+        found = research._search('rss', rss, 'мука', 'Беларусь', limit=1,
+                                 exclude_domains=['original.example'], confirmation_product='мука')
+        assert [item.url for item in found] == ['https://independent.example/item']
     finally:
         store.close()
