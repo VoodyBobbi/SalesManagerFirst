@@ -243,10 +243,23 @@ CREATE TABLE market_observation_scopes(
 CREATE INDEX market_observation_scopes_countries ON market_observation_scopes(countries);
 '''
 
+GMAIL_ONLY = '''
+UPDATE mail_accounts SET connected=0 WHERE connected=1 AND (
+    provider IS NOT 'gmail' OR imap_host IS NOT 'imap.gmail.com' OR imap_port IS NOT 993
+    OR smtp_host IS NOT 'smtp.gmail.com' OR smtp_port IS NOT 465
+    OR (lower(email) NOT LIKE '%@gmail.com' AND lower(email) NOT LIKE '%@googlemail.com')
+);
+'''
+
+MARKET_APPROXIMATIONS = '''
+ALTER TABLE market_observations ADD COLUMN approximate INTEGER CHECK(approximate IN (0,1));
+ALTER TABLE market_observation_sources ADD COLUMN approximate INTEGER CHECK(approximate IN (0,1));
+'''
+
 MIGRATIONS = {1: SCHEMA, 2: MARKET_AND_FIT, 3: MARKET_SOURCES, 4: PREDICTABLE_ACTIONS,
               5: MARKET_PROGRESS, 6: COMPANY_LOCATIONS, 7: USAGE_ACCOUNTING, 8: MAIL_DELIVERY_AND_OPT_OUT,
               9: LEGACY_OUTBOUND_RESERVATION, 10: RESUMABLE_REVIEWS_AND_COVERAGE, 11: EMPTY_REVIEW_EXPIRY,
-              12: MAIL_REPLY_REVIEW, 13: SCOPED_COMPANY_RESULTS}
+              12: MAIL_REPLY_REVIEW, 13: SCOPED_COMPANY_RESULTS, 14: GMAIL_ONLY, 15: MARKET_APPROXIMATIONS}
 
 def migrate(connection):
     current = connection.execute('PRAGMA user_version').fetchone()[0]

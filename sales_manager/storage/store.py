@@ -16,7 +16,7 @@ def now():
 
 from .migrations import migrate
 
-_RELATIONSHIP_REVIEW = 'fit.relationship_reviewed_v7'
+_RELATIONSHIP_REVIEW = 'fit.relationship_reviewed_v8'
 
 _PRUNE_SOURCES = """
 WITH protected(id) AS (
@@ -95,7 +95,8 @@ class Store:
         """Retire recognisable false automatic FITs without changing manual decisions."""
         if self.get_setting(_RELATIONSHIP_REVIEW, False):
             return
-        from sales_manager.research.fit_rules import RULE_VERSION, evaluate_fit
+        from sales_manager.research.fit_rules import RULE_VERSION, evaluate_fit, technical_sale_reference
+        previous_reviewed = self.get_setting('fit.relationship_reviewed_v7', False)
         with self.db as db:
             rows = db.execute("""SELECT f.*,p.name AS product_name,c.name AS company_name
                 FROM company_fit f JOIN products p ON p.id=f.product_id JOIN companies c ON c.id=f.company_id
@@ -113,6 +114,11 @@ class Store:
                     old_rule = profile.get('rule_version') != RULE_VERSION
                     activities = profile.get('activities')
                     activities = activities if isinstance(activities, list) else []
+                    technical_assortment = old_rule and rule == 'documented_assortment' and any(
+                        isinstance(fact, dict) and fact.get('code') == rule
+                        and technical_sale_reference(str(fact.get('quote', ''))) for fact in activities)
+                    if previous_reviewed and not technical_assortment:
+                        continue
                     service_centre = any(isinstance(fact, dict) and re.search(r'сервисн\w*\s+центр', str(fact.get('quote', '')), re.I)
                                          for fact in activities)
                     baked_food = rule in ('activity:bakery', 'activity:confectionery')
@@ -149,10 +155,18 @@ class Store:
                                             'tags': {tag[1]: tag[2]}, 'structured_source_id': page['source_id'],
                                             'structured_text': page['text']}
                                 break
-                    confirmed = evaluate_fit(row['product_name'], pages, metadata, '')['status'] == 'FIT'
+                    assessment = evaluate_fit(row['product_name'], pages, metadata, '')
                 except (TypeError, ValueError):
                     continue
-                if confirmed:
+                if assessment['status'] == 'FIT':
+                    if technical_assortment and not ai_quote:
+                        refreshed = assessment['profile']
+                        profile.update({field: refreshed[field] for field in
+                                        ('activities', 'rule', 'rule_version', 'relationship')})
+                        db.execute("""UPDATE company_fit SET reason=?,activity_profile=?,fit_key=''
+                            WHERE product_id=? AND company_id=?""",
+                                   (assessment['reason'], json.dumps(profile, ensure_ascii=False),
+                                    row['product_id'], row['company_id']))
                     continue
                 db.execute("UPDATE company_fit SET status='INSUFFICIENT_EVIDENCE',potential=1,a=NULL,reason=?,fit_key='',ai_checked_key='' WHERE product_id=? AND company_id=?",
                            ('Нужна проверка: прежняя автоматическая оценка деятельности не подтверждена. ' + reason,

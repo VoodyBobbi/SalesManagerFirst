@@ -65,6 +65,62 @@ def free_access_valid(record, key):
                                key, record)
 
 
+def provider_access(name, key, proof=None, *, keyed=False, enabled=True,
+                    anonymous_supported=False, anonymous_allowed=False,
+                    commercial_reason=''):
+    """Describe one source without conflating four independent conditions.
+
+    ``credential`` answers whether a key is present, ``authorization`` whether
+    the provider accepted it, ``billing`` whether a free operation is proven,
+    and ``commercial`` whether the terms permit this use. ``allowed`` is true
+    only for a mode that may actually send a search request. No network call is
+    made here, so a saved proof is the only authorization evidence available.
+    """
+    has_key = isinstance(key, str) and bool(key)
+    if (not has_key or not isinstance(proof, dict) or proof.get('provider') != name
+            or proof.get('key_hash') != credential_hash(key)):
+        proof = {}
+    evidence = list(dict.fromkeys(proof.get('evidence') or DOCUMENTATION.get(name, ())))
+    base = dict(provider=name, allowed=False, mode='none', credential='not_required',
+                authorization='not_required', billing='not_applicable',
+                commercial='allowed', reason='', action='', evidence=evidence)
+    if not enabled:
+        return {**base, 'reason': 'Источник отключён в настройках.',
+                'action': 'Включите источник'}
+    if not keyed:
+        return {**base, 'allowed': True, 'mode': 'public',
+                'reason': 'Открытый источник без API-ключа.'}
+    if not has_key:
+        if anonymous_supported and anonymous_allowed:
+            return {**base, 'allowed': True, 'mode': 'anonymous',
+                    'credential': 'not_required', 'reason': 'Открытый режим без API-ключа.'}
+        return {**base, 'mode': 'none', 'credential': 'missing', 'authorization': 'not_checked',
+                'billing': 'unverified',
+                'commercial': 'restricted' if commercial_reason else 'unconfirmed',
+                'reason': commercial_reason or 'Введите API-ключ для этого источника.',
+                'action': 'Добавьте API-ключ' if not commercial_reason else ''}
+    authorization = ('valid' if proof.get('key_valid') is True else
+                     'invalid' if proof.get('key_valid') is False else 'unknown')
+    if not commercial_reason and free_access_allowed(name, key, proof):
+        return {**base, 'allowed': True, 'mode': 'keyed', 'credential': 'present',
+                'authorization': 'valid', 'billing': 'verified_free', 'commercial': 'verified',
+                'reason': proof.get('reason') or 'Бесплатная операция подтверждена.',
+                'policy': proof.get('billing_mode', '')}
+    if anonymous_supported and anonymous_allowed:
+        return {**base, 'allowed': True, 'mode': 'anonymous', 'credential': 'present',
+                'authorization': authorization, 'billing': 'not_applicable',
+                'commercial': 'allowed',
+                'reason': 'Ключ не используется: доступен открытый режим без API-ключа.'}
+    if commercial_reason:
+        return {**base, 'credential': 'present', 'authorization': authorization,
+                'billing': 'unverified', 'commercial': 'restricted', 'reason': commercial_reason,
+                'action': 'Получите подтверждение условий у сервиса'}
+    return {**base, 'credential': 'present', 'authorization': authorization,
+            'billing': 'unverified', 'commercial': 'unconfirmed',
+            'reason': proof.get('reason') or 'Бесплатная коммерческая операция не подтверждена.',
+            'action': proof.get('action') or 'Проверьте тариф и условия использования'}
+
+
 def verify_free_access(name, key, request):
     """Return only confirmed free allowance, without making a search request.
 

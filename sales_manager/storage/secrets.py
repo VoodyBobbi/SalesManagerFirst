@@ -51,7 +51,7 @@ def _protect(data, entropy, *, decrypt=False):
 class Secrets:
     service = 'Argon.SalesManagerFirst'
     credential_names = ('gigachat_key', 'tavily_key', 'exa_key', 'serper_key',
-                        'firecrawl_key', 'jina_key', 'mail_password', 'mail_oauth_refresh')
+                         'firecrawl_key', 'jina_key', 'mail_password')
 
     def __init__(self, service=None):
         if service:

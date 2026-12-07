@@ -87,9 +87,24 @@ def test_budget_and_autorun_controls_are_persisted(window):
     assert window.save_settings()
     assert window.store.get_setting('ai.token_limit') == 35000
     assert not hasattr(window, 'auto_recovery')
-    assert window._auto_recovery_enabled
+    assert not window._session_research_runs
     assert not window.recovery_timer.isActive()
     assert window.ai_budget_status.isHidden()
+
+
+def test_saved_research_is_not_started_without_a_user_action(window, monkeypatch):
+    run_id = window.store.execute(
+        'INSERT INTO job_runs(kind,status,countries,created_at,updated_at) VALUES(?,?,?,?,?)',
+        ('market', 'interrupted', '["Россия"]', now(), now()))
+    window.store.execute('INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,?)',
+                         (run_id, 'saved', '{}', 'pending'))
+    calls = []
+    monkeypatch.setattr(window.research, 'resume_market',
+                        lambda *args: calls.append(args) or {'status': 'complete'}, raising=False)
+    assert not window.schedule_recovery()
+    window.recover_research()
+    assert calls == []
+    assert not window.recovery_timer.isActive()
 
 
 def test_rejected_ai_generation_has_editable_draft_after_one_call(window, monkeypatch, qtbot):

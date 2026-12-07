@@ -99,3 +99,35 @@ def test_upgrade_rechecks_old_buyer_relationship_against_the_owners_activity(tmp
             {'status': 'INSUFFICIENT_EVIDENCE'}, {'status': 'FIT'}]
     finally:
         store.close()
+
+
+@pytest.mark.parametrize('has_sale', [False, True])
+def test_upgrade_replaces_technical_assortment_evidence_only_with_confirmed_trade(tmp_path, has_sale):
+    store = Store(tmp_path / 'technical-sale.sqlite3')
+    try:
+        product = store.ensure_product('дизельное топливо')['id']
+        company = store.execute('INSERT INTO companies(name,created_at) VALUES(?,?)', ('Терминал', now()))
+        technical = 'Маркировка дизельного топлива для продажи соответствует установленным правилам.'
+        sale = 'Sales of EURO-5 diesel and EURO-5 gasoline'
+        technical_id = store.put_source('https://terminal.example/catalog/fuel', text=technical)
+        sources = [technical_id]
+        if has_sale:
+            sources.append(store.put_source('https://terminal.example/', text=sale))
+        profile = {'rule': 'documented_assortment', 'rule_version': 'activity-fit-v21', 'activities': [
+            {'code': 'documented_assortment', 'quote': technical, 'source_id': technical_id}
+        ]}
+        store.execute("""INSERT INTO company_fit(product_id,company_id,status,reason,source_ids,activity_profile)
+                         VALUES(?,?,'FIT',?,?,?)""",
+                      (product, company, technical, json.dumps(sources), json.dumps(profile)))
+        store.set_setting('fit.relationship_reviewed_v7', True)
+        store.execute('DELETE FROM settings WHERE key=?', (_RELATIONSHIP_REVIEW,))
+
+        store.review_legacy_fit()
+
+        row = store.one('SELECT status,reason,activity_profile FROM company_fit WHERE company_id=?', (company,))
+        assert row['status'] == ('FIT' if has_sale else 'INSUFFICIENT_EVIDENCE')
+        if has_sale:
+            assert sale in row['reason']
+            assert json.loads(row['activity_profile'])['activities'][-1]['source_id'] == sources[-1]
+    finally:
+        store.close()

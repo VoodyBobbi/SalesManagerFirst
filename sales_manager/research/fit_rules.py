@@ -3,10 +3,12 @@ import re
 
 from .extraction import domain_of
 from .geography import COUNTRY_NAMES, recognized_countries
+from .localized_market import localized_product_kind
 from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_EQUIPMENT,
-                            PRODUCTS, clean_text, mentions_product, normalize_product, osm_filters, product_phrase)
+                            PRODUCTS, clean_text, market_product_kind, mentions_product, normalize_product,
+                            osm_filters, product_phrase)
 
-RULE_VERSION = 'activity-fit-v21'
+RULE_VERSION = 'activity-fit-v24'
 
 # A label is recorded only with a matching saved passage or a structured OSM tag.
 ACTIVITIES = (
@@ -68,11 +70,64 @@ OSM_LABELS = {'honey_trade': 'торговля мёдом', 'apparel': 'прод
 
 OWN_PURCHASE = r'\b(?:закупаем|покупаем|we (?:buy|purchase|source)|wir (?:kaufen|beziehen)|nous achetons|compramos)\b'
 OWN_USE = r'\b(?:используем|эксплуатируем|развёртываем|развертываем|оснащаем|we (?:use|operate|install)|nous utilisons|wir (?:verwenden|betreiben)|utilizamos)\b'
+OWN_SALE = r'\b(?:прода[её]м|поставля[её]м|предлагаем|реализуем|we (?:sell|supply|stock|import|offer))\b'
 ASSORTMENT = (r'магазин|каталог|прода[её]м|продаж|поставля[её]м|ассортимент|дистрибьют|'
               r'\bоптом\b|\bоптов\w*\s+(?:поставк|торговл)\w*|'
               r'\b(?:wholesal\w*|distribut\w*|supplier|we (?:sell|supply|stock|import)|shop|catalogue?|'
               r'großhandel|fachhandel|lieferant|sortiment|vente|grossiste|fournisseur|'
               r'distribuidor\w*|proveedor\w*|mayorista\w*|tienda)\b')
+SALE_HEADING = re.compile(r'^\s*(?:wholesale\s+)?sales?\s+of\s+', re.I)
+SALE_ITEM_SEPARATOR = re.compile(r'\s*,\s*(?:and\s+)?|\s+(?:and|&)\s+', re.I)
+TECHNICAL_SALE_CONTEXT = re.compile(
+    r'\b(?:классификаци|маркировк|сертификаци|регулировани)\w*|'
+    r'\b(?:classification|label(?:ing|ling)|certification|regulations?|regulatory)\b', re.I)
+OFFER_ADDON = re.compile(r'\b(?:аксессуар\w*|чех\w*|креплен\w*|вкладыш\w*|запчаст\w*|'
+                         r'accessor\w*|cases?|covers?|mounts?|parts?|liners?)\b', re.I)
+
+
+def technical_sale_reference(sentence):
+    """A description of selling rules does not establish the site's own trade."""
+    return bool(TECHNICAL_SALE_CONTEXT.search(sentence)
+                and re.search(r'\b(?:продаж\w*|sales?)\b', sentence, re.I)
+                and not re.search(OWN_SALE, sentence, re.I))
+
+
+def _sale_heading_lists(product, item_text):
+    """Read whole goods in a heading, rejecting lists with an unbound shared noun."""
+    if item_text.rstrip().endswith('?'):
+        return False
+    items = SALE_ITEM_SEPARATOR.split(item_text.strip(' .!'))
+    forms = [localized_product_kind(item, 'en') for item in items]
+    if len(items) > 1:
+        # A partial match is ambiguous in phrases like "smartphone and tablet
+        # cases"; only lists of independently recognized items establish trade.
+        return all(forms) and product in forms
+    item = clean_text(items[0])
+    return forms[0] == product or market_product_kind(item) == product or bool(product_phrase(product).fullmatch(item))
+
+
+def _own_offer_quote(product, page):
+    offer = page.get('own_product_offer')
+    if not offer or not page.get('source_id') or page.get('publication'):
+        return ''
+    name = offer['name']
+    title = clean_text(name)
+    if not product_phrase(product).fullmatch(title) and localized_product_kind(title, 'en') != product:
+        # A specific model may follow the product and its declared brand.
+        # Unsupported modifiers or another kind of item do not become evidence.
+        product_prefix = product_phrase(product).match(title)
+        brand = clean_text(offer['brand'])
+        if not product_prefix or not brand:
+            return ''
+        suffix = title[product_prefix.end():].strip()
+        if suffix != brand and not suffix.startswith(brand + ' '):
+            return ''
+        model = name.split()[len(title[:product_prefix.end()].split()) + len(brand.split()):]
+        if OFFER_ADDON.search(' '.join(model)) or any(not re.search(r'[A-Z0-9]', part) for part in model):
+            return ''
+    quote = re.search(r'\s+'.join(map(re.escape, name.split())), page['text'], re.I)
+    return quote[0] if quote else ''
+
 
 NEARBY_PLACE = (r'рядом(?:\s+с(?:\s+нами)?)?|поблизости|по\s+соседству|через\s+дорогу|'
                 r'(?:вход|проход|дойти|пройти|доехать|проехать)\s+через|'
@@ -461,7 +516,9 @@ def evaluate_fit(product_name, pages, metadata, country):
         text = page.get('text', '')
         sentence = text[start:end]
         purchase = re.search(OWN_PURCHASE, sentence, re.I)
-        assortment = re.search(ASSORTMENT, sentence, re.I)
+        sale_heading = SALE_HEADING.match(sentence)
+        sale_item = bool(sale_heading and _sale_heading_lists(product, sentence[sale_heading.end():]))
+        assortment = sale_item if sale_heading else re.search(ASSORTMENT, sentence, re.I)
         # A following phrase such as «для нашего предприятия» describes the
         # purpose of a purchase, not a new product type. Require the purchased
         # noun immediately after the verb so «чехлы для смартфонов» cannot
@@ -469,11 +526,13 @@ def evaluate_fit(product_name, pages, metadata, country):
         direct_purchase = bool(purchase and re.search(
             OWN_PURCHASE + r'\s+' + product_phrase(product).pattern, sentence, re.I))
         if assortment and not purchase:
+            if technical_sale_reference(sentence):
+                continue
             terms = list(product_phrase(product).finditer(sentence))
             if terms and all(INDIRECT_MATERIAL.search(sentence[:term.start()]) for term in terms):
                 continue
         if (not (purchase or assortment) or _denied_assortment(sentence) or not _own_activity(text, start, end)
-                or not (mentions_product(product, sentence) or direct_purchase)):
+                or not (mentions_product(product, sentence) or direct_purchase or sale_item)):
             continue
         if purchase:
             code, label, relationship = 'documented_purchase', 'закупки организации', 'организация закупает товар'
@@ -484,6 +543,19 @@ def evaluate_fit(product_name, pages, metadata, country):
             'quote': sentence[:350], 'source_id': page.get('source_id'), 'source_url': page.get('url', '')})
         return {'status': 'FIT', 'potential': False, 'profile': profile,
                 'reason': f'Факт: «{sentence[:300]}». Связь: {relationship}. Гипотеза: возможно новое предложение товара «{product_name}».'}
+    for page in pages:
+        if not (quote := _own_offer_quote(product, page)):
+            continue
+        code = 'documented_assortment'
+        relationship = 'товар указан в собственном каталоге организации'
+        availability = page['own_product_offer']['availability']
+        profile.update(rule=code, relationship=relationship)
+        profile['activities'].append({'code': code, 'label': 'ассортимент организации', 'quote': quote,
+            'source_id': page['source_id'], 'source_url': page['url'], 'availability': availability})
+        stock = ' В карточке указано, что товара нет в наличии.' if availability in ('OutOfStock', 'SoldOut') else ''
+        return {'status': 'FIT', 'potential': False, 'profile': profile,
+                'reason': f'Факт: «{quote}». Связь: {relationship}.{stock} '
+                          f'Гипотеза: возможно новое предложение товара «{product_name}».'}
     application = metadata.get('application')
     if application and profile['country']:
         direction = product_phrase(application['direction'])
@@ -586,7 +658,8 @@ def semantic_evidence_allowed(product_name, pages, quote):
     checks only reject absent quotes, explicit refusals and third-party claims.
     """
     excerpt = clean_text(quote)
-    if len(excerpt) < 12 or all(_denied_assortment(clause) for clause in CLAUSE_BOUNDARY.split(excerpt)):
+    if len(excerpt) < 12 or all(_denied_assortment(clause) or technical_sale_reference(clause)
+                                for clause in CLAUSE_BOUNDARY.split(excerpt)):
         return False
     if evaluate_fit(product_name, pages, {}, '')['status'] == 'NOT_FIT':
         return False

@@ -1,9 +1,11 @@
 """Regression cases for product forms, buyer evidence and market ordering."""
 from datetime import datetime, timezone
+import json
 from unittest.mock import Mock
 
 import pytest
 
+from sales_manager.research.extraction import parse_page
 from sales_manager.research.fit_rules import evaluate_fit, semantic_evidence_allowed
 from sales_manager.research.market import extract_observations, market_ranking
 from sales_manager.research.normalization import matches_product, normalize_product, product_candidates
@@ -39,6 +41,12 @@ def test_short_furniture_does_not_match_longer_words(canonical, unrelated):
     assert canonical not in product_candidates(unrelated)
 
 
+def test_plural_modifier_uses_adjectival_reading_when_a_noun_agrees():
+    assert normalize_product('спальные мешки') == 'спальный мешок'
+    assert normalize_product('спальные комнаты') == 'спальная комната'
+    assert normalize_product('магазин спальных мешков') != 'спальный мешок'
+
+
 @pytest.mark.parametrize('product,text', [
     ('офисное кресло', 'Магазин мебели. В каталоге продаём офисные кресла.'),
     ('картонная коробка', 'Мы производим мебель. В каталоге продаём картонные коробки.'),
@@ -48,6 +56,84 @@ def test_exact_assortment_takes_priority_over_weak_activity(product, text):
     result = evaluate_fit(product, pages(text), {}, 'Россия')
     assert result['status'] == 'FIT'
     assert result['profile']['rule'] == 'documented_assortment'
+
+
+@pytest.mark.parametrize('technical', [
+    'При классификации дизельного топлива для его маркировки для продажи в России руководствуются двумя параметрами.',
+    'Новые правила сертификации обязательны для продажи дизельного топлива.',
+])
+def test_technical_sellability_is_not_an_assortment_claim(technical):
+    assert evaluate_fit('дизельное топливо', pages(technical), {}, 'Узбекистан')['status'] == 'INSUFFICIENT_EVIDENCE'
+    assert not semantic_evidence_allowed('дизельное топливо', pages(technical), technical)
+
+
+def test_real_diesel_sales_heading_replaces_technical_mention_as_evidence():
+    technical = 'Маркировка дизельного топлива для продажи соответствует установленным правилам.'
+    sale = 'Sales of EURO-5 diesel and EURO-5 gasoline'
+    official = {'url': 'https://terminal.example/', 'source_id': 2, 'text': sale}
+    result = evaluate_fit('дизельное топливо', pages(technical) + [official], {}, 'Узбекистан')
+    assert result['status'] == 'FIT'
+    assert result['profile']['rule'] == 'documented_assortment'
+    assert result['profile']['activities'][-1]['quote'] == sale
+    assert result['profile']['activities'][-1]['source_id'] == 2
+
+
+@pytest.mark.parametrize(('product', 'heading'), [
+    ('смартфон', 'Sales of laptops and smartphones'),
+    ('кофе', 'Wholesale sales of coffee'),
+    ('centrifugal pump', 'Sales of centrifugal pumps'),
+    ('дизельное топливо', 'Sales of diesel fuel'),
+])
+def test_sale_heading_can_confirm_different_product_forms(product, heading):
+    result = evaluate_fit(product, pages(heading), {}, 'Узбекистан')
+    assert result['profile']['rule'] == 'documented_assortment'
+    assert result['profile']['activities'][-1]['quote'] == heading
+
+
+@pytest.mark.parametrize(('product', 'heading'), [
+    ('дизельное топливо', 'Sales of EURO-5 diesel engines'),
+    ('дизельное топливо', 'Sales of EURO-5 diesel and gasoline engines'),
+    ('смартфон', 'Wholesale sales of smartphone cases'),
+    ('смартфон', 'Sales of smartphone and tablet cases'),
+    ('смартфон', 'Sales of smartphones and laptop cases'),
+    ('смартфон', 'Sales of smartphones?'),
+    ('смартфон', 'Sales of smartphones increased this month'),
+    ('смартфон', 'Sales of smartphone certification services'),
+])
+def test_sale_heading_does_not_infer_a_good_from_an_accessory_or_commentary(product, heading):
+    assert evaluate_fit(product, pages(heading), {}, 'Узбекистан')['status'] == 'INSUFFICIENT_EVIDENCE'
+
+
+@pytest.mark.parametrize(('title', 'offer_override', 'path', 'status'), [
+    ('Керамическая мембрана ACME FILTR-X 10', {}, '/products/membrane', 'FIT'),
+    ('Керамическая мембрана ACME FILTR-X 10', {'url': 'https://other.example/item'}, '/products/membrane',
+     'INSUFFICIENT_EVIDENCE'),
+    ('Керамическая мембрана ACME FILTR-X 10', {'seller': {'name': 'Партнёр'}}, '/products/membrane',
+     'INSUFFICIENT_EVIDENCE'),
+    ('Керамическая мембрана ACME FILTR-X 10', {'availability': 'Discontinued'}, '/products/membrane',
+     'INSUFFICIENT_EVIDENCE'),
+    ('Керамическая мембрана ACME FILTR-X 10', {}, '/news/membrane', 'INSUFFICIENT_EVIDENCE'),
+    ('Керамическая мембрана ACME CASE 10', {}, '/products/membrane-case', 'INSUFFICIENT_EVIDENCE'),
+    ('Корпус для керамической мембраны ACME FILTR-X 10', {}, '/products/membrane-holder', 'INSUFFICIENT_EVIDENCE'),
+])
+def test_own_priced_product_detail_establishes_assortment(title, offer_override, path, status):
+    domain = 'https://shop.example'
+    url = domain + path
+    document = [
+        {'@type': 'Store', 'name': 'Фильтры', 'url': domain},
+        {'@type': 'Product', 'name': title, 'url': url, 'brand': {'name': 'ACME'}, 'offers': {
+            '@type': 'Offer', 'url': url + '?variant=1', 'price': '25.00', 'priceCurrency': 'MDL',
+            'availability': 'https://schema.org/OutOfStock', **offer_override}},
+    ]
+    html = f'<h1>{title}</h1><p>25 MDL</p><script type="application/ld+json">{json.dumps(document)}</script>'
+    page = dict(parse_page(html, url, 'Молдова'), source_id=5)
+    result = evaluate_fit('керамические мембраны', [page], {}, 'Молдова')
+    assert result['status'] == status
+    if status == 'FIT':
+        assert result['profile']['rule'] == 'documented_assortment'
+        fact = result['profile']['activities'][-1]
+        assert fact['quote'] == title and fact['source_id'] == 5
+        assert 'нет в наличии' in result['reason']
 
 
 @pytest.mark.parametrize('product,text', [

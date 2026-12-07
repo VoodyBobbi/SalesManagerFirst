@@ -48,7 +48,7 @@ class Keys:
 
     def get(self, name, default=''):
         if name == 'mail_password':
-            return 'test-password'
+            return 'abcdefghijklmnop'
         return self.key if name == 'gigachat_key' else default
 
 
@@ -383,7 +383,7 @@ def test_run_rechecks_completed_queue_id_after_company_evidence_changes(research
     manual_company = store.one('SELECT id FROM companies WHERE id<>?', (company,))['id']
     store.set_company_fit_manual(product['id'], manual_company, 'FIT', 'Подтверждено покупателем.')
     store.execute('INSERT INTO mail_accounts(id,email,provider,imap_host,smtp_host,connected) VALUES(1,?,?,?,?,1)',
-                  ('owner@sender.test', 'manual', 'imap.sender.test', 'smtp.sender.test'))
+                  ('owner@gmail.com', 'gmail', 'imap.gmail.com', 'smtp.gmail.com'))
     store.execute('INSERT INTO permissions(company_id,email,basis,evidence,created_at) VALUES(?,?,?,?,?)',
                   (manual_company, 'office@manual-buyer.ru', 'Согласие', 'Сохранённое согласие', now()))
     offer = store.execute('INSERT INTO offers(product_id,company_id,subject,body,approved,created_at,updated_at) VALUES(?,?,?,?,1,?,?)',
@@ -392,7 +392,6 @@ def test_run_rechecks_completed_queue_id_after_company_evidence_changes(research
     smtp = Mock()
     smtp.send_message.return_value = {}
     monkeypatch.setattr(mail, '_smtp', lambda *_: smtp)
-    monkeypatch.setattr(mail, '_append_sent', lambda *_: None)
     assert mail.send_offer(offer) == 'Отправлено'
     with research.automatic_recovery():
         first = research._run('companies', product['id'], countries,

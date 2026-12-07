@@ -176,14 +176,27 @@ def test_configured_sources_in_cooldown_reach_scheduler_and_exhausted_summary(wi
 
 
 @pytest.mark.parametrize('kind,tab', [('market', 0), ('companies', 1)])
-def test_saved_pause_can_be_cancelled_on_its_tab(window, kind, tab):
+def test_pause_from_current_session_can_be_cancelled_on_its_tab(window, kind, tab, monkeypatch, qtbot):
     pid = window.store.ensure_product('Кофе')['id'] if tab else None
     if pid:
         window.open_product(pid)
     run = window.store.execute("""INSERT INTO job_runs(kind,product_id,status,reason,countries,created_at,updated_at)
         VALUES(?,?,'complete_partial','source_cooldown',?,?,?)""",
         (kind, pid, json.dumps(window.countries, ensure_ascii=False), now(), now()))
-    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,'waiting','{}','deferred')", (run,))
+    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,'waiting',?,'deferred')",
+                         (run, '{"ready_at":9999999999}'))
+    window.restore_research_notices()
+    assert window.busy_overlay.isHidden()
+    if tab:
+        assert 'Нажмите «Найти компании»' in window.company_research_notice.text()
+    else:
+        assert window.market_research_notice.isHidden()
+    def resume(run_id, *_):
+        assert run_id == run
+        return {'run_id': run_id, 'status': 'complete_partial'}
+    monkeypatch.setattr(window.research, 'resume_companies' if tab else 'resume_market', resume, raising=False)
+    window.start_research(kind, run_id=run)
+    qtbot.waitUntil(lambda: not window.workers)
     window.tabs.setCurrentIndex(2)
     assert window.busy_overlay.isHidden()
     window.tabs.setCurrentIndex(tab)
@@ -205,8 +218,11 @@ def test_explicitly_cancelled_run_does_not_recover(window, monkeypatch, qtbot):
     def recover(saved_id, countries, emit, cancel):
         calls.append((saved_id, countries))
         return {'run_id': run_id, 'status': 'interrupted'}
-    monkeypatch.setattr(window.research, 'research_market', lambda *args: pytest.fail('Recovery must target the exact saved run'), raising=False)
+    monkeypatch.setattr(window.research, 'research_market',
+                        lambda *_: {'run_id': run_id, 'status': 'interrupted', 'reason': 'user'}, raising=False)
     monkeypatch.setattr(window.research, 'resume_market', recover, raising=False)
+    window.start_market()
+    qtbot.waitUntil(lambda: not window.workers)
     window.recover_research()
     qtbot.waitUntil(lambda: not window.workers)
     window.recover_research()

@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from sales_manager.research.market import article_text, extract_observations, market_evidence, market_ranking
+from sales_manager.research.market import (article_text, extract_observations, market_assessment_facts, market_evidence,
+                                           market_ranking)
 from sales_manager.research.providers import SearchResult
 from sales_manager.research.safe_http import FetchError
 from sales_manager.research.service import ResearchService
@@ -34,6 +35,42 @@ def test_sales_quantity_is_saved_with_product_unit_period_market_source(service)
         'смартфон', 'sales', 500, 'units', '2026-09', 'Россия')
     assert row['url'] == 'https://source.example/report' and '500 штук' in row['excerpt']
     assert row['published_at'] == '' and row['measured'] == 1
+
+
+@pytest.mark.parametrize('claims', [
+    ('В России в {year} году продажи смартфонов выросли примерно на 20%.',
+     'В России в {year} году продажи смартфонов выросли на 20%.'),
+    ('According to Rosstat, bicycle sales in Russia reportedly grew by approximately 20% in {year}.',
+     'Bicycle sales in Russia grew by 20% in {year}.'),
+])
+def test_approximation_survives_storage_analysis_index_and_display(service, claims):
+    as_of = datetime.now(timezone.utc)
+    year = as_of.year
+    approximate, exact = (claim.format(year=year) for claim in claims)
+    ingest(service, approximate, published=as_of.date().isoformat())
+    store = service.store
+    assert store.one("SELECT approximate FROM market_observations WHERE metric='sales_growth'") == {'approximate': 1}
+    assert store.one('SELECT approximate FROM market_observation_sources') == {'approximate': 1}
+    (fact,) = market_assessment_facts(store, ['Россия'], as_of=as_of)
+    assert fact['approximate'] is True
+    (qualified,) = market_ranking(store, ['Россия'], as_of=as_of)['rows']
+    assert qualified['measurements'][0]['approximate'] is True
+    assert qualified['index_inputs'][0]['change'][0]['approximate'] is True
+    assert 'около 20' in qualified['percent_basis']
+    assert 'пониженным весом' in qualified['rank_reason']
+
+    # Legacy data has a NULL flag and recovers qualification from the source.
+    store.execute('UPDATE market_observations SET approximate=NULL')
+    store.execute('UPDATE market_observation_sources SET approximate=NULL')
+    assert market_ranking(store, ['Россия'], as_of=as_of)['rows'] == [qualified]
+
+    ingest(service, exact, url='https://other.example/report', published=as_of.date().isoformat())
+    assert store.query('SELECT approximate FROM market_observation_sources ORDER BY source_id') == [
+        {'approximate': None}, {'approximate': 0}]
+    (confirmed,) = market_ranking(store, ['Россия'], as_of=as_of)['rows']
+    assert confirmed['demand_percent'] > qualified['demand_percent'] > 50
+    assert confirmed['index_inputs'][0]['change'][0]['approximate'] is False
+    assert {row['approximate'] for row in confirmed['measurements']} == {False, True}
 
 
 def test_thousands_and_counted_product_do_not_capture_period_year(service):
@@ -512,5 +549,6 @@ def test_measurement_source_migration_preserves_original_evidence(tmp_path):
     assert store.one('PRAGMA user_version')['user_version'] == max(MIGRATIONS)
     assert store.one('SELECT value FROM market_observations')['value'] == 500
     assert store.one('SELECT * FROM market_observation_sources') == {
-        'observation_id': 1, 'source_id': 1, 'excerpt': 'Старое свидетельство', 'published_at': ''}
+        'observation_id': 1, 'source_id': 1, 'excerpt': 'Старое свидетельство', 'published_at': '',
+        'approximate': None}
     store.close()

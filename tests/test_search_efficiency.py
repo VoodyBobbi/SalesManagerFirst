@@ -277,6 +277,22 @@ def test_new_product_page_precedes_repeated_reports_under_operation_budget(tmp_p
         store.close()
 
 
+def test_exa_company_search_uses_the_full_public_result_page(tmp_path, monkeypatch):
+    from sales_manager.research.providers import ExaProvider
+
+    store = Store(tmp_path / 'exa-limit.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+    seen = []
+    monkeypatch.setattr(service, '_search', lambda name, provider, query, country, limit=10, **kwargs:
+                        seen.append(limit) or [])
+    try:
+        task = {'phase': 'search', 'provider': 'exa', 'query': 'мука пекарня Россия', 'country': 'Россия'}
+        service._handle(1, 1, task, {'exa': ExaProvider('')}, lambda _: None)
+        assert seen == [5]
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize(('category', 'known', 'missing'), [
     ('электроника', 'смартфон', ['ноутбук', 'планшет', 'монитор', 'наушники']),
     ('оборудование', 'компрессор', ['электродвигатель', 'станок', 'конвейер']),

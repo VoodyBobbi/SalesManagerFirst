@@ -1,1 +1,1 @@
-from .service import GMAIL_APP_PASSWORD_URL, MAIL_PROVIDERS, MailService, provider_help, provider_settings
+from .service import GMAIL_APP_PASSWORD_HELP, GMAIL_APP_PASSWORD_URL, MailService

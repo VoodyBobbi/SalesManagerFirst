@@ -1,4 +1,4 @@
-"""TLS mail providers, durable explicit sends and incremental reply sync."""
+"""Gmail over TLS, durable explicit sends and incremental reply sync."""
 import email
 import base64
 import binascii
@@ -20,8 +20,6 @@ from email.message import EmailMessage
 from email.utils import format_datetime, formataddr, getaddresses, make_msgid, parseaddr, parsedate_to_datetime
 
 import truststore
-from . import oauth
-from .discovery import microsoft_hosts
 from sales_manager.core.diagnostics import log_exception
 
 from sales_manager.storage import now
@@ -31,7 +29,6 @@ from sales_manager.core.offer_fields import MAX_SUBJECT_LENGTH
 from urllib.parse import quote, urlsplit
 
 MAX_MESSAGE_BYTES = 2_000_000
-DEFAULT_DAILY_LIMIT = 20
 _UNSUBSCRIBE_FOOTER = 'Чтобы отказаться от писем, ответьте «Не пишите».'
 _OPT_OUT_REQUEST = re.compile(r'(?im)^ *(?:пожалуйста[ ,]+)?(?:(?:больше\s+)?не пишите\b|отпишите\b|отпишитесь\b|'
                               r'прошу отписать\b|прошу больше не писать\b|unsubscribe\b|'
@@ -51,11 +48,12 @@ _IMAP_MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
                 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 _CONNECTION_SLOTS = threading.BoundedSemaphore(4)
 GMAIL_APP_PASSWORD_URL = 'https://myaccount.google.com/apppasswords'
-MAIL_PROVIDERS = (
-    ('gmail', 'Gmail (Google)'),
-    ('yandex', 'Яндекс.Почта'),
-    ('manual', 'Вручную (IMAP/SMTP)'),
-)
+GMAIL_IMAP_HOST, GMAIL_IMAP_PORT = 'imap.gmail.com', 993
+GMAIL_SMTP_HOST, GMAIL_SMTP_PORT = 'smtp.gmail.com', 465
+MAIL_ACCOUNT_FIELDS = ('email', 'provider', 'imap_host', 'imap_port', 'smtp_host', 'smtp_port')
+_GMAIL_CONFIG = ('gmail', GMAIL_IMAP_HOST, GMAIL_IMAP_PORT, GMAIL_SMTP_HOST, GMAIL_SMTP_PORT)
+GMAIL_APP_PASSWORD_HELP = ('Для подключения необходимо включить двухэтапную аутентификацию Google '
+                           'и создать пароль приложения из 16 символов. Обычный пароль Gmail не подходит.')
 
 
 def save_offer(store, offer_id, subject, body, recipient, approved=False, *, source_ids=None, reason=None,
@@ -102,35 +100,18 @@ def save_contact_permission(store, company_id, email, basis, evidence):
                        (company_id, email, basis, evidence, now()))
 
 
-def provider_settings(provider):
-    """Defaults for an explicit provider selection; never rewrites a saved account."""
-    hosts = {
-        'gmail': ('imap.gmail.com', 'smtp.gmail.com'),
-        'yandex': ('imap.yandex.ru', 'smtp.yandex.ru'),
-        'manual': ('', ''),
-    }
-    if provider not in hosts:
-        raise ValueError('Выберите Gmail, Яндекс.Почту или ручное подключение.')
-    imap_host, smtp_host = hosts[provider]
-    return {'imap_host': imap_host, 'imap_port': 993, 'smtp_host': smtp_host, 'smtp_port': 465}
+def gmail_account_values(email):
+    email = email.strip().lower()
+    if not re.fullmatch(r'[a-z0-9][a-z0-9.]*@(?:gmail|googlemail)\.com', email) or address(email) != email:
+        raise ValueError('Введите полный адрес Gmail.')
+    return email, *_GMAIL_CONFIG
 
 
-def provider_help(provider):
-    if provider == 'gmail':
-        return ('Полный адрес Gmail и отдельный пароль приложения Google. '
-                'Включите двухэтапную проверку и создайте пароль приложения в аккаунте Google. '
-                'Если пункт недоступен, способ может быть запрещён администратором, '
-                'Дополнительной защитой или настройкой только с электронными ключами. '
-                'Для входа через браузер (OAuth2) оставьте поле пароля пустым.')
-    if provider == 'yandex':
-        return 'Включите IMAP в Яндекс.Почте и создайте отдельный пароль приложения для почты.'
-    return 'Укажите IMAP 993 и SMTP 465 (SSL/TLS) или 587 (STARTTLS), адрес ящика и пароль приложения.'
-
-
-def _is_gmail(account):
-    return account.get('provider') == 'gmail' or (
-        str(account.get('imap_host', '')).casefold() == 'imap.gmail.com' and
-        str(account.get('smtp_host', '')).casefold() == 'smtp.gmail.com')
+def gmail_app_password(password):
+    password = ''.join(password.split())
+    if len(password) != 16 or not all(33 <= ord(char) <= 126 for char in password):
+        raise ValueError('Введите пароль приложения Google из 16 символов.')
+    return password
 
 
 class MailAuthenticationError(RuntimeError):
@@ -184,9 +165,12 @@ def offer_delivery_body(body):
     return body + ('\n' if body.endswith('\n') else '\n\n') + _UNSUBSCRIBE_FOOTER
 
 
-def daily_limit(store):
-    limit = store.get_setting('mail.daily_limit', DEFAULT_DAILY_LIMIT)
-    return limit if type(limit) is int and 1 <= limit <= 1000 else DEFAULT_DAILY_LIMIT
+def _smtp_limit_message(reply):
+    if isinstance(reply, bytes):
+        reply = reply.decode('ascii', errors='ignore')
+    if isinstance(reply, str) and any(marker in reply.casefold() for marker in ('5.4.5', '4.7.28', 'sending limit')):
+        return 'Gmail ограничил отправку. Повторите после снятия ограничения.'
+    return ''
 
 
 def _unsubscribe_alias(account):
@@ -202,19 +186,6 @@ def _recipient_addresses(message):
     headers = ['To', 'Cc', 'Delivered-To', 'X-Original-To']
     return {normalize_email(item[1]) for item in getaddresses(
         [value for header in headers for value in message.get_all(header, [])])}
-
-
-def _authentication_message(account):
-    if account.get('provider') == 'google_oauth':
-        return 'Google отклонил авторизацию. Разрешите приложению доступ к почте.'
-    if _is_gmail(account):
-        return ('Gmail отклонил вход. Проверьте полный адрес и отдельный пароль приложения Google. '
-                'Включите двухэтапную проверку; после смены пароля Google создайте новый пароль приложения. '
-                'Если пароли приложений недоступны из-за политики аккаунта или Дополнительной защиты, '
-                'оставьте поле пароля пустым для входа через браузер или обратитесь к администратору.')
-    if account.get('provider') == 'ms_oauth':
-        return 'Microsoft отклонил вход. Проверьте разрешения IMAP и SMTP AUTH для ящика.'
-    return 'Сервер отклонил вход. Уточните у провайдера, нужен ли пароль приложения или разрешение на IMAP и SMTP.'
 
 
 def address(value, *, allow_utf8=False):
@@ -312,14 +283,13 @@ def _mailbox_argument(folder, connection):
 
 
 class MailService:
-    account_fields = ('email', 'provider', 'imap_host', 'imap_port', 'smtp_host', 'smtp_port')
+    account_fields = MAIL_ACCOUNT_FIELDS
 
     def __init__(self, store, secrets):
         self.store, self.secrets = store, secrets
         self._lock = threading.RLock()
         self._network_lock = threading.Lock()
         self._active_connections = set()
-        self._oauth_cache = None
         self._cancel = None
 
     @contextmanager
@@ -361,49 +331,48 @@ class MailService:
                     pass
 
 
-    def _authentication_refused(self, account):
-        # A previously verified password can be revoked. Require an explicit
-        # connection check again; do not keep advertising a working account.
+    def _authentication_refused(self, account, protocol, response, code=None):
+        # Inspect the reply for known Google errors without returning its text.
+        if isinstance(response, bytes):
+            response = response.decode('ascii', errors='ignore')
+        response = response.casefold()
+        if (code in (421, 450, 451, 454) or 'temporarily unavailable' in response
+                or '[unavailable]' in response or 'try again later' in response):
+            return RuntimeError(f'{protocol} Gmail временно не может выполнить вход. Повторите позже.')
+        if 'too many simultaneous connections' in response or 'rate limit' in response:
+            return RuntimeError(f'{protocol} Gmail временно ограничил число подключений. Повторите позже.')
+        self._invalidate_connection(account)
+        if code == 534 or any(marker in response for marker in (
+                '5.7.9', '5.7.14', 'web login required', 'application-specific password', 'app password required',
+                'access is disabled', 'logindisabled', 'account disabled', 'not enabled', 'not allowed',
+                'account is disabled', 'log in via your web browser')):
+            return MailAuthenticationError(
+                f'{protocol} Gmail ограничил доступ. Проверьте настройки безопасности аккаунта '
+                'и доступность паролей приложений Google.')
+        return MailAuthenticationError(
+            f'{protocol} Gmail отклонил вход. Проверьте адрес и пароль приложения Google. '
+            'Если пароль отозван, создайте новый.')
+
+    def _invalidate_connection(self, account):
         if account.get('connected'):
             self.store.execute('UPDATE mail_accounts SET connected=0,updated_at=? '
                                'WHERE id=1 AND lower(email)=? AND imap_host=? AND smtp_host=?',
-                               (now(), account['email'].casefold(), account['imap_host'], account['smtp_host']))
-        return MailAuthenticationError(_authentication_message(account))
+                               (now(), account['email'], GMAIL_IMAP_HOST, GMAIL_SMTP_HOST))
 
     def _account(self, require_connected=False):
         account = self.store.one('SELECT * FROM mail_accounts WHERE id=1')
         if not account:
             raise ValueError('Подключите почту в настройках.')
-        secret = 'mail_oauth_refresh' if account['provider'] in oauth.PROVIDERS else 'mail_password'
-        return self._validate_account(account, self.secrets.get(secret), require_connected)
+        return self._validate_account(account, self.secrets.get('mail_password'), require_connected)
 
     @staticmethod
     def _validate_account(account, password, require_connected=False):
-        account['email'] = address(account['email'])
-        if account.get('provider') == 'ms_oauth' and not microsoft_hosts(account['imap_host'], account['smtp_host']):
-            raise ValueError('Адрес сервера не соответствует почтовому сервису Microsoft.')
-        if account.get('provider') == 'google_oauth' and (
-                account['imap_host'], account['smtp_host']) != ('imap.gmail.com', 'smtp.gmail.com'):
-            raise ValueError('Адрес сервера не соответствует почтовому сервису Google.')
-        if not password:
-            if account.get('provider') in oauth.PROVIDERS:
-                raise ValueError('Подключите почту повторно через браузер.')
-            if _is_gmail(account):
-                raise ValueError('Добавьте отдельный пароль приложения Google в настройках почты. ' + provider_help('gmail'))
-            raise ValueError('Добавьте пароль приложения для почты в настройках.')
-        if _is_gmail(account):
-            # Google displays app passwords in groups; pasted spaces are not part of the secret.
-            password = ''.join(password.split())
-            if not password:
-                raise ValueError('Добавьте отдельный пароль приложения Google в настройках почты.')
-        if require_connected and not account['connected']:
-            raise ValueError('Проверьте подключение почты в настройках.')
-        for key in ('imap_host', 'smtp_host'):
-            if not re.fullmatch(r'[A-Za-z0-9.-]+', account.get(key) or ''):
-                raise ValueError('Проверьте адреса почтовых серверов.')
-        if int(account['imap_port']) not in (143, 993) or int(account['smtp_port']) not in (465, 587):
-            raise ValueError('Поддерживаются IMAP 143/993 и SMTP 465/587 с TLS.')
-        return account, password
+        if tuple(account.get(key) for key in MailService.account_fields[1:]) != _GMAIL_CONFIG:
+            raise ValueError('Подключите Gmail с паролем приложения Google в настройках.')
+        account['email'] = gmail_account_values(account['email'])[0]
+        if require_connected and not account.get('connected'):
+            raise ValueError('Проверьте подключение почты Gmail в настройках.')
+        return account, gmail_app_password(password)
 
     @staticmethod
     def _tls():
@@ -456,50 +425,22 @@ class MailService:
             raise error
         return connection
 
-    def _oauth_payload(self, account, credential):
-        if account.get('verifying'):
-            access = credential
-        elif (self._oauth_cache and self._oauth_cache[0] == account['email'] and credential in self._oauth_cache[1]
-              and self._oauth_cache[2] > time.monotonic()):
-            access = self._oauth_cache[3]
-        else:
-            data = oauth.tokens(account['provider'], {'grant_type': 'refresh_token', 'refresh_token': credential}, self._tls())
-            access = data['access_token']
-            rotated = data.get('refresh_token') or credential
-            if rotated != credential and self.secrets.get('mail_oauth_refresh') == credential:
-                self.secrets.set('mail_oauth_refresh', rotated)
-            self._oauth_cache = (account['email'], (rotated, credential),
-                                 time.monotonic() + int(data.get('expires_in', 0)) - 60, access)
-        return 'user=' + account['email'] + '\x01auth=Bearer ' + access + '\x01\x01'
-
     def _imap(self, account, password):
         self._check_cancelled()
-        starttls = int(account['imap_port']) == 143
-        if starttls:
-            connection = self._connect(imaplib.IMAP4, account['imap_host'], 143, timeout=30)
-        else:
-            connection = self._connect(imaplib.IMAP4_SSL, account['imap_host'], 993, ssl_context=self._tls(), timeout=30)
+        connection = self._connect(imaplib.IMAP4_SSL, GMAIL_IMAP_HOST, GMAIL_IMAP_PORT,
+                                   ssl_context=self._tls(), timeout=30)
         try:
-            if starttls:
-                if 'STARTTLS' not in connection.capabilities:
-                    raise RuntimeError('IMAP-сервер не предложил обязательное шифрование STARTTLS.')
-                connection.starttls(self._tls())
             self._activate(connection)
-            if account.get('provider') in oauth.PROVIDERS:
-                payload = self._oauth_payload(account, password).encode()
-                connection.authenticate('XOAUTH2', lambda challenge: b'' if challenge else payload)
-            else:
-                username = account['email'].split('@')[0] if 'imaplocal' in account.get('provider', '') else account['email']
-                connection.login(username, password)
+            connection.login(account['email'], password)
             self._check_cancelled()
             return connection
         except imaplib.IMAP4.abort:
             self._close_imap(connection)
             raise
-        except imaplib.IMAP4.error:
+        except imaplib.IMAP4.error as exc:
             self._close_imap(connection)
             self._check_cancelled()
-            raise self._authentication_refused(account) from None
+            raise self._authentication_refused(account, 'IMAP', str(exc)) from None
         except Exception:
             self._close_imap(connection)
             raise
@@ -508,33 +449,17 @@ class MailService:
         connection = None
         try:
             self._check_cancelled()
-            if int(account['smtp_port']) == 465:
-                connection = self._connect(smtplib.SMTP_SSL, account['smtp_host'], 465, timeout=30, context=self._tls())
-                self._activate(connection)
-            else:
-                connection = self._connect(smtplib.SMTP, account['smtp_host'], 587, timeout=30)
-                self._activate(connection)
-                connection.ehlo()
-                self._check_cancelled()
-                if not connection.has_extn('starttls'):
-                    raise RuntimeError('SMTP-сервер не поддерживает защищённое соединение.')
-                connection.starttls(context=self._tls())
-                self._activate(connection)
+            connection = self._connect(smtplib.SMTP_SSL, GMAIL_SMTP_HOST, GMAIL_SMTP_PORT,
+                                       timeout=30, context=self._tls())
+            self._activate(connection)
             self._check_cancelled()
-            connection.ehlo()
-            self._check_cancelled()
-            if account.get('provider') in oauth.PROVIDERS:
-                payload = self._oauth_payload(account, password)
-                connection.auth('XOAUTH2', lambda challenge=None: '' if challenge else payload)
-            else:
-                username = account['email'].split('@')[0] if 'smtplocal' in account.get('provider', '') else account['email']
-                connection.login(username, password)
+            connection.login(account['email'], password)
             self._check_cancelled()
             return connection
-        except smtplib.SMTPAuthenticationError:
+        except smtplib.SMTPAuthenticationError as exc:
             self._close_smtp(connection)
             self._check_cancelled()
-            raise self._authentication_refused(account) from None
+            raise self._authentication_refused(account, 'SMTP', exc.smtp_error, exc.smtp_code) from None
         except Exception:
             self._close_smtp(connection)
             raise
@@ -637,54 +562,15 @@ class MailService:
         return ([value for value in stored if isinstance(value, str) and _MAILBOX_WIRE.fullmatch(value)]
                 if isinstance(stored, list) else [])
 
-    def list_folders(self, cancel=None, *, replies=False):
-        with self._lock, self._cancellable(cancel):
-            account, password = self._account(require_connected=True)
-            connection = None
-            try:
-                connection = self._imap(account, password)
-                folders = self._folders(connection)
-                self._check_cancelled()
-                if not folders:
-                    raise RuntimeError('Почтовый сервер не вернул список доступных папок.')
-                if replies:
-                    return [(label, folder) for folder, label, _, _ in self._reply_folder_options(folders, account)]
-                return [('Автоматически', '')] + [(label, folder) for folder, label, _, _ in folders]
-            except (imaplib.IMAP4.error, OSError) as exc:
-                self._check_cancelled()
-                raise RuntimeError('Не удалось получить список папок. Проверьте соединение с почтой.') from exc
-            finally:
-                self._close_imap(connection)
-
-    def set_sent_folder(self, folder):
-        # Values come from LIST and are persisted as IMAP command arguments.
-        if folder and not _MAILBOX_WIRE.fullmatch(folder):
-            raise ValueError('Выберите папку из списка почтового сервера.')
-        self.store.execute('UPDATE mail_accounts SET sent_folder=?,updated_at=? WHERE id=1', (folder, now()))
-
-    def set_reply_folders(self, folders):
-        if any(not _MAILBOX_WIRE.fullmatch(folder) for folder in folders):
-            raise ValueError('Выберите папки из списка почтового сервера.')
-        self.store.execute('UPDATE mail_accounts SET reply_folders=?,updated_at=? WHERE id=1',
-                           (json.dumps(list(dict.fromkeys(folders)), ensure_ascii=False), now()))
-
-    def test(self, cancel=None):
-        with self._lock, self._cancellable(cancel):
-            self.store.execute('UPDATE mail_accounts SET connected=0,updated_at=? WHERE id=1', (now(),))
-            account, password = self._account()
-            sent = self._probe_connection(account, password)
-            self._check_cancelled()
-            self.store.execute('UPDATE mail_accounts SET connected=1,sent_folder=?,updated_at=? WHERE id=1',
-                               (sent, now()))
-            return 'Почта подключена'
-
     def verify_connection(self, values, password, cancel=None):
         with self._lock, self._cancellable(cancel):
-            candidate = dict(zip(self.account_fields, values), verifying=True)
+            candidate = dict(zip(self.account_fields, values, strict=True))
             account, password = self._validate_account(candidate, password)
             previous = self.store.one('SELECT * FROM mail_accounts WHERE id=1')
             if previous and all(previous[field] == account[field] for field in self.account_fields):
                 account['sent_folder'] = previous['sent_folder']
+                saved_password = ''.join(self.secrets.get('mail_password').split())
+                account['connected'] = previous['connected'] and saved_password == password
             sent = self._probe_connection(account, password)
             self._check_cancelled()
             return sent
@@ -696,20 +582,21 @@ class MailService:
             status, _ = imap.select(_mailbox_argument('INBOX', imap), readonly=True)
             self._check_cancelled()
             if status != 'OK':
-                raise RuntimeError('Нет права читать входящие письма.')
-            sent = account.get('sent_folder') or self._sent_folder(imap)
+                self._invalidate_connection(account)
+                raise RuntimeError('IMAP Gmail ограничил доступ к входящим письмам.')
+            sent = self._sent_folder(imap) or account.get('sent_folder', '')
             self._check_cancelled()
             smtp = self._smtp(account, password)
-            code, _ = smtp.mail(account['email'])
+            code, reply = smtp.mail(account['email'])
             self._check_cancelled()
-            smtp.rset()
+            if code == 421:
+                raise RuntimeError('SMTP Gmail временно недоступен. Повторите позже.')
             if code != 250:
-                raise RuntimeError('Почта не разрешает отправку от этого адреса.')
+                raise RuntimeError(_smtp_limit_message(reply)
+                                   or 'SMTP Gmail ограничил отправку с этого адреса.')
             return sent
         except (imaplib.IMAP4.error, smtplib.SMTPException, OSError) as exc:
             self._check_cancelled()
-            if isinstance(exc, smtplib.SMTPAuthenticationError):
-                raise MailAuthenticationError(_authentication_message(account)) from None
             server = account['smtp_host'] if imap else account['imap_host']
             if isinstance(exc, ssl.SSLError):
                 reason = 'ошибка защищённого соединения или сертификата'
@@ -718,11 +605,15 @@ class MailService:
             elif isinstance(exc, TimeoutError):
                 reason = 'истекло время ожидания ответа'
             elif isinstance(exc, ConnectionRefusedError):
-                reason = 'сервер отказал в соединении'
+                reason = 'сервер недоступен, соединение отклонено'
             elif isinstance(exc, smtplib.SMTPNotSupportedError):
-                reason = 'сервер не поддерживает требуемый способ авторизации'
+                reason = 'сервер не разрешил авторизацию паролем приложения'
+            elif isinstance(exc, smtplib.SMTPConnectError):
+                reason = 'сервер временно недоступен'
+            elif isinstance(exc, (smtplib.SMTPServerDisconnected, imaplib.IMAP4.abort, OSError)):
+                reason = 'сетевая ошибка, соединение не установлено или прервано'
             else:
-                reason = 'соединение прервано или сервер отклонил команду'
+                reason = 'сервер отклонил команду'
             raise RuntimeError(f'{server} — {reason}.') from exc
         finally:
             self._close_imap(imap)
@@ -815,11 +706,7 @@ class MailService:
             msg['Subject'] = offer['subject']
             msg['Date'] = format_datetime(datetime.now(timezone.utc))
             msg['Message-ID'] = message_id
-            # Mailto works without a web endpoint. Only use plus addressing for
-            # providers known to route the alias to this inbox.
-            unsubscribe_email = (_unsubscribe_alias(account)
-                                 if _is_gmail(account) or account.get('provider') == 'yandex'
-                                 else account['email'])
+            unsubscribe_email = _unsubscribe_alias(account)
             unsubscribe_subject = quote('unsubscribe ' + _unsubscribe_token(message_id))
             msg['List-Unsubscribe'] = f'<mailto:{quote(unsubscribe_email, safe="@+")}?subject={unsubscribe_subject}>'
             delivery_body = offer_delivery_body(offer['body'])
@@ -891,9 +778,10 @@ class MailService:
                                    (str(exc), now(), message_id))
                 raise
             except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError, smtplib.SMTPAuthenticationError, smtplib.SMTPNotSupportedError) as exc:
-                error = ('Почтовый сервер отклонил email получателя. Проверьте адрес.' if isinstance(exc, smtplib.SMTPRecipientsRefused)
+                error = (_smtp_limit_message(getattr(exc, 'smtp_error', None))
+                         or ('Почтовый сервер отклонил email получателя. Проверьте адрес.' if isinstance(exc, smtplib.SMTPRecipientsRefused)
                          else 'Почтовый сервер отклонил адрес отправителя.' if isinstance(exc, smtplib.SMTPSenderRefused)
-                         else 'Почтовый сервер отклонил письмо. Проверьте текст и ограничения почты.')
+                         else 'Почтовый сервер отклонил письмо. Проверьте текст и ограничения почты.'))
                 self.store.execute("UPDATE outbound_attempts SET status='failed',error=?,updated_at=? WHERE message_id=?",
                                    (error, now(), message_id))
                 raise RuntimeError(error) from exc
@@ -915,41 +803,8 @@ class MailService:
                 self.store.audit('mail.accepted')
             except Exception as exc:
                 log_exception('Журнал подтверждённой отправки', exc)
-            # SMTP success remains success even if saving the sent copy fails.
-            self._append_sent(account, password, msg)
+            # Gmail automatically saves SMTP submissions in Sent.
             return 'Отправлено'
-
-    def _append_sent(self, account, password, message):
-        connection = None
-        try:
-            connection = self._imap(account, password)
-            can_append = not message.policy.utf8
-            if message.policy.utf8 and {'UTF8=ACCEPT', 'UTF8=ONLY'}.intersection(connection.capabilities):
-                status, _ = connection.enable('UTF8=ACCEPT')
-                can_append = status == 'OK'
-            folder = account.get('sent_folder') or self._sent_folder(connection)
-            if folder:
-                if not self._find_message(connection, folder, message['Message-ID'], self._check_cancelled):
-                    self._check_cancelled()
-                    if not can_append:
-                        raise SentReconciliationError('IMAP-сервер не принимает копии писем с адресами UTF-8.')
-                    status, _ = connection.append(_mailbox_argument(folder, connection), '\\Seen',
-                                                  imaplib.Time2Internaldate(time.time()), message.as_bytes())
-                    if status != 'OK':
-                        raise SentReconciliationError('Сервер отклонил сохранение копии письма.')
-            else:
-                raise SentReconciliationError('Папка отправленных не найдена.')
-        except MailCancelled:
-            return
-        except Exception as exc:
-            if self._cancel is None or not self._cancel.is_set():
-                log_exception('Сохранение копии отправленного письма', exc)
-                try:
-                    self.store.audit('mail.sent_copy_pending')
-                except Exception as audit_error:
-                    log_exception('Журнал сохранения копии письма', audit_error)
-        finally:
-            self._close_imap(connection)
 
     @staticmethod
     def _find_message(connection, folder, message_id, check_cancelled=None):
@@ -1037,7 +892,7 @@ class MailService:
                             break
                     unchecked += not checked
                 if unchecked == len(attempts):
-                    raise SentReconciliationError('Не удалось проверить папки отправленных. Проверьте выбранную папку в настройках почты.')
+                    raise SentReconciliationError('Не удалось проверить папки отправленных писем Gmail.')
                 result = 'Подтверждено отправок: ' + str(found)
                 return result + (f'. Не удалось проверить отправок: {unchecked}.' if unchecked else '')
             except (imaplib.IMAP4.error, OSError) as exc:
@@ -1255,8 +1110,8 @@ class MailService:
         options = self._reply_folder_options(folders, account)
         archives = {'all mail', 'all messages', 'archive', 'archives', 'архив', 'вся почта',
                     'tous les messages', 'alle nachrichten', 'archiv'}
-        all_mail = next((folder for folder, _, name, flags in options if '\\all' in flags
-                         or (account['provider'] == 'gmail' and name in ('all mail', 'вся почта'))), None)
+        all_mail = next((folder for folder, _, name, flags in options
+                         if '\\all' in flags or name in ('all mail', 'вся почта')), None)
         selected = {_mailbox_name(folder) for folder in self.get_reply_folders(account)}
         extra = [folder for folder, _, name, flags in options
                  if '\\archive' in flags or name in archives or _mailbox_name(folder) in selected]
@@ -1440,5 +1295,4 @@ class MailService:
 
         with self._lock:
             apply_settings(self.store, self.secrets, {}, {}, disconnect_mail=True)
-            self._oauth_cache = None
             return 'Почта отключена'

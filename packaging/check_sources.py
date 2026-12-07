@@ -21,7 +21,11 @@ class EmptySecrets:
 
 
 def probe(name):
-    if ADAPTERS[name].keyed and name not in ANONYMOUS_KEYED_PROVIDERS:
+    spec = ADAPTERS[name]
+    if spec.commercial_access_reason:
+        return {'provider': name, 'status': 'Коммерческий доступ не подтверждён', 'live': False,
+                'message': spec.commercial_access_reason}
+    if spec.keyed and name not in ANONYMOUS_KEYED_PROVIDERS:
         return {'provider': name, 'status': 'Требуется ключ', 'live': False}
     with TemporaryDirectory(prefix='smf-source-') as folder:
         store = Store(Path(folder) / 'probe.sqlite3')

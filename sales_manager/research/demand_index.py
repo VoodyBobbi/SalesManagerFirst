@@ -1,16 +1,19 @@
 """Reproducible index of observed demand on the selected markets."""
 from collections import defaultdict
-from math import exp, log, isfinite
+from math import exp, floor, isfinite, log, log10
 from statistics import median
 
 from .geography import canonical_countries
 
 
-INDEX_VERSION = 'demand-index-v6'
+INDEX_VERSION = 'demand-index-v7'
 WEIGHTS = {'level': .65, 'change': .25, 'trade': .10}
 LEVEL_METRICS = frozenset({'sales', 'purchases', 'orders', 'searches'})
 CHANGE_SCALE = 25
 HALF_LIFE_DAYS = 180
+# Keep the direction of a published estimate while shrinking its signal
+# toward neutral. This is a fixed scoring choice, not a statistical error bar.
+APPROXIMATE_WEIGHT = .75
 
 
 def _freshness(day, as_of):
@@ -30,6 +33,37 @@ def _evidence_ids(items):
     return sorted({item['source_id'] for item in items})
 
 
+def _value_cluster(value):
+    """Round a measured value so a reprint with the same figure clusters."""
+    if value is None:
+        return None
+    value = float(value)
+    if value == 0:
+        return 0.0
+    magnitude = int(floor(log10(abs(value))))
+    if magnitude > 2:
+        step = 10 ** (magnitude - 2)
+        return round(value / step) * step
+    return round(value, 3)
+
+
+def _evidence_key(item):
+    return (item['metric'], item['unit'], _value_cluster(item.get('value')),
+            item['period'] or '')
+
+
+def _evidence_quality(publishers, events):
+    if not events:
+        return 'no_measurements'
+    if publishers >= 2 and events >= 2:
+        return 'corroborated'
+    if publishers >= 2:
+        return 'same_event_multiple_publishers'
+    if events >= 2:
+        return 'same_publisher_multiple_events'
+    return 'single_publication'
+
+
 def market_index(facts, countries, as_of):
     """Score comparable, measured demand; absent dimensions contribute nothing.
 
@@ -46,7 +80,8 @@ def market_index(facts, countries, as_of):
             continue
         key = (fact['product_id'], fact['country'], fact['event_key'])
         current = events.get(key)
-        if current is None or (fact['fact_date'], -fact['source_id']) > (current['fact_date'], -current['source_id']):
+        priority = (not fact.get('approximate'), fact['fact_date'], -fact['source_id'])
+        if current is None or priority > (not current.get('approximate'), current['fact_date'], -current['source_id']):
             events[key] = fact
     for fact in events.values():
         product_id = fact['product_id']
@@ -62,14 +97,21 @@ def market_index(facts, countries, as_of):
     for key, groups in strata.items():
         if len(groups) < 2:
             continue
-        values = {pid: median({entry['value'] for entry in items}) for pid, items in groups.items()}
+        values = {}
+        approximate = False
+        for pid, items in groups.items():
+            exact = {entry['value'] for entry in items if not entry.get('approximate')}
+            approximate |= any(entry['value'] not in exact for entry in items)
+            values[pid] = median({entry['value'] for entry in items})
+        precision = APPROXIMATE_WEIGHT if approximate else 1
         for pid, value in values.items():
             items = groups[pid]
             day = max(item['fact_date'] for item in items)
             comparisons[pid, key[0]].append({
                 'metric': key[1], 'unit': key[2], 'period': key[3], 'value': value,
                 'cohort': values, 'sample': len(values), 'source_ids': _evidence_ids(items),
-                'signal': _median_rank(value, list(values.values())) * _freshness(day, as_of),
+                'approximate': approximate,
+                'signal': _median_rank(value, list(values.values())) * _freshness(day, as_of) * precision,
                 'date': day.isoformat(),
             })
 
@@ -98,19 +140,19 @@ def market_index(facts, countries, as_of):
             newest = max(item['fact_date'] for item in changes)
             changes = [item for item in changes if (newest - item['fact_date']).days <= 45]
         unique_changes = {}
-        for item in changes:
+        for item in sorted(changes, key=lambda row: (not row['limited_scope'], not row.get('approximate'),
+                                                     row['fact_date'], -row['source_id']), reverse=True):
             identity = (item['metric'], item['period'] or item['fact_date'].isoformat(),
                         item['change'], item['measured'])
-            existing = unique_changes.get(identity)
-            if existing is None or (existing['limited_scope'] and not item['limited_scope']):
-                unique_changes[identity] = item
+            unique_changes.setdefault(identity, item)
         changes = list(unique_changes.values())
         signals = []
         for item in changes:
             change = item['change']
             strength = change / (abs(change) + CHANGE_SCALE) if item['measured'] else .25 * change
             scope = .5 if item['limited_scope'] else 1
-            signals.append(strength * scope * _freshness(item['fact_date'], as_of))
+            precision = APPROXIMATE_WEIGHT if item.get('approximate') else 1
+            signals.append(strength * scope * precision * _freshness(item['fact_date'], as_of))
         change_signal = median(signals) if signals else 0
         contradictory = any(value < 0 for value in signals) and any(value > 0 for value in signals)
         trade_signal = trade['signal'] if trade is not None else 0
@@ -125,16 +167,39 @@ def market_index(facts, countries, as_of):
         total_weight = sum(WEIGHTS[key] for key in dimensions)
         index = (50 + 50 * sum(WEIGHTS[key] * value for key, value in dimensions.items()) / total_weight
                  if total_weight else None)
+        # A reprint of one statistic by several outlets is one event, not
+        # several independent confirmations. Cluster comparable measured facts
+        # by metric, unit, rounded value and period; each cluster keeps the
+        # publishers that reported it.
+        clusters = defaultdict(set)
+        exact_clusters = defaultdict(set)
+        for item in observed:
+            if item['measured'] and type(item['value']) in (int, float) and isfinite(item['value']):
+                key = _evidence_key(item)
+                clusters[key].add(item['publisher'])
+                if not item.get('approximate'):
+                    exact_clusters[key].add(item['publisher'])
+        measured_publishers = sorted({publisher for group in clusters.values() for publisher in group if publisher})
+        exact_publishers = sorted({publisher for group in exact_clusters.values() for publisher in group if publisher})
+        independent_events = len(clusters)
         by_product[pid].append({
             'country': country, 'index': index, 'dimensions': dimensions,
             'level': level_inputs,
             'change': [{'source_id': item['source_id'], 'metric': item['metric'], 'period': item['period'],
                         'value': item['value'], 'direction': item['change'], 'signal': signal,
-                        'scope': item.get('scope', '')}
+                        'scope': item.get('scope', ''), 'approximate': bool(item.get('approximate'))}
                        for item, signal in zip(changes, signals)],
             'trade': trade, 'activity_sources': _evidence_ids(observed),
-            'independent_publishers': len({item['publisher'] for item in observed}),
-            'measured': any(item['measured'] for item in observed), 'contradictory': contradictory,
+            'independent_publishers': len(measured_publishers),
+            'independent_events': independent_events,
+            'exact_events': len(exact_clusters),
+            'exact_publishers': len(exact_publishers),
+            'approximate': (any(item['approximate'] for item in level_inputs)
+                            or any(item.get('approximate') for item in changes)
+                            or bool(dimensions and trade and trade['approximate'])),
+            'evidence_quality': _evidence_quality(len(measured_publishers), independent_events),
+            'evidence_publishers': measured_publishers, 'exact_evidence_publishers': exact_publishers,
+            'measured': bool(clusters), 'contradictory': contradictory,
         })
 
     results = {}
@@ -142,9 +207,9 @@ def market_index(facts, countries, as_of):
         markets.sort(key=lambda item: item['country'])
         contradicts = any(item['contradictory'] for item in markets)
         covered = len(markets) == len(selected_countries)
-        corroborated = all(item['independent_publishers'] >= 2 and item['measured'] for item in markets)
+        corroborated = all(item['exact_publishers'] >= 2 and item['exact_events'] >= 2 for item in markets)
         confidence = ('высокая' if covered and corroborated and not contradicts
-                      and all(item['level'] for item in markets)
+                      and all(item['level'] and not item['approximate'] for item in markets)
                       else 'средняя' if covered and not contradicts
                       and all(item['measured'] for item in markets) else 'ограниченная')
         quantified = [item['index'] for item in markets if item['index'] is not None]

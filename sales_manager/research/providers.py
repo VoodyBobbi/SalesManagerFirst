@@ -81,6 +81,66 @@ class InvalidResponseError(ProviderError):
 class CertificateProviderError(ProviderError):
     pass
 
+
+# Role and administrative words describe who a buyer is, not what a document
+# is about. They are kept only when a query has no topical word at all.
+_QUERY_STOP_WORDS = frozenset(('россия', 'контакты', 'компании', 'официальный', 'спрос', 'рынок',
+                               'новости', 'отчет', 'сайт'))
+_GENERIC_QUERY_STEM = re.compile(
+    r'^(?:производ|предприят|компан|организац|фирм|оптов|розничн|дистрибьют|поставщ|поставк|'
+    r'продукт|продукц|товар|закуп|заказчик|тендер|магазин|торгов|сет[ьи]|оборудован|оснащен|'
+    r'обслуживан|установщик|оператор|использован|применен|ассортимент|официальн|контакт|'
+    r'услуг|клиент|рынок|рынк|отрасл|сектор|бизнес|направлен|деятельн)', re.I)
+
+
+def buyer_query_terms(query, country=''):
+    """Return all query stems and the topical ones among them."""
+    topic = ' '.join(str(query).casefold().split())
+    for name in sorted(COUNTRY_NAMES.get(country, ()), key=len, reverse=True):
+        suffix = ' ' + name.casefold()
+        if topic.endswith(suffix):
+            topic = topic.removesuffix(suffix)
+            break
+    words = [w[:max(4, len(w) - 2)] if re.fullmatch(r'[а-яё]+', w) else w
+             for w in re.findall(r'[^\W\d_]+', topic) if len(w) >= 2
+             if w not in _QUERY_STOP_WORDS]
+    distinctive = [word for word in words if not _GENERIC_QUERY_STEM.match(word)]
+    return words, distinctive
+
+
+def is_category_query(query):
+    """A broad catalog label is a product query, not a buyer-role phrase."""
+    from .normalization import CATEGORIES, clean_text
+    category = clean_text(query)
+    return any(category == label or (len(category) >= 5 and category in label)
+               for label in CATEGORIES)
+
+
+def _buyer_terms_match(words, distinctive, text):
+    tokens = set(re.findall(r'[^\W\d_]+', text))
+    stems = distinctive or words
+    matches = (stem in tokens or (len(stem) >= 4 and any(token.startswith(stem) for token in tokens))
+               for stem in stems)
+    return any(matches) if distinctive else bool(words) and all(matches)
+
+
+def buyer_query_relevant(query, text, country=''):
+    """A news page is a buyer lead only when it is about the searched topic."""
+    from .normalization import CATEGORIES, clean_text, normalize_product, product_candidates
+    folded = str(text).casefold()
+    if is_category_query(query):
+        category = clean_text(query)
+        wanted = set(product_candidates(query))
+        for label, products in CATEGORIES.items():
+            if category == label or (len(category) >= 5 and category in label):
+                wanted.update(products)
+        wanted = {normalize_product(product) for product in wanted}
+        found = {normalize_product(product) for product in product_candidates(text)}
+        if wanted and not wanted.isdisjoint(found):
+            return True
+    words, distinctive = buyer_query_terms(query, country)
+    return _buyer_terms_match(words, distinctive, folded)
+
 def retry_seconds(value, default=60):
     try:
         delay = float(value)
@@ -329,26 +389,45 @@ class ExaProvider:
     def __init__(self, key, request=json_http):
         self.key, self.request = key, request
 
-    def search(self, query, country, limit=10):
+    def search(self, query, country, limit=10, *, exclude_domains=()):
         if not self.key:
-            return self._public_search(query, country, limit)
+            return self._public_search(query, country, limit, exclude_domains)
         data = self.request('POST', 'https://api.exa.ai/search',
                             headers={'x-api-key': self.key},
                             json={'query': query, 'type': 'lite', 'numResults': min(limit, 10),
                                   **({'userLocation': COUNTRY_CODES[country]} if country in COUNTRY_CODES else {}),
+                                  **({'excludeDomains': list(exclude_domains)} if exclude_domains else {}),
                                   'contents': {'text': {'maxCharacters': 5000}}})
-        return [SearchResult(r['url'], r.get('title', ''), r.get('text', '')[:5000], country,
-                             r.get('publishedDate', ''), {'provider': self.name})
-                for r in rows(data, 'results') if isinstance(r, dict) and r.get('url')]
+        return self._structured_results(data, country)
 
-    def _public_search(self, query, country, limit):
+    def _structured_results(self, data, country):
+        results = []
+        for item in rows(data, 'results'):
+            if not isinstance(item, dict) or not isinstance(item.get('url'), str) or not item['url']:
+                continue
+            text = item.get('text')
+            if not isinstance(text, str) or not text:
+                highlights = item.get('highlights')
+                text = ' '.join(s for s in highlights if isinstance(s, str)) if isinstance(highlights, list) else ''
+            title = item.get('title')
+            date = item.get('publishedDate')
+            results.append(SearchResult(item['url'], title if isinstance(title, str) else '', text[:5000],
+                                        country, date if isinstance(date, str) else '', {'provider': self.name}))
+        return results
+
+    def _public_search(self, query, country, limit, exclude_domains):
         # Exa's hosted web search has a separate anonymous quota. Keep
         # credentials, paid tools, and metered API endpoints out of this call.
         limit = max(1, min(limit, 5))
+        tool = 'web_search_advanced_exa' if exclude_domains else 'web_search_exa'
+        arguments = {'query': query, 'numResults': limit}
+        options = {}
+        if exclude_domains:
+            arguments.update(excludeDomains=list(exclude_domains), type='lite')
+            options['params'] = {'tools': tool}
         data = self.request('POST', EXA_PUBLIC_SEARCH, headers={'Accept': 'application/json, text/event-stream'},
                             json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-                                  'params': {'name': 'web_search_exa',
-                                             'arguments': {'query': query, 'numResults': limit}}})
+                                  'params': {'name': tool, 'arguments': arguments}}, **options)
         result = data.get('result')
         content = result.get('content') if isinstance(result, dict) else None
         if not isinstance(content, list) or result.get('isError'):
@@ -365,6 +444,18 @@ class ExaProvider:
         for item in content:
             if not isinstance(item, dict) or item.get('type') != 'text' or not isinstance(item.get('text'), str):
                 continue
+            if exclude_domains:
+                try:
+                    payload = json.loads(item['text'])
+                except ValueError:
+                    pass
+                else:
+                    if isinstance(payload, dict) and isinstance(payload.get('results'), list):
+                        for result in self._structured_results(payload, country):
+                            if result.url not in seen:
+                                seen.add(result.url)
+                                found.append(result)
+                        continue
             for block in re.split(r'\n\s*---\s*\n(?=\s*Title:\s)', item['text'].strip()):
                 match = re.match(r'^Title:[ \t]*(?P<title>[^\r\n]*)\r?\nURL:[ \t]*(?P<url>https?://\S+)'
                                  r'(?:\r?\nPublished:[ \t]*(?P<date>[^\r\n]*))?', block)
@@ -378,7 +469,7 @@ class ExaProvider:
                                           {'provider': self.name}))
                 if len(found) == limit:
                     return found
-        return found
+        return found[:limit]
 
 class FirecrawlProvider:
     name = 'firecrawl'
@@ -1215,14 +1306,17 @@ class RSSProvider:
             if category == label or (len(category) >= 5 and category in label):
                 wanted.update(products)
         normalized_wanted = {normalize_product(product) for product in wanted}
-        words = [w[:max(4, len(w)-2)] if re.fullmatch(r'[а-яё]+', w) else w
-                 for w in re.findall(r'[^\W\d_]+', query.casefold()) if len(w) >= 2
-                 if w not in ('россия', 'контакты', 'компании', 'официальный', 'спрос', 'рынок', 'новости', 'отчет', 'сайт')]
+        words, distinctive = buyer_query_terms(query, country)
         output = []
         for item in self.discover(country, limit=None):
             text = (item.title + ' ' + item.snippet).casefold()
-            relevant = (not normalized_wanted.isdisjoint(product_candidates(text)) if normalized_wanted
-                        else any(word in text for word in words))
+            if normalized_wanted:
+                # A known product or a category searches its actual products.
+                # A role phrase with no known product falls through to the
+                # topic/all-word checks instead of matching every "продукты".
+                relevant = not normalized_wanted.isdisjoint(product_candidates(text))
+            else:
+                relevant = _buyer_terms_match(words, distinctive, text)
             if relevant:
                 output.append(item)
                 if len(output) >= limit:

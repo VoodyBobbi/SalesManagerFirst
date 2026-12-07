@@ -1,6 +1,8 @@
 """Desktop workflow tests; network services and secrets are isolated here only."""
 import json
+import sqlite3
 import threading
+from contextlib import closing
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +10,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox, QStyle, QStyleOptionButton
 
 from sales_manager.storage import Store, now
+from sales_manager.storage.migrations import MIGRATIONS
 from sales_manager.ui import app
 from sales_manager.ui import dialogs
 from sales_manager.ui.dialogs import CompanyDialog, HistoryDialog, OfferDialog, SourcesDialog
@@ -160,23 +163,33 @@ def test_custom_product_is_entered_in_companies_without_starting_search(window, 
     assert calls == [window.product_id]
 
 
-def test_find_companies_resumes_saved_manual_run(window, qtbot, monkeypatch):
+def test_new_company_search_does_not_display_previous_manual_pause(window, qtbot, monkeypatch):
     product = window.store.ensure_product('Кофе')
     window.open_product(product['id'])
     run_id = window.store.execute('INSERT INTO job_runs(kind,product_id,status,countries,created_at,updated_at,message) VALUES(?,?,?,?,?,?,?)',
         ('manual:abc', product['id'], 'paused', json.dumps(window.countries, ensure_ascii=False), now(), now(), 'Приостановлено'))
+    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,'manual','{}','pending')", (run_id,))
     window.store.execute('INSERT INTO job_runs(kind,product_id,status,countries,created_at,updated_at,message) VALUES(?,?,?,?,?,?,?)',
         ('manual:def', product['id'], 'complete', json.dumps(window.countries, ensure_ascii=False), now(), now(), 'Завершено'))
     calls = []
     monkeypatch.setattr(window.research, 'resume_companies', lambda rid, pid, countries, emit, cancel: calls.append((rid, pid)) or {'status': 'complete'}, raising=False)
-    monkeypatch.setattr(window.research, 'find_companies', lambda pid,countries,emit,cancel,manual_url=None: calls.append(('ordinary',pid)) or {'status':'complete'}, raising=False)
+    def search(pid, countries, emit, cancel, manual_url=None):
+        calls.append(('ordinary', pid))
+        current = window.store.execute("""INSERT INTO job_runs(kind,product_id,status,countries,created_at,updated_at,message)
+            VALUES('companies',?,'complete',?,?,?,'Поиск завершён.')""",
+                                       (pid, json.dumps(countries, ensure_ascii=False), now(), now()))
+        return {'run_id': current, 'status': 'complete'}
+    monkeypatch.setattr(window.research, 'find_companies', search, raising=False)
     monkeypatch.setattr(window.research, 'available_sources', lambda kind: ['rss'], raising=False)
     window.restore_research_notices()
     assert 'Незавершённый поиск сохранён' in window.company_research_notice.text()
+    assert window.busy_overlay.isHidden()
     qtbot.mouseClick(window.company_start, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: not window.workers, timeout=3000)
     assert calls == [('ordinary', product['id'])]
     assert window.store.one('SELECT status FROM job_runs WHERE id=?',(run_id,))['status'] == 'paused'
+    assert window.company_research_notice.text() == 'Поиск завершён.'
+    assert window.busy_overlay.isHidden()
 
 
 def test_research_cancellation_keeps_ui_responsive(window, qtbot, monkeypatch):
@@ -629,34 +642,49 @@ def test_balance_and_unconfirmed_usage_are_distinct(window):
     assert window.ai_reconcile.isVisible()
 
 
-def test_gmail_default_and_credentials_saved_only_to_secret_store(window):
-    assert window.mail_provider.currentData() == 'gmail'
-    assert window.mail_provider.itemText(0) == 'Gmail (Google)'
+def test_gmail_credentials_are_saved_only_after_connection_and_restored(window, qtbot, monkeypatch):
     window.mail_email.setText('owner@gmail.com')
     window.mail_password.setText('abcd efgh ijkl mnop')
     assert window.save_settings()
+    assert window.store.one('SELECT id FROM mail_accounts') is None
+    assert window.secrets.get('mail_password') == ''
+
+    monkeypatch.setattr(window.mail, 'verify_connection', lambda *_: 'Sent', raising=False)
+    window.test_mail()
+    qtbot.waitUntil(lambda: not window.workers)
     row = window.store.one('SELECT * FROM mail_accounts WHERE id=1')
-    assert (row['provider'], row['imap_host'], row['imap_port'], row['smtp_host'], row['smtp_port']) == ('gmail', 'imap.gmail.com', 993, 'smtp.gmail.com', 465)
-    assert window.secrets.get('mail_password') == 'abcd efgh ijkl mnop'
-    assert 'пароль приложения' in window.mail_help.text().lower()
-    assert window.mail_provider.isHidden() and window.mail_advanced.isHidden()
+    assert (row['provider'], row['imap_host'], row['imap_port'], row['smtp_host'], row['smtp_port']) == (
+        'gmail', 'imap.gmail.com', 993, 'smtp.gmail.com', 465)
+    assert window.secrets.get('mail_password') == 'abcdefghijklmnop'
+    assert 'abcdefghijklmnop' not in '\n'.join(window.store.db.iterdump())
 
-
-def test_saved_yandex_connection_not_replaced_by_gmail_default(window, qtbot):
-    window.mail_provider.setCurrentIndex(window.mail_provider.findData('yandex'))
-    window.mail_email.setText('owner@yandex.ru')
-    window.mail_password.setText('app-password')
-    window.save_settings()
-    window.store.execute('UPDATE mail_accounts SET connected=1,smtp_port=587 WHERE id=1')
     other = app.Window(store=window.store, secrets=window.secrets)
     other.timer.stop()
     other.startup_mail_timer.stop()
     qtbot.addWidget(other)
-    assert other.mail_provider.currentData() == 'yandex'
-    assert other.store.one('SELECT connected FROM mail_accounts WHERE id=1')['connected'] == 1
-    assert other.save_settings()
-    assert other.store.one('SELECT connected,smtp_port FROM mail_accounts WHERE id=1') == {'connected': 1, 'smtp_port': 587}
+    assert other.mail_email.text() == 'owner@gmail.com'
+    assert other.mail_password.text() == 'abcdefghijklmnop'
+    assert other.mail_status.text() == 'Работает'
     other.close()
+
+
+def test_upgrade_deactivates_old_provider_without_deleting_history(tmp_path):
+    path = tmp_path / 'old.sqlite3'
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript('\n'.join(MIGRATIONS[version] for version in range(1, 14)))
+        db.execute('PRAGMA user_version=13')
+        db.execute("INSERT INTO mail_accounts(id,email,provider,imap_host,smtp_host,connected,last_uid) "
+                   "VALUES(1,'owner@yandex.ru','yandex','imap.yandex.ru','smtp.yandex.ru',1,27)")
+        db.execute("INSERT INTO mail_messages(message_id,direction,subject) "
+                   "VALUES('<old@example.test>','outgoing','История')")
+        db.commit()
+    updated = Store(path)
+    try:
+        assert updated.one('SELECT email,connected,last_uid FROM mail_accounts') == {
+            'email': 'owner@yandex.ru', 'connected': 0, 'last_uid': 27}
+        assert updated.one('SELECT subject FROM mail_messages')['subject'] == 'История'
+    finally:
+        updated.close()
 
 
 def test_all_sources_disabled_guides_to_settings_without_empty_job(window, monkeypatch, qtbot):
@@ -692,7 +720,7 @@ def test_manual_offer_draft_without_giga_and_mail_explain_next_step(window, monk
     window.refresh_mail_button.trigger()
     assert 'подключите почту' in window.action_notice.text()
     window.test_mail()
-    assert 'email' in window.mail_status.text()
+    assert 'Введите полный адрес Gmail' in window.mail_status.text()
     assert not window.workers
 
 
@@ -714,7 +742,7 @@ def test_each_source_test_calls_selected_provider_outside_ui(window, qtbot, monk
     window.tabs.setCurrentIndex(2)
     window.giga_key.setText('test-key')
     window.mail_email.setText('test@gmail.com')
-    window.mail_password.setText('app-password')
+    window.mail_password.setText('abcdefghijklmnop')
     try:
         window.source_checks['gdelt'].click()
         assert not window.source_checks['gdelt'].isEnabled()
@@ -1093,24 +1121,6 @@ def test_close_cancels_active_mail_worker(window, monkeypatch, qtbot):
     assert not window.workers
 
 
-def test_sent_folder_picker_persists_selected_wire_name(window, monkeypatch, qtbot):
-    window.store.execute("INSERT INTO mail_accounts(id,email,connected,sent_folder) VALUES(1,'owner@example.org',1,'Sent')")
-    folders = [('Автоматически', ''), ('Отправленные', 'Sent'), ('Автоматически', 'Custom')]
-    monkeypatch.setattr(window.mail, 'list_folders', lambda cancel: folders, raising=False)
-    monkeypatch.setattr(window.mail, 'set_sent_folder',
-                        lambda wire: window.store.execute('UPDATE mail_accounts SET sent_folder=?', (wire,)), raising=False)
-
-    def choose(_parent, _title, _label, choices, current, editable):
-        assert current == 1 and not editable
-        assert len(set(choices)) == len(choices)
-        return choices[-1], True
-
-    monkeypatch.setattr(app.QInputDialog, 'getItem', choose)
-    window.choose_sent_folder()
-    qtbot.waitUntil(lambda: not window.workers)
-    assert window.store.one('SELECT sent_folder FROM mail_accounts')['sent_folder'] == 'Custom'
-
-
 def test_offer_numeric_warning_is_visible_and_rechecked_after_edit(window, qtbot):
     from sales_manager.ai import AIService
 
@@ -1141,28 +1151,27 @@ def test_saved_source_urls_are_preserved_when_other_settings_change(window):
     assert window.store.get_setting('sender.name') == 'Изменённая компания'
 
 
-def test_mail_busy_rejection_keeps_every_setting_unchanged(window, monkeypatch):
-    monkeypatch.setattr(app.QMessageBox, 'information', lambda *args: None)
-    old_name = window.store.get_setting('sender.name', 'Аргон')
-    old_secret = window.secrets.get('gigachat_key')
+def test_saving_sender_settings_does_not_save_unverified_mail_fields(window):
     window.sender_name.setText('Новое имя')
-    window.giga_key.setText('modified-giga-key')
     window.mail_email.setText('new@gmail.com')
-    window.mail_password.setText('new-app-password')
+    window.mail_password.setText('abcdefghijklmnop')
     window.mail_busy = True
-    assert not window.save_settings()
-    assert window.store.get_setting('sender.name', 'Аргон') == old_name
-    assert window.secrets.get('gigachat_key') == old_secret
+    assert window.save_settings()
+    assert window.store.get_setting('sender.name') == 'Новое имя'
+    assert window.secrets.get('mail_password') == ''
     assert window.store.one('SELECT * FROM mail_accounts WHERE id=1') is None
 
 
-def test_settings_credential_failure_is_visible_and_retains_connected_mailbox(window, monkeypatch):
+def test_settings_credential_failure_is_visible_and_retains_connected_mailbox(window, qtbot, monkeypatch):
     window.sender_name.setText('Сохранённое имя')
     window.giga_key.setText('old-giga')
     window.mail_email.setText('owner@gmail.com')
-    window.mail_password.setText('old-password')
+    window.mail_password.setText('abcdefghijklmnop')
+    monkeypatch.setattr(window.mail, 'verify_connection', lambda *_: 'Sent', raising=False)
+    window.test_mail()
+    qtbot.waitUntil(lambda: not window.workers)
     assert window.save_settings()
-    window.store.execute('UPDATE mail_accounts SET connected=1,last_uid=42 WHERE id=1')
+    window.store.execute('UPDATE mail_accounts SET last_uid=42 WHERE id=1')
     original_set = window.secrets.set
     fail_once = [True]
     def faulty_set(key, value):
@@ -1183,21 +1192,23 @@ def test_settings_credential_failure_is_visible_and_retains_connected_mailbox(wi
     assert window.store.one('SELECT connected,last_uid FROM mail_accounts') == {'connected': 1, 'last_uid': 42}
     assert window.secrets.get('gigachat_key') == 'old-giga'
     assert window.secrets.get('tavily_key') == ''
-    assert window.secrets.get('mail_password') == 'old-password'
+    assert window.secrets.get('mail_password') == 'abcdefghijklmnop'
 
 
 def test_async_mail_error_is_visible_and_connect_button_becomes_reusable(window, qtbot, monkeypatch):
     window.mail_email.setText('owner@gmail.com')
-    window.mail_password.setText('previous-password')
-    assert window.save_settings()
-    window.store.execute("UPDATE mail_accounts SET connected=1,last_uid=72,uidvalidity='8',sent_folder='Sent'")
+    window.mail_password.setText('abcdefghijklmnop')
+    monkeypatch.setattr(window.mail, 'verify_connection', lambda *_: 'Sent', raising=False)
+    window.test_mail()
+    qtbot.waitUntil(lambda: not window.workers)
+    window.store.execute("UPDATE mail_accounts SET last_uid=72,uidvalidity='8'")
     previous = window.store.one('SELECT * FROM mail_accounts')
-    window.mail_password.setText('isolated-app-password')
+    window.mail_password.setText('qrstuvwxyzabcdef')
     gate = threading.Event()
     from sales_manager.mail.service import MailAuthenticationError
 
     def failed_connection(values, password, cancel):
-        assert values[0] == 'owner@gmail.com' and password == 'isolated-app-password'
+        assert values[0] == 'owner@gmail.com' and password == 'qrstuvwxyzabcdef'
         gate.wait(1)
         raise MailAuthenticationError('Gmail: неверный пароль приложения. Проверьте настройки.')
     monkeypatch.setattr(window.mail, 'verify_connection', failed_connection, raising=False)
@@ -1213,12 +1224,12 @@ def test_async_mail_error_is_visible_and_connect_button_becomes_reusable(window,
     assert window.mail_test.isEnabled()
     assert not window.mail_busy
     assert window.store.one('SELECT * FROM mail_accounts') == previous
-    assert window.secrets.get('mail_password') == 'previous-password'
+    assert window.secrets.get('mail_password') == 'abcdefghijklmnop'
 
     monkeypatch.setattr(window.mail, 'verify_connection', lambda *_: 'Sent Mail', raising=False)
     window.test_mail()
     qtbot.waitUntil(lambda: not window.workers, timeout=3000)
     assert window.mail_status.text() == 'Работает'
-    assert window.secrets.get('mail_password') == 'isolated-app-password'
+    assert window.secrets.get('mail_password') == 'qrstuvwxyzabcdef'
     assert window.store.one('SELECT connected,last_uid,uidvalidity,sent_folder FROM mail_accounts') == {
         'connected': 1, 'last_uid': 72, 'uidvalidity': '8', 'sent_folder': 'Sent Mail'}

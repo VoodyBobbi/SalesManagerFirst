@@ -704,6 +704,39 @@ def _page_products(soup, entries):
             if len(name) <= 160][:40]
 
 
+def _listed_product_offer(heading, entries, url, owner):
+    """Find a priced product listed on the shop's own detail page."""
+    page_path = urlsplit(url).path.rstrip('/')
+    if not heading or not owner or not page_path:
+        return None
+
+    def own_detail(value):
+        return any(domain_of(target) == domain_of(url) and urlsplit(target).path.rstrip('/') == page_path
+                   for target in _record_urls(_record_values(value), url))
+
+    for product, _ in entries:
+        if ('Product' not in _schema_types(product) or not own_detail(product.get('url'))
+                or _record_text(product.get('name')).casefold() != heading.casefold()):
+            continue
+        brand = product.get('brand')
+        brand = _record_text(brand.get('name') if isinstance(brand, dict) else brand)
+        for offer in _record_values(product.get('offers'))[:30]:
+            if not isinstance(offer, dict) or 'Offer' not in _schema_types(offer) or not own_detail(offer.get('url')):
+                continue
+            seller = offer.get('seller') or product.get('seller')
+            if seller and (not isinstance(seller, dict) or _record_text(seller.get('name')).casefold() != owner.casefold()
+                           or any(domain_of(link) != domain_of(url)
+                                  for link in _record_urls(_record_values(seller.get('url')), url))):
+                continue
+            price = str(offer.get('price', ''))
+            currency = _record_text(offer.get('priceCurrency'))
+            availability = re.split(r'[/#:]', _record_text(offer.get('availability')))[-1]
+            if (availability != 'Discontinued' and re.fullmatch(r'[A-Z]{3}', currency)
+                    and re.fullmatch(r'\d{1,15}(?:\.\d{1,6})?', price) and float(price) > 0):
+                return {'name': heading, 'brand': brand, 'availability': availability}
+    return None
+
+
 def _branch_blocks(soup, site_domain, country):
     """Read explicit branch sections with their own location and contacts."""
     branches = []
@@ -788,6 +821,10 @@ def parse_page(html, url, country=''):
     generic_article = published_at or (og_type and str(og_type.get('content', '')).casefold() in ('article', 'news'))
     publication = bool(publication_path or explicit_article or (generic_article and not corporate_page))
     organization_name = (primary['name'] if primary else '') or page_name
+    own_product = None
+    if primary and primary['site_relation'] == 'local' and not publication and not is_directory(url) and not is_marketplace(url):
+        heading = _record_text(soup.h1.get_text(' ', strip=True)) if soup.h1 else ''
+        own_product = _listed_product_offer(heading, structured, url, organization_name)
     links = []
     for link in soup.find_all('a', href=True):
         href = str(link['href']).strip()
@@ -840,6 +877,7 @@ def parse_page(html, url, country=''):
             'publication': publication, 'organization_country': primary['address_country'] if primary else '',
             'emails': emails, 'phones': phones, 'phone_values': phone_values, 'developer_emails': developer_emails,
             'excluded_emails': excluded_emails, 'organizations': records, 'branches': branches, 'products': products,
+            'own_product_offer': own_product,
             'organization_text': _visible_text(soup),
             'legal_id': legal_ids[0] if country == 'Россия' and len(legal_ids) == 1 else '',
             'legal_ids': legal_ids, 'external_legal_ids': external_legal_ids,

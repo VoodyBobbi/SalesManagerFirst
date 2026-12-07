@@ -274,7 +274,12 @@ def _product_noun_phrase(text, *, require_goods=False, contextual=False):
             return ''
         adjective = _form(word, 'ADJF')
         noun = _form(word, 'NOUN')
-        if adjective and (not noun or adjective.score > noun.score):
+        agreeing_head = False
+        if adjective and noun and adjective.score == noun.score and index + 1 < len(words):
+            following = _form(words[index + 1], 'NOUN', adjective.tag.case)
+            agreeing_head = bool(following and following.tag.number == adjective.tag.number
+                                 and (adjective.tag.number == 'plur' or following.tag.gender == adjective.tag.gender))
+        if adjective and (not noun or adjective.score > noun.score or agreeing_head):
             if (adjective.normal_form not in _GENERAL_MODIFIER
                     and (not require_goods or adjective.normal_form not in _MARKET_MODIFIER)):
                 modifiers.append(adjective)
@@ -734,6 +739,12 @@ def documented_buyer_applications(product, text):
             yield phrase, clause.strip()
 
 
+def buyer_application_key(phrase):
+    """Use the same identity for grammatical forms of a documented application."""
+    text = clean_text(phrase)
+    return _product_noun_phrase(text) or text
+
+
 def product_context(product):
     """Describe a concrete item and related categories separately."""
     name = clean_text(product)
@@ -772,7 +783,7 @@ def buyer_segments(product, *, evidence=(), technical_only=False):
         return []
     if purpose := context['purpose']:
         return [f'организация {purpose}', 'закупка тендер заказчик', 'оптовый дистрибьютор ассортимент']
-    return ['закупка тендер заказчик', 'использование применение предприятие',
+    return ['магазин каталог', 'закупка тендер заказчик',
             'оптовый дистрибьютор ассортимент']
 
 def osm_filters(product):

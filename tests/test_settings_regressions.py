@@ -87,42 +87,6 @@ def test_old_gigachat_response_cannot_restore_balance_after_change(window, qtbot
     assert 'ошибка прежнего подключения' not in window.ai_status.text()
 
 
-def test_clearing_email_removes_password_and_disables_account_but_preserves_messages(window):
-    window.mail_email.setText('owner@gmail.com')
-    window.mail_password.setText('test-app-password')
-    assert window.save_settings()
-    window.store.execute('UPDATE mail_accounts SET connected=1,last_uid=123 WHERE id=1')
-    window.store.execute("INSERT INTO mail_messages(message_id,direction,subject,body) VALUES(?,?,?,?)",
-                         ('<saved@example.test>', 'in', 'История', 'Сохранить текст'))
-    window.mail_email.clear()
-    assert window.save_settings()
-    assert window.store.one('SELECT email,connected FROM mail_accounts WHERE id=1') == {'email': '', 'connected': 0}
-    assert window.secrets.get('mail_password') == ''
-    assert window.mail_password.text() == ''
-    assert window.store.one('SELECT subject,body FROM mail_messages') == {'subject': 'История', 'body': 'Сохранить текст'}
-
-
-def test_clear_email_credential_failure_rolls_back_account_and_password(window, monkeypatch):
-    window.mail_email.setText('owner@gmail.com')
-    window.mail_password.setText('test-app-password')
-    assert window.save_settings()
-    window.store.execute('UPDATE mail_accounts SET connected=1,last_uid=42 WHERE id=1')
-    original = window.secrets.set
-    failed = [False]
-    def fail_after_removal(key, value):
-        original(key, value)
-        if key == 'mail_password' and not value and not failed[0]:
-            failed[0] = True
-            raise RuntimeError('Хранилище недоступно')
-    monkeypatch.setattr(window.secrets, 'set', fail_after_removal)
-    monkeypatch.setattr(app.QMessageBox, 'information', lambda *args: None)
-    window.mail_email.clear()
-    assert not window.save_settings()
-    assert window.store.one('SELECT email,connected,last_uid FROM mail_accounts') == {
-        'email': 'owner@gmail.com', 'connected': 1, 'last_uid': 42}
-    assert window.secrets.get('mail_password') == 'test-app-password'
-
-
 def test_queued_check_with_old_generation_does_not_issue_requests(window, monkeypatch):
     window.giga_key.setText('old-test-key')
     assert window.save_settings()
@@ -172,44 +136,17 @@ def test_settings_buttons_keep_provider_and_save_actions_independent(window, qtb
     assert window.store.get_setting('sender.name') == 'Новая компания'
 
 
-def test_domain_discovery_checks_both_secure_transports_and_declared_domain():
-    from sales_manager.mail.discovery import endpoints
-
-    xml = """<clientConfig><emailProvider><domain>brand.example</domain>
-    <incomingServer type="imap"><hostname>receive.hosted.example</hostname><port>143</port>
-    <socketType>STARTTLS</socketType><username>%EMAILLOCALPART%</username><authentication>plain</authentication>
-    </incomingServer><outgoingServer type="smtp"><hostname>send.hosted.example</hostname><port>465</port>
-    <socketType>SSL</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication>
-    </outgoingServer></emailProvider></clientConfig>"""
-    assert endpoints(xml, 'brand.example') == ('auto-imaplocal', 'receive.hosted.example', 143, 'send.hosted.example', 465)
-    assert endpoints(xml, 'different.example') is None
-    assert endpoints(xml.replace('STARTTLS', 'plain'), 'brand.example') is None
-
-
-def test_mail_buttons_wire_manual_connection_folders_and_disconnect(window, qtbot, monkeypatch):
+def test_gmail_settings_link_connection_disconnect_and_history(window, qtbot, monkeypatch):
     from sales_manager.mail import MailService
 
     window.tabs.setCurrentIndex(2)
     links = []
     monkeypatch.setattr(app, 'open_site', links.append)
-    window.mail_email.setText('owner@gmail.com')
-    assert window.mail_password_link.isVisible() and window.mail_advanced.isHidden()
+    assert window.mail_password_link.isVisible()
     window.mail_password_link.click()
     assert links == [app.GMAIL_APP_PASSWORD_URL]
-    window.mail_email.setText('owner@sender.test')
-    assert window.mail_password_link.isHidden() and window.mail_advanced.isHidden()
-    def missing(*_):
-        raise app.discovery.ConfigurationUnavailable('Настройки домена не найдены.')
-    monkeypatch.setattr(app.discovery, 'discover', missing)
-    monkeypatch.setattr(app, 'MailService', MailService)
-    window.mail_test.click()
-    qtbot.waitUntil(lambda: not window.workers)
-    assert window.mail_advanced.isVisible() and 'Настройки домена не найдены' in window.mail_status.text()
-    window.imap_host.setText('imap.sender.test')
-    window.smtp_host.setText('smtp.sender.test')
-    window.smtp_port.setCurrentText('587')
-    window.mail_password.setText('test-app-password')
-    window.sender_name.setText('Черновик настроек')
+    assert not hasattr(window, 'mail_provider') and not hasattr(window, 'mail_advanced')
+    assert not hasattr(window, 'mail_folders')
     window.mail = MailService(window.store, window.secrets)
     requests = []
 
@@ -218,36 +155,57 @@ def test_mail_buttons_wire_manual_connection_folders_and_disconnect(window, qtbo
         return 'Sent'
 
     monkeypatch.setattr(window.mail, 'verify_connection', verify)
+    window.mail_email.setText('owner@sender.test')
+    window.mail_password.setText('abcd efgh ijkl mnop')
+    window.mail_test.click()
+    assert 'Введите полный адрес Gmail' in window.mail_status.text()
+    assert not requests
+
+    window.mail_email.setText('owner@gmail.com')
+    window.sender_name.setText('Черновик настроек')
     window.mail_test.click()
     qtbot.waitUntil(lambda: not window.workers)
-    assert requests == [(('owner@sender.test', 'manual', 'imap.sender.test', 993, 'smtp.sender.test', 587),
-                         'test-app-password')]
+    assert requests == [(('owner@gmail.com', 'gmail', 'imap.gmail.com', 993, 'smtp.gmail.com', 465),
+                         'abcdefghijklmnop')]
     assert window.mail_status.text() == 'Работает'
-    assert window.mail_warmup.isVisible() and window.mail_disconnect.isVisible() and window.mail_folders.isVisible()
+    assert window.mail_disconnect.isVisible()
+    assert window.secrets.get('mail_password') == 'abcdefghijklmnop'
     assert window.store.get_setting('sender.name') is None
+    window.store.execute("INSERT INTO mail_messages(message_id,direction,subject,body) VALUES(?,?,?,?)",
+                         ('<saved@example.test>', 'in', 'История', 'Сохранить текст'))
 
-    monkeypatch.setattr(window.mail, 'list_folders', lambda cancel, replies=False:
-                        [('Ответы', 'Replies')] if replies else [('Архив отправленных', 'SentArchive')])
-    monkeypatch.setattr(app.QInputDialog, 'getItem', lambda *args: ('Архив отправленных', True))
-    sent, replies = window.mail_folders.menu().actions()
-    sent.trigger()
-    qtbot.waitUntil(lambda: not window.workers)
-    assert window.store.one('SELECT sent_folder FROM mail_accounts')['sent_folder'] == 'SentArchive'
-
-    def choose_reply(dialog):
-        dialog.findChild(app.QListWidget).item(0).setCheckState(app.Qt.CheckState.Checked)
-        return app.QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr(app.QDialog, 'exec', choose_reply)
-    replies.trigger()
-    qtbot.waitUntil(lambda: not window.workers)
-    account = window.store.one('SELECT * FROM mail_accounts')
-    assert window.mail.get_reply_folders(account) == ['Replies']
-    window.mail_disconnect.click()
+    window.mail_disconnect.trigger()
     qtbot.waitUntil(lambda: not window.workers)
     assert window.secrets.get('mail_password') == '' and window.mail_password.text() == ''
-    assert window.store.one('SELECT connected,sent_folder FROM mail_accounts') == {'connected': 0, 'sent_folder': 'SentArchive'}
-    assert window.mail_status.text() == 'Не подключено' and window.mail_folders.isHidden()
+    assert window.store.one('SELECT connected,sent_folder FROM mail_accounts') == {'connected': 0, 'sent_folder': 'Sent'}
+    assert window.mail_status.text() == 'Не подключено' and not window.mail_disconnect.isVisible()
+    assert window.store.one('SELECT subject,body FROM mail_messages') == {'subject': 'История', 'body': 'Сохранить текст'}
+
+
+def test_disconnect_credential_failure_rolls_back_account_and_password(window, qtbot, monkeypatch):
+    from sales_manager.mail import MailService
+    from sales_manager.mail.service import gmail_account_values
+    from sales_manager.storage.settings_save import apply_settings
+
+    apply_settings(window.store, window.secrets, {}, {}, gmail_account_values('owner@gmail.com'),
+                   'abcdefghijklmnop', sent_folder='Sent')
+    window.store.execute('UPDATE mail_accounts SET last_uid=42')
+    window.mail = MailService(window.store, window.secrets)
+    original = window.secrets.set
+    failed = [False]
+
+    def fail_after_removal(key, value):
+        original(key, value)
+        if key == 'mail_password' and not value and not failed[0]:
+            failed[0] = True
+            raise RuntimeError('Хранилище недоступно')
+
+    monkeypatch.setattr(window.secrets, 'set', fail_after_removal)
+    window.disconnect_mail()
+    qtbot.waitUntil(lambda: not window.workers)
+    assert window.store.one('SELECT email,connected,last_uid FROM mail_accounts') == {
+        'email': 'owner@gmail.com', 'connected': 1, 'last_uid': 42}
+    assert window.secrets.get('mail_password') == 'abcdefghijklmnop'
 
 
 @pytest.mark.parametrize(('status', 'message'), [(401, 'ключ или тип доступа'), (429, 'лимит запросов'), (500, 'ошибка сервера')])

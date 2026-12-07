@@ -94,8 +94,11 @@ def test_bottom_status_bar_stays_hidden_and_legacy_progress_bar_is_removed(windo
 ])
 def test_restored_market_summary_is_short_and_uses_real_saved_source_count(window, monkeypatch, qtbot, status, count, pending, prefix):
     run_id = saved_market(window, monkeypatch, status, count, pending)
-    window._market_started_scope = tuple(window.countries)
-    window._market_run_id = run_id
+    window.store.execute("UPDATE job_queue SET payload=? WHERE run_id=?", ('{"ready_at":9999999999}', run_id))
+    monkeypatch.setattr(window.research, 'resume_market',
+                        lambda run_id, *_: {'run_id': run_id, 'status': status}, raising=False)
+    window.start_research('market', run_id=run_id)
+    qtbot.waitUntil(lambda: not window.workers)
     window.refresh_market()
     qtbot.waitUntil(lambda: not window.workers)
     text = window.market_research_notice.text()
@@ -124,13 +127,14 @@ def test_market_history_does_not_populate_a_reopened_window(window, monkeypatch,
     saved_market(window, monkeypatch, 'paused', 4, pending=True)
     window.store.set_setting('research.countries', window.countries)
     window.restore_research_notices()
-    expected = window.market_research_notice.text()
+    assert window.market_research_notice.isHidden()
+    assert window.busy_overlay.isHidden()
     reopened = app.Window(store=Store(window.store.path), secrets=MemorySecrets())
     reopened.timer.stop()
     reopened.startup_mail_timer.stop()
     qtbot.addWidget(reopened)
-    assert reopened.market_research_notice.text() == expected
-    assert 'Поиск приостановлен' in expected
+    assert reopened.market_research_notice.isHidden()
+    assert reopened.busy_overlay.isHidden()
     assert reopened.market_table.rowCount() == 0
     assert reopened.statusBar().isHidden()
 
@@ -138,12 +142,13 @@ def test_market_history_does_not_populate_a_reopened_window(window, monkeypatch,
 def test_long_source_recovery_refreshes_current_ranking_without_blocking_navigation(window, monkeypatch, qtbot):
     run_id = saved_market(window, monkeypatch, 'complete_partial', 4)
     window.store.execute("UPDATE job_runs SET reason='source_cooldown' WHERE id=?", (run_id,))
-    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,'{}','deferred')",
-                         (run_id, 'later_query'))
+    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,'deferred')",
+                         (run_id, 'later_query', '{"ready_at":9999999999}'))
     window.store.set_setting('research.countries', window.countries)
-    window._market_started_scope = tuple(window.countries)
-    window._market_run_id = run_id
-    window.refresh_market()
+    monkeypatch.setattr(window.research, 'research_market', lambda countries, *_: {
+        'run_id': run_id, 'status': 'complete_partial', 'ranking': app.market_ranking(window.store, countries)},
+                        raising=False)
+    window.start_market()
     qtbot.waitUntil(lambda: not window.workers)
     assert window.market_table.rowCount() == 4
     assert window.market_research_notice.text().startswith('Поиск приостановлен.')
@@ -154,11 +159,14 @@ def test_long_source_recovery_refreshes_current_ranking_without_blocking_navigat
         assert saved == run_id and countries == ['Россия']
         entered.set()
         assert finish.wait(3)
+        window.store.execute("UPDATE job_queue SET status='done' WHERE run_id=?", (run_id,))
+        window.store.execute("UPDATE job_runs SET status='complete',reason='' WHERE id=?", (run_id,))
         return {'run_id': run_id, 'status': 'complete', 'message': 'Поиск завершён.',
                 'ranking': app.market_ranking(window.store, countries)}
 
     monkeypatch.setattr(window.research, 'resume_market', resume, raising=False)
-    window.start_research('market', run_id=run_id, recovery=True, saved_scope=(window.countries, None))
+    window.store.execute("UPDATE job_queue SET payload='{}' WHERE run_id=?", (run_id,))
+    window.recover_research()
     try:
         qtbot.waitUntil(entered.is_set)
         assert window.busy_overlay.isVisible() and window.busy_overlay.message.text() == 'Идёт поиск…'

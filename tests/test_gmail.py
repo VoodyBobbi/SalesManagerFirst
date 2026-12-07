@@ -6,8 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from sales_manager.mail import MAIL_PROVIDERS, MailService, provider_help, provider_settings
-from sales_manager.mail.service import MailAuthenticationError
+from sales_manager.mail import GMAIL_APP_PASSWORD_HELP, MailService
+from sales_manager.mail.service import MailAuthenticationError, gmail_account_values, gmail_app_password
 from sales_manager.storage import Store, now
 
 
@@ -28,37 +28,22 @@ def confirm_company_fit(store, product, company):
 @pytest.fixture
 def gmail(tmp_path):
     store = Store(tmp_path / 'gmail.sqlite3')
-    config = provider_settings('gmail')
     store.execute('INSERT INTO mail_accounts(id,email,provider,imap_host,imap_port,smtp_host,smtp_port,connected) '
                   'VALUES(1,?,?,?,?,?,?,0)',
-                  ('owner@gmail.com', 'gmail', config['imap_host'], config['imap_port'],
-                   config['smtp_host'], config['smtp_port']))
+                  gmail_account_values('owner@gmail.com'))
     service = MailService(store, Secrets())
     yield store, service
     store.close()
 
 
-def test_gmail_defaults_are_first_and_do_not_mutate_existing_account(gmail):
-    store, _ = gmail
-    assert MAIL_PROVIDERS[0] == ('gmail', 'Gmail (Google)')
-    assert provider_settings('gmail') == {
-        'imap_host': 'imap.gmail.com', 'imap_port': 993,
-        'smtp_host': 'smtp.gmail.com', 'smtp_port': 465,
-    }
-    store.execute("UPDATE mail_accounts SET provider='yandex',imap_host='imap.yandex.ru',smtp_host='smtp.yandex.ru',connected=1")
-    before = store.one('SELECT * FROM mail_accounts')
-    provider_settings('gmail')
-    MailService(store, Secrets())
-    assert store.one('SELECT * FROM mail_accounts') == before
-
-
-def test_gmail_help_explains_app_password_and_browser_login():
-    help_text = provider_help('gmail')
-    assert 'двухэтапную' in help_text
-    assert 'администратором' in help_text and 'Дополнительной защитой' in help_text
-    assert 'браузер' in help_text and 'OAuth2' in help_text
-    assert provider_settings('yandex')['smtp_host'] == 'smtp.yandex.ru'
-    assert provider_settings('manual')['imap_host'] == ''
+def test_gmail_defaults_and_format():
+    assert gmail_account_values(' Owner@Gmail.com ') == (
+        'owner@gmail.com', 'gmail', 'imap.gmail.com', 993, 'smtp.gmail.com', 465)
+    assert gmail_account_values('owner@googlemail.com')[0] == 'owner@googlemail.com'
+    assert gmail_app_password('abcd efgh\tijkl mnop') == 'abcdefghijklmnop'
+    with pytest.raises(ValueError, match='16 символов'):
+        gmail_app_password('abcd efgh')
+    assert 'двухэтапную' in GMAIL_APP_PASSWORD_HELP
 
 
 def test_gmail_uses_tls_ports_full_address_and_pasted_app_password(gmail, monkeypatch):
@@ -79,30 +64,19 @@ def test_gmail_uses_tls_ports_full_address_and_pasted_app_password(gmail, monkey
     smtp.login.assert_called_once_with('owner@gmail.com', 'abcdefghijklmnop')
 
 
-@pytest.mark.parametrize(('kind', 'ih', 'sh'), [
-    ('google_oauth', 'imap.gmail.com', 'smtp.gmail.com'),
-    ('ms_oauth', 'outlook.office365.com', 'smtp.office365.com'),
+@pytest.mark.parametrize('values', [
+    ('owner@gmail.com', 'google_oauth', 'imap.gmail.com', 993, 'smtp.gmail.com', 465),
+    ('owner@gmail.com', 'gmail', 'unverified.example', 993, 'smtp.gmail.com', 465),
+    ('owner@gmail.com', 'gmail', 'imap.gmail.com', 143, 'smtp.gmail.com', 465),
+    ('owner@example.com', 'gmail', 'imap.gmail.com', 993, 'smtp.gmail.com', 465),
 ])
-def test_oauth_verifies_server_identity_and_uses_token_for_both_protocols(gmail, monkeypatch, kind, ih, sh):
+def test_previously_configured_alternative_cannot_open_a_connection(gmail, monkeypatch, values):
     _, service = gmail
-    account = dict(email='user@example.com', provider=kind, imap_host=ih, smtp_host=sh,
-                   imap_port=993, smtp_port=587, verifying=True)
-    with pytest.raises(ValueError, match='Адрес сервера'):
-        service._validate_account(dict(account, smtp_host='unverified.example'), 'test-token')
-    account, token = service._validate_account(account, 'test-token')
-    imap, smtp = Mock(), Mock()
-    monkeypatch.setattr(imaplib, 'IMAP4_SSL', Mock(return_value=imap))
-    monkeypatch.setattr(smtplib, 'SMTP', Mock(return_value=smtp))
-    service._imap(account, token)
-    service._smtp(account, token)
-    expected = 'user=user@example.com\x01auth=Bearer test-token\x01\x01'
-    mechanism, build_imap = imap.authenticate.call_args.args
-    assert mechanism == 'XOAUTH2' and build_imap(b'') == expected.encode()
-    mechanism, build_smtp = smtp.auth.call_args.args
-    assert mechanism == 'XOAUTH2' and build_smtp() == expected
-    smtp.starttls.assert_called_once()
-    imap.login.assert_not_called()
-    smtp.login.assert_not_called()
+    connect = Mock()
+    monkeypatch.setattr(service, '_connect', connect)
+    with pytest.raises(ValueError, match='Gmail'):
+        service.verify_connection(values, 'abcdefghijklmnop')
+    connect.assert_not_called()
 
 
 def test_gmail_connection_checks_inbox_and_sender_without_sending_test_mail(gmail):
@@ -113,13 +87,11 @@ def test_gmail_connection_checks_inbox_and_sender_without_sending_test_mail(gmai
     smtp.mail.return_value = (250, b'OK')
     service._imap = lambda *args: imap
     service._smtp = lambda *args: smtp
-    assert service.test() == 'Почта подключена'
-    account = store.one('SELECT * FROM mail_accounts')
-    assert account['connected'] == 1
-    assert account['sent_folder'] == '"[Gmail]/Sent Mail"'
+    assert service.verify_connection(gmail_account_values('owner@gmail.com'), 'abcd efgh ijkl mnop') == '"[Gmail]/Sent Mail"'
+    assert store.one('SELECT connected FROM mail_accounts')['connected'] == 0
     smtp.mail.assert_called_once_with('owner@gmail.com')
-    smtp.rset.assert_called_once()
     smtp.send_message.assert_not_called()
+    smtp.data.assert_not_called()
     imap.logout.assert_called_once()
     smtp.quit.assert_called_once()
 
@@ -140,9 +112,7 @@ def test_gmail_auth_refusal_explains_2fa_app_password_and_restrictions(gmail, mo
         connect = service._smtp
     with pytest.raises(MailAuthenticationError) as caught:
         connect(account, password)
-    assert 'Gmail отклонил вход' in str(caught.value)
-    assert 'двухэтапную' in str(caught.value)
-    assert 'администратору' in str(caught.value)
+    assert ('IMAP Gmail отклонил вход' if protocol == 'imap' else 'SMTP Gmail ограничил доступ') in str(caught.value)
     assert 'secret-server-response' not in str(caught.value)
     assert 'abcdefghijklmnop' not in str(caught.value)
     assert store.one('SELECT connected FROM mail_accounts')['connected'] == 0
@@ -164,21 +134,21 @@ def test_candidate_authentication_failure_preserves_working_account(gmail, monke
 
     values = tuple(previous[key] for key in service.account_fields)
     with pytest.raises(MailAuthenticationError):
-        service.verify_connection(values, 'new-invalid-password')
+        service.verify_connection(values, 'qrstuvwxyzabcdef')
 
     assert store.one('SELECT * FROM mail_accounts') == previous
     assert service.secrets.get('mail_password') == 'abcd efgh ijkl mnop'
     client.logout.assert_called_once()
 
 
-def test_gmail_authentication_failure_clears_connected_status(gmail):
+def test_revoked_saved_password_clears_connected_status_on_explicit_check(gmail, monkeypatch):
     store, service = gmail
     store.execute('UPDATE mail_accounts SET connected=1')
-    def refuse(*args):
-        raise MailAuthenticationError('Gmail отклонил вход. Добавьте пароль приложения.')
-    service._imap = refuse
+    imap = Mock()
+    imap.login.side_effect = imaplib.IMAP4.error('[AUTHENTICATIONFAILED] Invalid credentials')
+    monkeypatch.setattr(imaplib, 'IMAP4_SSL', Mock(return_value=imap))
     with pytest.raises(MailAuthenticationError, match='пароль приложения'):
-        service.test()
+        service.verify_connection(gmail_account_values('owner@gmail.com'), 'abcd efgh ijkl mnop')
     assert store.one('SELECT connected FROM mail_accounts')['connected'] == 0
 
 
@@ -188,7 +158,7 @@ def test_gmail_network_failure_is_not_reported_as_wrong_password(gmail):
         raise TimeoutError('network timeout')
     service._imap = unavailable
     with pytest.raises(RuntimeError, match='imap.gmail.com — истекло время ожидания ответа'):
-        service.test()
+        service.verify_connection(gmail_account_values('owner@gmail.com'), 'abcdefghijklmnop')
 
 
 def test_gmail_allowed_send_and_reply_remain_in_product_branch(gmail):
@@ -205,7 +175,6 @@ def test_gmail_allowed_send_and_reply_remain_in_product_branch(gmail):
     smtp = Mock()
     smtp.send_message.return_value = {}
     service._smtp = lambda *args: smtp
-    service._append_sent = lambda *args: None
     assert service.send_offer(offer) == 'Отправлено'
     assert service.send_offer(offer) == 'Уже отправлено'
     smtp.send_message.assert_called_once()

@@ -39,6 +39,30 @@ def test_exa_anonymous_search_parses_sse_without_using_an_api_key(monkeypatch):
     ]
 
 
+def test_exa_anonymous_advanced_search_reads_nested_results_and_excludes_publishers(monkeypatch):
+    from sales_manager.research import providers
+
+    def handle(request):
+        assert request.url.params['tools'] == 'web_search_advanced_exa'
+        assert request.url.host == 'mcp.exa.ai'
+        assert not request.headers.get('authorization') and not request.headers.get('x-api-key')
+        params = json.loads(request.content)['params']
+        assert params == {'name': 'web_search_advanced_exa', 'arguments': {
+            'query': 'market report', 'numResults': 2, 'type': 'lite', 'excludeDomains': ['original.example']}}
+        items = [{'url': 'https://other.example/report', 'highlights': ['Sales increased.'],
+                  'title': 'Quarterly report', 'publishedDate': '2026-03-20'}, {'url': None},
+                 {'url': 'https://other.example/report'}, {'url': 'https://third.example/report', 'text': 'New survey'}]
+        content = [{'type': 'text', 'text': json.dumps({'requestId': 'example', 'results': items})}]
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 1, 'result': {'content': content}})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(providers, '_provider_client', lambda **_: client)
+        results = ExaProvider('').search('market report', 'Молдова', limit=2, exclude_domains=['original.example'])
+    assert [(r.url, r.snippet, r.published_at) for r in results] == [
+        ('https://other.example/report', 'Sales increased.', '2026-03-20'),
+        ('https://third.example/report', 'New survey', '')]
+
+
 def test_overpass_falls_back_once_and_respects_primary_cooldown(monkeypatch):
     from sales_manager.research import providers
 

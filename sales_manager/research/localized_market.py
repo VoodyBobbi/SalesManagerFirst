@@ -3,6 +3,7 @@ import re
 import unicodedata
 from collections import Counter
 from functools import lru_cache
+from urllib.parse import unquote, urlsplit
 
 from .geography import COUNTRY_NAMES
 from .market_numbers import NUMBER, parse_number
@@ -92,7 +93,12 @@ _APOSTROPHES = str.maketrans('ʻʼ‘’', "''''")
 _EXTRA_FORMS = {
     'en': {'bicycles': 'велосипед', 'smartphones': 'смартфон', 'laptops': 'ноутбук',
            'vacuum cleaners': 'пылесос', 'refrigerators': 'холодильник',
-           'washing machines': 'стиральная машина', 'motorcycles': 'мотоцикл', 'books': 'книга'},
+           'washing machines': 'стиральная машина', 'motorcycles': 'мотоцикл', 'books': 'книга',
+           'diesel fuel': 'дизельное топливо', 'gasoline': 'бензин',
+           **{f'euro{separator}{grade} {form}': product
+              for grade in range(3, 7) for separator in ('-', ' ')
+              for form, product in (('diesel', 'дизельное топливо'),
+                                    ('diesel fuel', 'дизельное топливо'), ('gasoline', 'бензин'))}},
     'de': {'fahrräder': 'велосипед', 'fahrrädern': 'велосипед', 'smartphones': 'смартфон',
            'laptops': 'ноутбук', 'kühlschränke': 'холодильник', 'kühlschränken': 'холодильник',
            'waschmaschinen': 'стиральная машина', 'motorräder': 'мотоцикл',
@@ -120,6 +126,39 @@ _PRODUCTS_BY_LANGUAGE.update({
     language: {_key(form): product for product, forms in products.items() for form in forms}
     for language, products in _LOCAL_PRODUCT_FORMS.items()
 })
+# Neutral qualifiers may surround a known product without changing its type.
+# An unknown word (for example, "cases") prevents the fallback on purpose.
+_PRODUCT_QUALIFIERS = frozenset('''
+premium luxury budget cheap expensive new used electric smart portable industrial professional
+home domestic imported local modern classic digital automatic manual small large mini ultra super
+high low quality best popular affordable entry mid flagship gaming office household commercial
+neue neuen neuer neues modern moderne modernen elektrische elektrischen elektrischer elektrisches
+nouveau nouveaux nouvelle nouvelles modernes électrique électriques
+nuevo nuevos nueva nuevas moderno moderna modernos modernas eléctrico eléctricos
+nuovo nuovi moderna moderne moderno elettrico elettrici
+nieuwe moderne elektrische elektrisch
+novo novos nova novas moderno moderna elétrico elétricos
+'''.split())
+_ARTICLES = frozenset('the a an el la le les der die das den dem des un une unos unas il lo gli i'.split())
+
+
+def localized_product_kind(name, language):
+    """Map a qualified name to its known product without inventing a new one."""
+    name = _key(name)
+    mapping = _PRODUCTS_BY_LANGUAGE.get(language, {})
+    if product := mapping.get(name):
+        return product
+    best = (0, '')
+    for form, product in mapping.items():
+        if not form or len(form) <= best[0]:
+            continue
+        match = re.search(r'(?<![\w-])' + re.escape(form) + r'(?![\w-])', name)
+        if not match:
+            continue
+        rest = (name[:match.start()] + ' ' + name[match.end():]).split()
+        if all(word in _PRODUCT_QUALIFIERS or word in _ARTICLES for word in rest):
+            best = (len(form), product)
+    return best[1]
 _COUNTRY = r'(?P<country>[^,;:.!?\d]{2,60}?)'
 _COUNTRY_ALIASES = r'(?P<country>' + '|'.join(
     re.escape(alias) for alias in sorted({_key(alias) for country, aliases in COUNTRY_NAMES.items()
@@ -127,6 +166,7 @@ _COUNTRY_ALIASES = r'(?P<country>' + '|'.join(
 ) + ')'
 _YEAR = r'(?P<year>20\d{2})'
 _NUMBER = r'(?P<amount>' + NUMBER.pattern + r')\s*%'
+_RATE = _NUMBER.replace(r'\s*%', r'\s*(?:%|prozent|pour\s+cent|por\s+ciento|per\s+cento|procent|por\s+cento)')
 _THOUSAND = r'thousand|mille|mil|тыс\.?|тысяч\w*|мың|миң|հազար|min|ҳазор|müň|ming|mii'
 _MILLION = r'mio\.|million(?:en|s|es|i)?|mill(?:ió|o)n(?:es)?|млн\.?|mln\.?|мільён\w*|миллион\w*|միլիոն|milyon|milioane?'
 _BILLION = r'billion|млрд\.?|milyard|milliard|miliarde?'
@@ -138,12 +178,19 @@ _UNITS = (r'(?P<amount>' + NUMBER.pattern + r')(?P<scale>\s+(?:' + _THOUSAND + '
 # Require a past-tense change in completed sales; no forecasts, shares,
 # exports, currency values or truncated subordinate clauses.
 _GRAMMAR_TEMPLATES = {
-    'de': r'in\s+<country>\s+(?:stiegen|erhöhten sich)\s+die\s+verkäufe\s+von\s+<product>\s+(?:im jahr\s+)?<year>\s+um\s+<number>',
-    'fr': r"en\s+<country>\s*,\s*les ventes\s+(?:de|d[’'])\s*<product>\s+ont augmenté de\s+<number>\s+en\s+<year>",
-    'es': r'en\s+<country>\s*,\s*las ventas de\s+<product>\s+aumentaron\s+(?:un\s+|en\s+)?<number>\s+en\s+<year>',
-    'it': r'in\s+<country>\s*,\s*le vendite di\s+<product>\s+sono aumentate del\s+<number>\s+nel\s+<year>',
-    'nl': r'in\s+<country>\s*,\s*de verkoop van\s+<product>\s+steeg met\s+<number>\s+in\s+<year>',
-    'pt': r'em\s+<country>\s*,\s*as vendas de\s+<product>\s+aumentaram\s+(?:em\s+)?<number>\s+em\s+<year>',
+    'de': (r'in\s+<country>\s+(?:stiegen|erhöhten sich)\s+die\s+verkäufe\s+von\s+<product>\s+(?:im jahr\s+)?<year>\s+um\s+<number>',
+           r'in\s+<country>\s+sind\s+die\s+verkäufe\s+von\s+<product>\s+(?:im jahr\s+)?<year>\s+um\s+<number>\s+gestiegen'),
+    'fr': (r"en\s+<country>\s*,\s*les ventes\s+(?:de|d[’'])\s*<product>\s+ont augmenté de\s+<number>\s+en\s+<year>",
+           r"en\s+<country>\s*,\s*les ventes\s+(?:de|d[’'])\s*<product>\s+ont progressé de\s+<number>\s+en\s+<year>"),
+    'es': (r'en\s+<country>\s*,\s*las ventas de\s+<product>\s+aumentaron\s+(?:un\s+|en\s+)?<number>\s+en\s+<year>',
+           r'en\s+<country>\s*,\s*las ventas de\s+<product>\s+crecieron\s+(?:un\s+|en\s+)?<number>\s+en\s+<year>',
+           r'en\s+<country>\s*,\s*las ventas de\s+<product>\s+subieron\s+(?:un\s+|en\s+)?<number>\s+en\s+<year>'),
+    'it': (r'in\s+<country>\s*,\s*le vendite di\s+<product>\s+sono aumentate del\s+<number>\s+nel\s+<year>',
+           r'in\s+<country>\s*,\s*le vendite di\s+<product>\s+sono cresciute del\s+<number>\s+nel\s+<year>'),
+    'nl': (r'in\s+<country>\s*,\s*de verkoop van\s+<product>\s+steeg met\s+<number>\s+in\s+<year>',
+           r'in\s+<country>\s*,\s*de verkoop van\s+<product>\s+nam toe met\s+<number>\s+in\s+<year>'),
+    'pt': (r'em\s+<country>\s*,\s*as vendas de\s+<product>\s+aumentaram\s+(?:em\s+)?<number>\s+em\s+<year>',
+           r'em\s+<country>\s*,\s*as vendas de\s+<product>\s+cresceram\s+(?:em\s+)?<number>\s+em\s+<year>'),
 }
 _VOLUME_TEMPLATES = {
     'de': r'in\s+<country>\s+wurden\s+(?:im jahr\s+)?<year>\s+<units>\s+<product>\s+verkauft',
@@ -159,17 +206,45 @@ _PRODUCT = r"(?P<product>[^\W_]+(?:[ '-][^\W_]+){0,6})"
 
 def _compile_slots(template, *, country=_COUNTRY):
     return re.compile(template.replace('<country>', country).replace('<product>', _PRODUCT)
-                      .replace('<year>', _YEAR).replace('<number>', _NUMBER).replace('<units>', _UNITS))
+                      .replace('<year>', _YEAR).replace('<number>', _NUMBER).replace('<rate>', _RATE)
+                      .replace('<units>', _UNITS))
+
+
+def _templates(items):
+    for language, templates in items:
+        for template in (templates if isinstance(templates, (tuple, list)) else (templates,)):
+            yield language, template
 
 
 _GRAMMARS = tuple((lang, metric, _compile_slots(template))
-    for metric, templates in (('sales_growth', _GRAMMAR_TEMPLATES.items()),
-                              ('sales', (*_VOLUME_TEMPLATES.items(), ('de', _VOLUME_GERMAN_YEAR_FIRST))))
+    for metric, templates in (('sales_growth', _templates(_GRAMMAR_TEMPLATES.items())),
+                              ('sales', _templates((*_VOLUME_TEMPLATES.items(), ('de', _VOLUME_GERMAN_YEAR_FIRST)))))
     for lang, template in templates)
 
 # Language-specific locative and date markers identify scope independently of
 # its position. The assertion must still describe the sale of one named good.
 _LOCAL_SYNTAX = {
+    'de': (r'verkäufe|absatz|verkauft', r'in\s+<country>', r'(?:im\s+jahr\s+)?<year>(?!\s*[%\d])',
+           (r'die\s+verkäufe\s+von\s+<product>\s+stiegen\s+um\s+<rate>',
+            r'der\s+absatz\s+von\s+<product>\s+stieg\s+um\s+<rate>',
+            r'die\s+verkäufe\s+von\s+<product>\s+sind\s+um\s+<rate>\s+gestiegen'),
+           r'(?:es\s+)?wurden\s+<units>\s+<product>\s+verkauft'),
+    'fr': (r'ventes|vendu\w*', r'(?:en|dans\s+le\s+marché\s+de)\s+<country>', r'en\s+<year>',
+           r"les\s+ventes\s+(?:de\s+|d['’])<product>\s+ont\s+(?:augmenté|progressé|crû)\s+de\s+<rate>",
+           r'<units>\s+(?:de\s+)?<product>\s+ont\s+été\s+vendu[es]{0,2}'),
+    'es': (r'ventas|vendieron', r'en\s+<country>', r'(?:en|durante)\s+<year>',
+           r'las\s+ventas\s+de\s+<product>\s+(?:aumentaron|crecieron|subieron)\s+(?:(?:en|un)\s+)?<rate>',
+           r'se\s+vendieron\s+<units>\s+(?:de\s+)?<product>'),
+    'it': (r'vendite|vendut[ie]', r'in\s+<country>', r'nel\s+<year>',
+           r'le\s+vendite\s+di\s+<product>\s+sono\s+(?:aumentate|cresciute)\s+del\s+<rate>',
+           r'sono\s+stat[ie]\s+vendut[ie]\s+<units>\s+(?:di\s+)?<product>'),
+    'nl': (r'verkoop|verkocht', r'in\s+<country>', r'in\s+<year>',
+           (r'de\s+verkoop\s+van\s+<product>\s+steeg\s+met\s+<rate>',
+            r'de\s+verkoop\s+van\s+<product>\s+nam\s+met\s+<rate>\s+toe'),
+           r'(?:er\s+)?werden\s+<units>\s+<product>\s+verkocht'),
+    'pt': (r'vendas|vendid[oa]s', r'em\s+<country>', r'em\s+<year>',
+           r'as\s+vendas\s+de\s+<product>\s+(?:aumentaram|cresceram)\s+(?:em\s+)?<rate>',
+           r'foram\s+vendid[oa]s\s+<units>\s+(?:de\s+)?<product>'),
     'be': (r'продажы|прададзена', r'[уў]\s+<country>', r'[уў]\s+<year>\s+годзе',
            r'продажы\s+<product>\s+выраслі\s+на\s+<number>',
            r'(?:было\s+)?прададзена\s+<units>\s+<product>'),
@@ -196,8 +271,9 @@ _LOCAL_SYNTAX = {
 }
 _LOCAL_ASSERTIONS = tuple((language, re.compile(r'\b(?:' + hint + r')\b'),
     _compile_slots(r'(?<!\w)' + market + r'(?![\w-])', country=_COUNTRY_ALIASES),
-    _compile_slots(r'(?<!\w)' + period + r'(?![\w-])'),
-    (('sales_growth', _compile_slots(growth)), ('sales', _compile_slots(volume))))
+    _compile_slots(r'(?<!\w)' + period + r'(?![\w-]|\s*(?:[-–—/]\s*\d|(?:bis|to|a|et|y|e)\s+20\d{2}))'),
+    tuple((metric, _compile_slots(grammar)) for metric, grammar in
+          _templates((('sales_growth', growth), ('sales', volume)))))
     for language, (hint, market, period, growth, volume) in _LOCAL_SYNTAX.items())
 
 _ENGLISH_COUNTRY = _compile_slots(r'(?<!\w)(?:in|across)\s+<country>(?![\w-])', country=_COUNTRY_ALIASES)
@@ -210,15 +286,18 @@ _ENGLISH_PERIOD_END = r'(?!\w|[-–—/]\s*\d|\s+(?:to|and|or)\s+20\d{2})'
 ENGLISH_SECTION_PERIOD = re.compile(r'\b' + _ENGLISH_SECTION + _YEAR + _ENGLISH_PERIOD_END, re.I)
 _ENGLISH_PERIOD = re.compile(r'\b(?:in|during|for)\s+(?:' + _ENGLISH_SECTION + r')?'
                              + _YEAR + _ENGLISH_PERIOD_END)
-_CHANGE_VERB = r'(?:(?:have|has)\s+(?:risen|grown)|rose|grew|(?:(?:have|has)\s+)?(?:increased|climbed|expanded|jumped))'
-_LEVEL_VERB = r'(?:(?:have|has)\s+)?(?:reached|totall?ed|amounted\s+to)'
+_CHANGE_VERB = (r'(?:(?:have|has|had)(?:\s+[a-z]+ly){0,2}\s+(?:risen|grown|increased|climbed|expanded|jumped|surged|soared|advanced)|'
+                r'did\s+(?:rise|grow|increase|climb|expand|jump|surge|soar|advance)|'
+                r'rose|grew|increased|climbed|expanded|jumped|surged|soared|advanced|'
+                r'(?:were|was|went)\s+up)')
+_LEVEL_VERB = r'(?:(?:have|has)(?:\s+[a-z]+ly){0,2}\s+)?(?:reached|totall?ed|amounted\s+to|stood\s+at|came\s+to|were|was)'
 _ENGLISH_AMOUNT = _UNITS.replace(r'дана|', r'units?|pieces?|дана|')
 _ENGLISH_PERCENT = _NUMBER.replace(r'\s*%', r'\s*(?:%|percent|per\s+cent)')
 _GROWTH_COUNTS = (
     ('sales_growth', _CHANGE_VERB + r'\s+(?:by\s+)?' + _ENGLISH_PERCENT),
     ('sales', _LEVEL_VERB + r'\s+' + _ENGLISH_AMOUNT.removesuffix('?')),
 )
-_ENGLISH_ASSERTIONS = tuple((metric, re.compile(subject + r'\s+' + predicate))
+_ENGLISH_ASSERTIONS = tuple((metric, re.compile(subject + r'\s+(?:[a-z]+ly\s+){0,3}' + predicate))
     for metric, predicate in _GROWTH_COUNTS
     for subject in (r'(?:(?:the\s+)?sales\s+of\s+)' + _PRODUCT, _PRODUCT + r'\s+sales')) + (
     ('sales', re.compile(_ENGLISH_AMOUNT + r'\s+(?:of\s+)?' + _PRODUCT + r'\s+(?:were|was)\s+sold')),)
@@ -227,7 +306,8 @@ _SALES_HEADING = re.compile(r'(?:reported\s+)?sales(?:\s+results)?\s+((?:in|acro
 _ENGLISH_DISQUALIFIERS = re.compile(
     r"\b(?:if|forecast\w*|project(?:ed|ion)\w*|would|could|will|might|expect\w*|plan\w*|"
     r"never|not|no|exports?|exported|shipments?|manufactured|produced|"
-    r"compared|versus|vs|throughout)\b|\bmay\b(?!\s+20\d{2}\b)")
+    r"compared|versus|vs|throughout|decreas\w*|declin\w*|fell|dropped|reduc\w*|shrank|shrunk|lowered)\b|"
+    r"\bmay\b(?!\s+20\d{2}\b)", re.I)
 _YEAR_PREFIX = re.compile(r'^\s*(?P<year>20\d{2})\s*[,–—:]\s*')
 _TABLE_FIELDS = {
     'country': re.compile(r'(?:country of sale|market|рынок|страна сбыта)'),
@@ -307,6 +387,192 @@ def _assertion_without_scope(sentence, country, period):
     return ' '.join(filter(None, fragments))
 
 
+# Intensity adverbs qualify how strongly a reported change happened. They do
+# not change the direction, metric, product, market or measured value, so they
+# must not turn a valid observation into a non-match. Approximators immediately
+# before a number are treated the same way: the publisher still reported that
+# figure, and forecasts remain excluded by a separate rule.
+_INTENSITY = re.compile(
+    r"(?<![\w-])(?:significantly|substantially|considerably|markedly|sharply|strongly|"
+    r"notably|dramatically|greatly|steeply|slightly|modestly|marginally|somewhat|appreciably|"
+    r"deutlich|stark|erheblich|merklich|kräftig|leicht|"
+    r"nettement|fortement|consid[ée]rablement|significativement|l[ée]g[èe]rement|"
+    r"considerablemente|significativamente|notablemente|ligeramente|"
+    r"notevolmente|leggermente|aanzienlijk|sterk|aanmerkelijk|lichtelijk|"
+    r"significativamente|consideravelmente|ligeiramente)(?![\w-])", re.I)
+_BY_APPROX = re.compile(
+    r'\b(by)\s+(?:nearly|almost|about|around|roughly|approximately|some)\s+(?=\d)', re.I)
+_NUMBER_APPROX = re.compile(
+    r'\b(?:nearly|almost|about|around|roughly|approximately)\s+(?=\d)', re.I)
+
+# Evidence is a different question from grammar: a clause can describe a
+# completed sale and still be unconfirmed, alleged or reported as false.  These
+# markers are read from the original clause, never from the tolerant text, so
+# they cannot be removed together with the intensity fillers below.
+_UNCONFIRMED = re.compile(
+    r'(?<![\w-])(?:probably|possibly|perhaps|maybe|presumably|allegedly|purportedly|'
+    r'supposedly|ostensibly|reputedly|rumou?red|seemingly|apparently|'
+    r'falsely|wrongly|incorrectly|mistakenly|unconfirmed|unverified|'
+    r'denied|denies|deny|'
+    r'вероятно|возможно|пожалуй|якобы|предположительно|будто|'
+    r'по\s+слухам|неподтверждён\w*|неподтвержден\w*|опроверг\w*|опроверга\w*|'
+    r'ложно|ошибочно|'
+    r'angeblich|wahrscheinlich|vermutlich|möglicherweise|moeglicherweise|offenbar|'
+    r'soi-disant|prétendument|pretendument|probablement|apparemment|'
+    r'supuestamente|presuntamente|probablemente|aparentemente|'
+    r'probabilmente|presumibilmente|'
+    r'zogenaamd|vermoedelijk|waarschijnlijk|blijkbaar|'
+    r'supostamente|alegadamente|provavelmente|aparentemente|'
+    r'бәлкім|магадгүй|мүмкін|ehtimol|balki|հավանաբար|թերևս|балким|'
+    r'probabil|posibil|se\s+spune|эҳтимол|шояд|ähtimal|mümkin|mumkin)(?![\w-])', re.I)
+_REPORTING = re.compile(r'(?<![\w-])(?:reportedly|selon\s+les\s+informations\s+disponibles|'
+                        r'según\s+se\s+informa|wie\s+berichtet\s+wird|'
+                        r'как\s+сообщается|по\s+сообщениям)(?![\w-])', re.I)
+_OFFICIAL_SOURCE = re.compile(
+    r'\b(?:statistic(?:al|s)\s+(?:office|agency|bureau|institute|service)|bureau\s+of\s+statistics|'
+    r'(?:ministry|department)\s+of\s+(?:[\w’-]+\s+){0,3}(?:trade|commerce|industry|economy|finance|agriculture)|'
+    r'central\s+bank|customs\s+(?:service|authority)|eurostat|destatis|rosstat|insee|'
+    r'official\s+(?:(?:sales|retail|trade|government)\s+)?(?:figures|data|statistics|records|report)|'
+    r'росстат\w*|белстат\w*|минпромторг\w*|таможенн\w*\s+служб\w*|'
+    r'министерств\w*\s+(?:экономик\w*|торговл\w*|промышленност\w*)|'
+    r'бюро\s+национальн\w*\s+статистик\w*|официальн\w*\s+(?:статистик\w*|данным\s+ведомства)|'
+    r'statistisch\w*\s+bundesamt\w*|statistikamt\w*|'
+    r'institut\s+national\s+de\s+la\s+statistique|'
+    r'instituto\s+nacional\s+de\s+estad[íi]stica|'
+    r'istituto\s+nazionale\s+di\s+statistica|'
+    r'centraal\s+bureau\s+voor\s+de\s+statistiek|'
+    r'instituto\s+nacional\s+de\s+estat[íi]stica)\b', re.I)
+_ATTRIBUTION_INTRO = (
+    r'according\s+to|as\s+(?:reported|published|recorded|confirmed)\s+by|'
+    r'по\s+(?:данным|сведениям|отч[её]ту)|как\s+сообщил[оаи]?|'
+    r"laut|nach\s+angaben|d['’]apr[èe]s|selon|seg[úu]n|"
+    r'secondo|volgens|de\s+acordo\s+com|segundo|согласно')
+_ATTRIBUTION_PREFIX = re.compile(
+    r'^(?:(?:' + _ATTRIBUTION_INTRO + r')\s+)(?P<source>[^,;:()]{3,110})\s*[,;:]\s*(?P<body>.+)$', re.I)
+_ATTRIBUTION_SUFFIX = re.compile(
+    r'^(?P<body>.+?)(?:[,;]\s*|\s*\(\s*|\s+)(?:' + _ATTRIBUTION_INTRO
+    + r')\s+(?P<source>[^,;:()]{3,110})\s*\)?$', re.I)
+_ATTRIBUTION_INSERT = re.compile(
+    r'^(?P<before>.+?),\s*(?:' + _ATTRIBUTION_INTRO + r')\s+(?P<source>[^,;:()]{3,110}),\s*(?P<body>.+)$', re.I)
+_ATTRIBUTION_ASSERTION = re.compile(
+    r'^(?P<source>[^,;:()]{3,110}?)\s+(?:'
+    r'(?:reported|confirmed|recorded|said|disclosed|announced|shows?|found)\s+that|'
+    r'(?:сообщил[оаи]?|подтвердил[оаи]?)\s*,\s*что|'
+    r'(?:a\s+confirm[ée]|a\s+annonc[ée])\s+que|'
+    r'(?:confirm[óo]|inform[óo])\s+que)\s+(?P<body>.+)$', re.I)
+_SPECULATIVE_SOURCE = re.compile(
+    r'\b(?:forecasts?|projections?|projected|predictions?|expected|unofficial|never|not|failed\s+to|'
+    r'прогноз\w*|ожида\w*|неофициальн\w*|prognose\w*|pr[ée]visions?|previsi[óo]n\w*)\b', re.I)
+_OFFICIAL_DATA_HOSTS = frozenset({
+    'rosstat.gov.ru', 'belstat.gov.by', 'stat.gov.kz', 'armstat.am', 'stat.gov.az',
+    'stat.gov.kg', 'statistica.gov.md', 'stat.uz', 'siat.stat.uz', 'destatis.de', 'insee.fr',
+})
+_INLINE_CITATION = re.compile(r'\[(https://[^\s\[\]<>]{1,220})\]', re.I)
+
+
+def official_citation_url(value):
+    """Keep direct links to recognized statistics publishers and specific pages."""
+    if not isinstance(value, str) or not re.fullmatch(r'https://[^\s\[\]<>\\]{1,220}', value, re.I):
+        return ''
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return ''
+    host = parts.netloc.lower().removeprefix('www.')
+    path = unquote(parts.path)
+    eurostat = host == 'ec.europa.eu' and path.startswith('/eurostat/')
+    if ((host in _OFFICIAL_DATA_HOSTS or eurostat) and path.strip('/')
+            and not _SPECULATIVE_SOURCE.search(re.sub(r'[_/-]+', ' ', path))):
+        return value
+    return ''
+
+
+def _citation_text(text):
+    cited = False
+
+    def remove(match):
+        nonlocal cited
+        if official_citation_url(match[1]):
+            cited = True
+            return ''
+        return match[0]
+
+    return _INLINE_CITATION.sub(remove, text), cited
+# Emphasis confirms an assertion instead of weakening it.  It is stripped from
+# the tolerant text, not treated as a hedge.
+_EMPHATIC = re.compile(
+    r'(?<![\w-])(?:really|actually|indeed|truly|certainly|definitely|undoubtedly|'
+    r'точно|действительно|реально|фактически|несомненно|безусловно|'
+    r'tatsächlich|wirklich|effectivement|réellement|realmente|efectivamente|'
+    r'effettivamente|daadwerkelijk|werkelijk|de\s+fato)(?![\w-])', re.I)
+# Approximators keep the published figure but qualify it.  The flag travels
+# with the claim so the demand index can weigh it separately.
+_APPROXIMATE = re.compile(
+    r'(?<![\w-])(?:nearly|almost|about|around|roughly|approximately|circa|some|'
+    r'почти|около|примерно|приблизительно|порядка|'
+    r'etwa|rund|ungefähr|ungefaehr|circa|'
+    r'environ|près\s+de|pres\s+de|quasiment|'
+    r'aproximadamente|cerca\s+de|alrededor\s+de|'
+    r'quasi|allincirca|ongeveer|ruim)(?![\w-])', re.I)
+
+
+def _attributed_assertion(text):
+    """Isolate a claim explicitly attributed to an official source."""
+    text, cited = _citation_text(text)
+    for pattern in (_ATTRIBUTION_PREFIX, _ATTRIBUTION_SUFFIX, _ATTRIBUTION_INSERT, _ATTRIBUTION_ASSERTION):
+        attribution = pattern.fullmatch(text.strip().rstrip('.!։'))
+        if (attribution and (cited or _OFFICIAL_SOURCE.search(attribution['source']))
+                and not _SPECULATIVE_SOURCE.search(attribution['source'])):
+            before = attribution.groupdict().get('before')
+            return f"{before}, {attribution['body']}" if before else attribution['body']
+    return text if cited else ''
+
+
+def claim_evidence(text):
+    """Distinguish speculation from a report citing official data."""
+    prose, _ = _citation_text(text)
+    unconfirmed = _UNCONFIRMED.search(prose) or (
+        _REPORTING.search(prose) and not _attributed_assertion(text))
+    return 'unconfirmed' if unconfirmed else 'confirmed'
+
+
+_APPROXIMATION_PREFIX = re.compile(
+    _APPROXIMATE.pattern + r'(?:\s+(?P<link>by|of|на|в|de|en|di|um|met))?\s*(?:[$€£₽]\s*)?$', re.I)
+
+
+def unqualified_amount_prefix(text, position):
+    """Keep the grammatical link to the number when ignoring an approximator."""
+    return _APPROXIMATION_PREFIX.sub(lambda match: ' ' + (match['link'] or ''), text[:position])
+
+
+def approximate_claim(text, amount, *, position=None):
+    """True when the published figure is explicitly marked as approximate."""
+    if not amount:
+        return False
+    if position is not None:
+        return bool(_APPROXIMATION_PREFIX.search(text[:position]))
+    pattern = r'(?<!\d)' + re.escape(amount.strip()) + r'(?!\d|[.,]\d)'
+    return any(_APPROXIMATION_PREFIX.search(text[:match.start()]) for match in re.finditer(pattern, text))
+
+
+_APPROXIMATE_BEFORE_NUMBER = re.compile(
+    _APPROXIMATE.pattern + r'(?=\s*(?:by|of|на|de|en|di|um|met)?\s*\d)', re.I)
+
+
+def _tolerant_assertion(text):
+    """Drop intensity/approximation/hedge fillers while preserving all slots."""
+    value = _UNCONFIRMED.sub(' ', text)
+    value = _REPORTING.sub(' ', value)
+    value = _EMPHATIC.sub(' ', value)
+    value = _INTENSITY.sub(' ', value)
+    value = _APPROXIMATE_BEFORE_NUMBER.sub(' ', value)
+    value = _BY_APPROX.sub(r'\1 ', value)
+    value = _NUMBER_APPROX.sub('', value)
+    value = re.sub(r'\s+([,;.!?])', r'\1', value)
+    value = re.sub(r',\s*(?=by\b)', ' ', value)
+    return ' '.join(value.split())
+
+
 def _local_slots(sentence, rejected):
     reason = ''
     for language, hint, market_marker, period_marker, grammars in _LOCAL_ASSERTIONS:
@@ -318,7 +584,7 @@ def _local_slots(sentence, rejected):
             reason = reason or ('localized_geography_unproven' if len(markets) != 1 else 'localized_period_unproven')
             continue
         country, period = markets[0], periods[0]
-        assertion = _assertion_without_scope(sentence, country, period)
+        assertion = _tolerant_assertion(_assertion_without_scope(sentence, country, period))
         for metric, grammar in grammars:
             if match := grammar.fullmatch(assertion):
                 return language, metric, {**match.groupdict(), 'country': country['country'], 'period': period['year']}
@@ -360,7 +626,7 @@ def _english_slots(sentence, rejected):
         rejected['localized_geography_unproven' if len(countries) != 1 else 'localized_period_unproven'] += 1
         return
     country, period = countries[0], periods[0]
-    assertion = _assertion_without_scope(sentence, country, period)
+    assertion = _tolerant_assertion(_assertion_without_scope(sentence, country, period))
     for metric, grammar in _ENGLISH_ASSERTIONS:
         if match := grammar.fullmatch(assertion):
             return 'en', metric, {**match.groupdict(), 'country': country['country'],
@@ -408,15 +674,19 @@ def _claims(text):
                              text, flags=re.I):
         prior, heading = heading, None
         excerpt = sentence.strip()
-        if not excerpt or excerpt.endswith('?') or len(excerpt) > 400:
+        prose, _ = _citation_text(excerpt)
+        if not prose.strip() or prose.rstrip().endswith('?') or len(prose) > 400:
             continue
         candidate = _key(excerpt.rstrip('.!։'))
         if match := _SALES_HEADING.fullmatch(candidate):
             heading = (match[1], excerpt)
             continue
+        candidate = _attributed_assertion(candidate) or candidate
         slots = _table_slots(candidate) or next((
-            (language, metric, match.groupdict()) for language, metric, grammar in _GRAMMARS
-            if (match := grammar.fullmatch(candidate))), None) or _local_slots(candidate, rejected)
+            (language, metric, match.groupdict())
+            for text in (candidate, _tolerant_assertion(candidate))
+            for language, metric, grammar in _GRAMMARS
+            if (match := grammar.fullmatch(text))), None) or _local_slots(candidate, rejected)
         if slots is None:
             if prior and not (_ENGLISH_COUNTRY.search(candidate) or _ENGLISH_PERIOD.search(candidate)
                               or _YEAR_PREFIX.match(candidate)):
@@ -426,15 +696,29 @@ def _claims(text):
                 slots = _english_slots(candidate, rejected)
         if slots is None:
             continue
+        if claim_evidence(excerpt) != 'confirmed':
+            rejected['localized_unconfirmed_claim'] += 1
+            continue
         language, metric, groups = slots
         name = groups['product']
-        product = _PRODUCTS_BY_LANGUAGE.get(language, {}).get(name) or market_product_kind(name)
+        product = localized_product_kind(name, language)
+        # A greedy product group can absorb an auxiliary or an -ly adverb
+        # ("smartphones have unexpectedly grown"). Peel only grammatical
+        # trailing tokens and keep the longest name that maps to a known good.
+        while not product and len(name.split()) > 1:
+            words = name.split()
+            if words[-1] not in ('have', 'has') and not words[-1].endswith('ly'):
+                break
+            name = ' '.join(words[:-1])
+            product = localized_product_kind(name, language)
+        product = product or market_product_kind(name)
         if not product:
             rejected['localized_product_unproven'] += 1
         elif measurement := _measurement(groups, language, metric, candidate):
             value, unit = measurement
             output.append((product, _key(groups['country']), groups.get('period') or groups['year'],
-                           value, metric, unit, excerpt))
+                           value, metric, unit, excerpt,
+                           approximate_claim(candidate, groups.get('amount', ''))))
         else:
             rejected['localized_value_invalid'] += 1
     return tuple(output), tuple(rejected.items())
@@ -454,11 +738,11 @@ def localized_claims(text, country_names, published_at='', *, reject=None):
         for alias in (country, *aliases):
             if alias:
                 names.setdefault(_key(alias), set()).add(country)
-    for product, alias, year, value, metric, unit, excerpt in claims:
+    for product, alias, year, value, metric, unit, excerpt, approximate in claims:
         matches = names.get(alias, set())
         if len(matches) == 1:
             yield product, dict(metric=metric, value=value, unit=unit, period=year,
                                 country=next(iter(matches)), published_at=published_at,
-                                excerpt=excerpt, measured=True)
+                                excerpt=excerpt, measured=True, approximate=approximate)
         elif reject is not None:
             reject('localized_geography_unproven')

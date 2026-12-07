@@ -183,6 +183,21 @@ def test_long_limit_publishes_verified_results_and_retains_source_tasks(market_c
     assert len(limited.calls) > 1 and feed.calls == 1
 
 
+def test_full_visible_ranking_is_available_during_short_source_cooldown(market_case, monkeypatch):
+    store, research = market_case
+    texts = {}
+    goods = ['смартфон', 'ноутбук', 'принтер', 'телевизор', 'холодильник',
+             'велосипед', 'пылесос', 'планшет', 'кофе', 'чай']
+    feed = Feed(goods_results(goods, texts))
+    limited = Answering([RateLimitError('HTTP 429', retry_after=120)])
+    monkeypatch.setattr(research, '_providers', lambda: {'rss': feed, 'gdelt': limited})
+    monkeypatch.setattr(research, '_page', saved_page_loader(store, texts))
+    result = research.research_market(['Россия'])
+    assert result['status'] == 'complete_partial' and result['reason'] == 'source_cooldown'
+    assert result['count'] == 10 and result['pending'] == 0 and result['deferred'] > 0
+    assert len(limited.calls) == 1
+
+
 def test_four_goods_do_not_stop_remaining_categories(market_case, monkeypatch):
     store, research = market_case
     texts = {}

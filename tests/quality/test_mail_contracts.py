@@ -30,11 +30,11 @@ def envelope(isolated_store, fake_secrets):
     oid = s.execute('INSERT INTO offers(product_id,company_id,subject,body,approved,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
                     (pid, cid, 'Сотрудничество', 'Письмо QA', 1, now(), now()))
     s.execute('INSERT INTO mail_accounts(id,email,provider,imap_host,smtp_host,connected) VALUES(1,?,?,?,?,1)',
-              ('sender@business.ru', 'manual', 'imap.business.ru', 'smtp.business.ru'))
+              ('sender@gmail.com', 'gmail', 'imap.gmail.com', 'smtp.gmail.com'))
+    fake_secrets.set('mail_password', 'abcdefghijklmnop')
     mail = MailService(s, fake_secrets)
     fake = FakeSMTP()
     mail._smtp = lambda *args: fake
-    mail._append_sent = lambda *args: None
     return s, mail, fake, pid, cid, oid
 
 

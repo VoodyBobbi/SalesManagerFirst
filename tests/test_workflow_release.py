@@ -34,7 +34,7 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, qtbot, mo
     monkeypatch.setattr(socket, 'getaddrinfo', network_forbidden)
     store = Store(tmp_path / 'workflow.sqlite3')
     secrets = SimpleNamespace(get=lambda key, default='': {
-        'gigachat_key': 'synthetic-credential', 'mail_password': 'synthetic-app-password'}.get(key, default))
+        'gigachat_key': 'synthetic-credential', 'mail_password': 'abcdefghijklmnop'}.get(key, default))
     research = ResearchService(store, secrets)
     store.set_setting('search.page_limit', 1)
     stamp = datetime.now(timezone.utc).isoformat()
@@ -124,7 +124,7 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, qtbot, mo
         assert offer['body'].endswith('С уважением, Аргон')
         assert json.loads(offer['source_ids'])
         store.execute('INSERT INTO mail_accounts(id,email,provider,imap_host,smtp_host,connected) VALUES(1,?,?,?,?,1)',
-                      ('owner@sender.ru', 'manual', 'imap.sender.ru', 'smtp.sender.ru'))
+                      ('owner@gmail.com', 'gmail', 'imap.gmail.com', 'smtp.gmail.com'))
         store.execute('INSERT INTO permissions(company_id,email,basis,evidence,created_at) VALUES(?,?,?,?,?)',
                       (cid, 'old@buyer.ru', 'Согласие', 'Согласие прежнего адресата', now()))
         # These writes represent the user's original recipient selection and confirmation.
@@ -133,7 +133,6 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, qtbot, mo
         smtp.send_message.return_value = {}
         mail = MailService(store, secrets)
         monkeypatch.setattr(mail, '_smtp', Mock(return_value=smtp))
-        monkeypatch.setattr(mail, '_append_sent', Mock())
 
         pages[url] = '<title>Учебные решения</title><p>' + quote + '</p><p>new@buyer.ru</p>'
         research._force_refresh = True
@@ -152,7 +151,7 @@ def test_market_to_confirmed_send_with_changed_company_email(tmp_path, qtbot, mo
         store.execute('UPDATE offers SET approved=1 WHERE id=?', (offer['id'],))
         with pytest.raises(ValueError, match='основание'):
             mail.send_offer(offer['id'], recipient='new@buyer.ru')
-        expected = dict(subject=offer['subject'], body=offer['body'], recipient='new@buyer.ru', sender='owner@sender.ru')
+        expected = dict(subject=offer['subject'], body=offer['body'], recipient='new@buyer.ru', sender='owner@gmail.com')
         window = QWidget()
         qtbot.addWidget(window)
         window.store, window.product_id = store, pid

@@ -174,6 +174,9 @@ def test_exchange_stores_reconciled_domestic_turnover_over_complete_sessions(tmp
         countries = [source.country]
         provider = service._providers()['rss']
         monkeypatch.setattr(provider, 'market_expansion_inputs', lambda _countries: [])
+        # This test verifies exchange reconciliation. Additional demand
+        # confirmation is covered separately and must not fetch live RSS.
+        monkeypatch.setattr(provider, 'search', lambda *args, **kwargs: [])
         task = service._market_feed_task(source.url, 'retail_table', source.country, countries)
         result = service._run('market', None, countries, [task], {'rss': provider}, lambda _message: None, None)
         assert result['count'] == 2

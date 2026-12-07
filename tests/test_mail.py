@@ -1,5 +1,6 @@
 import email
 import imaplib
+import json
 import smtplib
 import socket
 import socketserver
@@ -23,7 +24,7 @@ from sales_manager.storage import Store, now
 
 class Secrets:
     def get(self, key, default=''):
-        return 'test-password' if key == 'mail_password' else default
+        return 'abcdefghijklmnop' if key == 'mail_password' else default
     def delete(self, key):
         pass
 
@@ -52,11 +53,10 @@ def mail_case(tmp_path):
     offer = store.execute('INSERT INTO offers(product_id,company_id,subject,body,approved,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
                           (pid, cid, 'Предложение', 'Точный текст письма', 1, now(), now()))
     store.execute('INSERT INTO mail_accounts(id,email,provider,imap_host,smtp_host,connected) VALUES(1,?,?,?,?,1)',
-                  ('owner@sender.test', 'manual', 'imap.sender.test', 'smtp.sender.test'))
+                  ('owner@gmail.com', 'gmail', 'imap.gmail.com', 'smtp.gmail.com'))
     mail = MailService(store, Secrets())
     smtp = SMTP()
     mail._smtp = lambda a, p: smtp
-    mail._append_sent = lambda *args: None
     return store, mail, smtp, offer, pid, cid
 
 
@@ -68,7 +68,7 @@ def test_send_is_idempotent_and_snapshot_exact(mail_case):
     snapshot = store.one('SELECT * FROM mail_messages')
     assert snapshot['product_id'] == pid and snapshot['company_id'] == cid
     assert snapshot['body'] == 'Точный текст письма'
-    assert snapshot['sender'] == 'owner@sender.test'
+    assert snapshot['sender'] == 'owner@gmail.com'
     assert store.one('SELECT status FROM outbound_attempts')['status'] == 'sent'
 
 
@@ -218,7 +218,7 @@ def test_selected_recipient_not_first_inserted_and_has_own_permission(mail_case)
 
 def test_confirmed_snapshot_changed_before_worker_never_connects(mail_case):
     store, mail, smtp, offer, _, _ = mail_case
-    expected = dict(subject='Предложение', body='Точный текст письма', recipient='buyer@client.ru', sender='owner@sender.test')
+    expected = dict(subject='Предложение', body='Точный текст письма', recipient='buyer@client.ru', sender='owner@gmail.com')
     store.execute("UPDATE offers SET body='Другая версия'")
     with pytest.raises(ValueError, match='Текст письма изменился'):
         mail.send_offer(offer, expected=expected)
@@ -328,7 +328,7 @@ def make_reply(original, peer='buyer@client.ru', reference=True, auto=False):
     message = EmailMessage()
     message['Message-ID'] = '<reply@client.ru>'
     message['From'] = peer
-    message['To'] = 'owner@sender.test'
+    message['To'] = 'owner@gmail.com'
     message['Subject'] = 'Re: Предложение'
     message['Date'] = 'Thu, 12 Nov 2026 10:00:00 +0500'
     if reference:
@@ -384,7 +384,7 @@ def test_external_reply_requires_same_mailbox_and_manual_confirmation(mail_case)
     assert not mail.pending_reply_reviews()
     with pytest.raises(ValueError, match='другому ящику'):
         mail.resolve_reply_review(review['message_id'], confirmed=True)
-    store.execute("UPDATE mail_accounts SET imap_host='imap.sender.test'")
+    store.execute("UPDATE mail_accounts SET imap_host='imap.gmail.com'")
     assert mail.resolve_reply_review(review['message_id'], confirmed=True)
     assert not mail.pending_reply_reviews()
     assert store.query("SELECT product_id,company_id,sender,is_reply FROM mail_messages WHERE direction='incoming'") == [
@@ -439,20 +439,16 @@ def test_reply_folder_uses_its_imap_wire_form_and_others_can_fail(mail_case, fol
         return ('OK', [b'1']) if value == encoded else ('NO', [])
 
     mailbox.select = select
-    mail.set_reply_folders([folder])
+    store.execute('UPDATE mail_accounts SET reply_folders=?', (json.dumps([folder]),))
     mail._imap = lambda *_: mailbox
     assert 'Новых ответов: 1' in mail.sync()
     assert selected == ['INBOX', encoded]
     assert store.one('SELECT last_uid,uidvalidity FROM mail_folder_cursors') == {'last_uid': 20, 'uidvalidity': '123'}
 
 
-@pytest.mark.parametrize('provider, alias', [
-    ('manual', 'owner@sender.test'), ('gmail', 'owner+unsubscribe@sender.test'),
-    ('yandex', 'owner+unsubscribe@sender.test'),
-])
-def test_mailto_unsubscribe_and_footer_are_delivered_and_processed(mail_case, provider, alias):
+def test_mailto_unsubscribe_and_footer_are_delivered_and_processed(mail_case):
     store, mail, smtp, offer, _, _ = mail_case
-    store.execute('UPDATE mail_accounts SET provider=?', (provider,))
+    alias = 'owner+unsubscribe@gmail.com'
     mail.send_offer(offer)
     outgoing = email.message_from_bytes(smtp.messages[0][0].as_bytes(), policy=policy.default)
     raw_header = next(value for name, value in outgoing.raw_items() if name == 'List-Unsubscribe')
@@ -485,7 +481,7 @@ def test_direct_unsubscribe_alias_ignores_out_of_office(mail_case, auto):
     mail.send_offer(offer)
     original = store.one('SELECT message_id FROM mail_messages')['message_id']
     request = make_reply(original, reference=False, auto=auto)
-    request.replace_header('To', 'owner+unsubscribe@sender.test')
+    request.replace_header('To', 'owner+unsubscribe@gmail.com')
     mail._imap = lambda *args: Inbox(request.as_bytes())
     mail.sync()
     assert bool(store.one('SELECT email FROM opt_out')) is not auto
@@ -579,7 +575,7 @@ def test_sync_finds_archived_and_filtered_replies_with_separate_cursors(mail_cas
                 return 'OK', [b'']
             return super().uid(operation, *args)
 
-    mail.set_reply_folders(['"Sales"', '"Spam"'])
+    store.execute('UPDATE mail_accounts SET reply_folders=?', (json.dumps(['"Sales"', '"Spam"']),))
     store.execute("UPDATE mail_accounts SET last_uid=600,uidvalidity='123'")
     mail._imap = lambda *args: Folders(reply.as_bytes())
     mail.reconcile = lambda: ''
@@ -816,11 +812,10 @@ def test_reconcile_checks_selected_folder_then_archive(mail_case):
     server.select.side_effect = select
     server.uid.side_effect = uid
     mail._imap = lambda *args: server
-    assert mail.list_folders() == [
-        ('Автоматически', ''), ('Copy of my mail', '"Copy of my mail"'),
-        ('[Gmail]/All Mail', '"[Gmail]/All Mail"'),
+    assert [(wire, label) for wire, label, _, _ in mail._folders(server)] == [
+        ('"Copy of my mail"', 'Copy of my mail'), ('"[Gmail]/All Mail"', '[Gmail]/All Mail'),
     ]
-    mail.set_sent_folder('"Copy of my mail"')
+    store.execute('UPDATE mail_accounts SET sent_folder=?', ('"Copy of my mail"',))
     assert mail.reconcile() == 'Подтверждено отправок: 1'
     assert selected == ['"Copy of my mail"', '"[Gmail]/All Mail"']
 
@@ -850,7 +845,7 @@ def test_reconcile_continues_after_unreadable_message_header(mail_case):
         return 'OK', [(b'header', header.encode())]
 
     server.uid.side_effect = uid
-    mail.set_sent_folder('Sent')
+    store.execute("UPDATE mail_accounts SET sent_folder='Sent'")
     mail._imap = lambda *_: server
     assert mail.reconcile() == 'Подтверждено отправок: 1. Не удалось проверить отправок: 1.'
     assert store.query('SELECT message_id,status FROM outbound_attempts ORDER BY id') == [
@@ -866,8 +861,9 @@ def test_failed_permission_test_clears_previous_connection(mail_case):
         def logout(self):
             pass
     mail._imap = lambda *args: NoInbox()
-    with pytest.raises(RuntimeError, match='Нет права'):
-        mail.test()
+    with pytest.raises(RuntimeError, match='ограничил доступ'):
+        from sales_manager.mail.service import gmail_account_values
+        mail.verify_connection(gmail_account_values('owner@gmail.com'), 'abcdefghijklmnop')
     assert store.one('SELECT connected FROM mail_accounts')['connected'] == 0
 
 
@@ -883,53 +879,13 @@ def test_sent_search_requires_exact_identifier():
     assert MailService._find_message(Sent(), 'Sent', '<prefix-original@client.ru>')
 
 
-@pytest.mark.parametrize('supports_utf8', [False, True])
-def test_international_sent_copy_requires_imap_utf8_accept(mail_case, supports_utf8):
-    store, mail, _, _, _, _ = mail_case
-    server = Mock()
-    server.capabilities = ('IMAP4REV1', 'ENABLE', 'UTF8=ACCEPT') if supports_utf8 else ('IMAP4REV1',)
-    server.enable.return_value = 'OK', []
-    server.select.return_value = 'OK', []
-    server.uid.return_value = 'OK', [b'']
-    server.append.return_value = 'OK', []
-    mail._imap = lambda *_: server
-    message = EmailMessage(policy=policy.SMTPUTF8)
-    message['Message-ID'] = '<original@client.ru>'
-    message['To'] = 'инфо@client.ru'
-    MailService._append_sent(mail, {'sent_folder': 'Sent'}, 'password', message)
-    if supports_utf8:
-        server.enable.assert_called_once_with('UTF8=ACCEPT')
-        assert 'To: инфо@client.ru'.encode() in server.append.call_args.args[-1]
-    else:
-        server.enable.assert_not_called()
-        server.append.assert_not_called()
-    assert bool(store.one("SELECT id FROM audit_events WHERE event='mail.sent_copy_pending'")) != supports_utf8
-
-
-@pytest.mark.parametrize('failure', ['select', 'search', 'fetch', 'empty_fetch', 'missing_header'])
-def test_sent_copy_not_appended_if_lookup_fails(mail_case, failure):
-    store, mail, _, _, _, _ = mail_case
-    class Sent:
-        appended = False
-        def select(self, *args, **kwargs):
-            return ('NO', []) if failure == 'select' else ('OK', [])
-        def uid(self, op, *args):
-            if op == 'search':
-                return ('NO', []) if failure == 'search' else ('OK', [b'55'])
-            if failure == 'missing_header':
-                return 'OK', [(b'header', b'From: test@example.test\r\n\r\n')]
-            return ('NO', []) if failure == 'fetch' else ('OK', [])
-        def append(self, *args):
-            self.appended = True
-        def logout(self):
-            pass
-    sent = Sent()
-    mail._imap = lambda *args: sent
-    message = EmailMessage()
-    message['Message-ID'] = '<original@client.ru>'
-    MailService._append_sent(mail, {'sent_folder': 'Sent'}, 'password', message)
-    assert not sent.appended
-    assert store.one("SELECT id FROM audit_events WHERE event='mail.sent_copy_pending'")
+def test_gmail_leaves_sent_copy_to_the_smtp_server(mail_case):
+    store, mail, smtp, offer, _, _ = mail_case
+    mail._imap = Mock()
+    assert mail.send_offer(offer) == 'Отправлено'
+    assert len(smtp.messages) == 1
+    assert store.one('SELECT status FROM outbound_attempts')['status'] == 'sent'
+    mail._imap.assert_not_called()
 
 
 @pytest.mark.parametrize('header_failure', [False, True])
@@ -1018,7 +974,7 @@ def test_immediate_inbound_parent_wins_over_other_product_references(mail_case):
     outgoing_a = store.one("SELECT message_id FROM mail_messages WHERE product_id=?", (product_a,))['message_id']
     incoming_a = '<first-reply-product-a@client.ru>'
     store.execute('INSERT INTO mail_messages(product_id,company_id,message_id,in_reply_to,direction,sender,recipient,subject,body,sent_at,is_reply) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                  (product_a, company, incoming_a, outgoing_a, 'incoming', 'buyer@client.ru', 'owner@sender.test', 'Ответ A', 'Текст A', now(), 1))
+                  (product_a, company, incoming_a, outgoing_a, 'incoming', 'buyer@client.ru', 'owner@gmail.com', 'Ответ A', 'Текст A', now(), 1))
     product_b = store.ensure_product('Ноутбук')['id']
     store.execute('INSERT INTO company_fit(product_id,company_id,status,reason,source_ids,checked_at) SELECT ?,company_id,status,reason,source_ids,checked_at FROM company_fit WHERE product_id=? AND company_id=?', (product_b, product_a, company))
     offer_b = store.execute('INSERT INTO offers(product_id,company_id,subject,body,approved,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
@@ -1068,7 +1024,6 @@ def test_completed_send_after_initial_read_cannot_be_sent_again(mail_case, monke
             captured = True
             other = MailService(store, Secrets())
             other._smtp = lambda *args: smtp
-            other._append_sent = lambda *args: None
             assert other.send_offer(offer, recipient='buyer@client.ru') == 'Отправлено'
         return rows
     monkeypatch.setattr(store, 'query', racing_query)

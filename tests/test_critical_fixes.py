@@ -145,28 +145,19 @@ def test_settings_writer_holds_sqlite_lock_through_credential_recovery(case, mon
     assert store.get_setting('sender.name') is None
 
 
-@pytest.mark.parametrize('at', ['ehlo', 'starttls', 'login'])
-def test_smtp_587_always_closed_on_failure(case, at):
+@pytest.mark.parametrize('at', ['login', 'quit'])
+def test_gmail_smtp_closes_after_login_failure(case, at):
     store, secrets = case
     client = Mock()
-    client.has_extn.return_value = True
-    getattr(client, at).side_effect = RuntimeError('network fail')
+    client.login.side_effect = RuntimeError('network fail')
+    if at == 'quit':
+        client.quit.side_effect = OSError('network fail')
     mail = MailService(store, secrets)
-    with patch('sales_manager.mail.service.smtplib.SMTP', return_value=client), patch.object(mail, '_tls', return_value=None):
+    with patch('sales_manager.mail.service.smtplib.SMTP_SSL', return_value=client), patch.object(mail, '_tls', return_value=None):
         with pytest.raises(RuntimeError, match='network fail'):
-            mail._smtp({'smtp_host': 'smtp.example.org', 'smtp_port': 587, 'email': 'test@example.org'}, 'pw')
+            mail._smtp({'email': 'owner@gmail.com'}, 'abcdefghijklmnop')
     client.quit.assert_called_once()
-
-
-def test_smtp_587_closes_when_starttls_unsupported(case):
-    store, secrets = case
-    client = Mock()
-    client.has_extn.return_value = False
-    mail = MailService(store, secrets)
-    with patch('sales_manager.mail.service.smtplib.SMTP', return_value=client), patch.object(mail, '_tls', return_value=None):
-        with pytest.raises(RuntimeError, match='не поддерживает'):
-            mail._smtp({'smtp_host': 'smtp.example.org', 'smtp_port': 587, 'email': 'test@example.org'}, 'pw')
-    client.quit.assert_called_once()
+    assert client.close.called == (at == 'quit')
 
 
 def test_completion_read_timeout_counts_possible_usage_and_survives_restart(case):
