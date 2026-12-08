@@ -149,7 +149,8 @@ def test_gdelt_failure_does_not_block_rss_or_erase_results(market_case, monkeypa
     assert feed.calls == 1 and len(failed.calls) == 1
     assert result['count'] == 4
     assert result['successful_sources'] == ['rss']
-    assert result['status'] == 'paused' and result['pending'] == 0
+    assert result['status'] == 'complete' and result['pending'] == 0
+    assert result['reason'] == 'source_cooldown_exhausted'
     assert result['deferred'] > 0
     assert_short_summary(result)
 
@@ -165,14 +166,14 @@ def test_long_limit_publishes_verified_results_and_retains_source_tasks(market_c
     earliest = time.time() + delay - 1
 
     result = research.research_market(['Россия'])
-    assert result['status'] == 'complete_partial' and result['reason'] == 'source_cooldown'
+    assert result['status'] == 'complete' and result['reason'] == 'source_cooldown_exhausted'
     assert result['count'] == 2 and result['deferred'] > 0 and result['pending'] == 0
     assert_short_summary(result)
     delayed = store.query("""SELECT json_extract(payload,'$.ready_at') ready_at
         FROM job_queue WHERE run_id=? AND status='deferred'""", (result['run_id'],))
     assert min(task['ready_at'] for task in delayed) >= earliest
     assert len(limited.calls) == 1
-    assert market_summary(store, result['run_id'], ['Россия'], count=2)['message'].startswith('Результаты доступны.')
+    assert market_summary(store, result['run_id'], ['Россия'], count=2)['message'].startswith('Поиск завершён.')
 
     clock = type('Clock', (), {'time': staticmethod(lambda: time.time() + delay + 5),
                                'monotonic': staticmethod(time.monotonic)})
@@ -183,7 +184,7 @@ def test_long_limit_publishes_verified_results_and_retains_source_tasks(market_c
     assert len(limited.calls) > 1 and feed.calls == 1
 
 
-def test_full_visible_ranking_is_available_during_short_source_cooldown(market_case, monkeypatch):
+def test_full_visible_ranking_is_available_after_source_cooldown_ends_pass(market_case, monkeypatch):
     store, research = market_case
     texts = {}
     goods = ['смартфон', 'ноутбук', 'принтер', 'телевизор', 'холодильник',
@@ -193,9 +194,46 @@ def test_full_visible_ranking_is_available_during_short_source_cooldown(market_c
     monkeypatch.setattr(research, '_providers', lambda: {'rss': feed, 'gdelt': limited})
     monkeypatch.setattr(research, '_page', saved_page_loader(store, texts))
     result = research.research_market(['Россия'])
-    assert result['status'] == 'complete_partial' and result['reason'] == 'source_cooldown'
+    assert result['status'] == 'complete' and result['reason'] == 'source_cooldown_exhausted'
     assert result['count'] == 10 and result['pending'] == 0 and result['deferred'] > 0
     assert len(limited.calls) == 1
+
+
+def test_market_budget_limit_does_not_schedule_a_cooling_adapter_as_ready(market_case, monkeypatch):
+    store, research = market_case
+    provider = Answering()
+    retry_at = time.time() + 30_109
+    store.set_setting('search.gdelt_enabled', True)
+    store.set_setting('search.gdelt_status', {'status': 'Недоступен', 'retry_until': retry_at})
+    monkeypatch.setattr(research, '_providers', lambda: {'gdelt': provider})
+    monkeypatch.setattr(module, 'MARKET_PASS_SECONDS', 0)
+
+    result = research.research_market(['Россия'])
+
+    assert result['status'] == 'complete' and result['reason'] == 'source_cooldown_exhausted'
+    assert result['count'] == result['requests'] == 0 and not provider.calls
+    assert result['deferred'] > 0
+    assert not store.one("""SELECT 1 FROM job_queue WHERE run_id=? AND status='deferred'
+        AND (json_extract(payload,'$.deferred_reason')!='cooldown' OR
+             json_extract(payload,'$.ready_at')<?)""", (result['run_id'], retry_at))
+
+
+def test_market_wikidata_maxlag_blocks_nested_requests_until_retry(market_case, monkeypatch):
+    store, research = market_case
+    store.set_setting('search.wikidata_enabled', True)
+    failure = RateLimitError('Wikidata maxlag', reason='maxlag', retry_after=1)
+    request = Mock(side_effect=failure)
+    monkeypatch.setattr(research, '_request_json', request)
+    monkeypatch.setattr(research, '_active_kind', 'market', raising=False)
+    url = 'https://www.wikidata.org/w/api.php'
+
+    with pytest.raises(RateLimitError):
+        research._json('GET', url, params={'search': 'first'})
+    with pytest.raises(RateLimitError):
+        research._json('GET', url, params={'search': 'second'})
+
+    assert request.call_count == 1
+    assert research.provider_status('wikidata')['retry_until'] > time.time() + 4
 
 
 def test_four_goods_do_not_stop_remaining_categories(market_case, monkeypatch):

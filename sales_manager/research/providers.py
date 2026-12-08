@@ -48,12 +48,13 @@ WIKIMEDIA_USER_AGENT = (
 class ProviderError(RuntimeError):
     status = 'Недоступен'
     http_status = None
-    request_not_sent = False
-    def __init__(self, message, status=None, retry_after=120, *, reason=None):
+    def __init__(self, message, status=None, retry_after=120, *, reason=None, cooldown_active=False):
         super().__init__(message)
         self.status = status or type(self).status
         self.retry_after = retry_after
         self.diagnostic_reason = reason
+        self.cooldown_active = cooldown_active
+        self.request_not_sent = cooldown_active
 
 class UncertainDispatchError(ProviderError):
     """The outcome of one billable request is unknown."""
@@ -742,6 +743,9 @@ class OverpassProvider:
                                    'node(55.750,37.610,55.752,37.612)[shop];out tags 3;',
                                    'Россия', mirrors=2)
 
+    def retry_delay(self):
+        return max(0, min(self._retry_at.get(endpoint, 0) for endpoint in OVERPASS_ENDPOINTS) - time.monotonic())
+
     def _elements(self, statement, mirrors=None):
         error = None
         available = [endpoint for endpoint in OVERPASS_ENDPOINTS if self._retry_at.get(endpoint, 0) <= time.monotonic()]
@@ -760,9 +764,9 @@ class OverpassProvider:
         else:
             if error is not None:
                 raise error
-            delay = min(self._retry_at[endpoint] for endpoint in OVERPASS_ENDPOINTS) - time.monotonic()
-            raise RateLimitError('Зеркала Overpass временно недоступны.', retry_after=max(1, delay),
-                                 reason='overpass_mirror_cooldown')
+            raise RateLimitError('Зеркала Overpass временно недоступны.',
+                                 retry_after=max(.01, self.retry_delay()), reason='overpass_mirror_cooldown',
+                                 cooldown_active=True)
 
     def _run_statement(self, statement, country, *, city='', mirrors=None):
         elements = self._elements(statement, mirrors)
@@ -961,9 +965,9 @@ class MediaWikiProvider:
     def __init__(self, request=json_http):
         self.request = request
 
-    def search(self, query, country, limit=10):
+    def search(self, query, country, limit=10, *, language=''):
         # Batch extracts and links; no article HTML scraping, no Wikidata inference.
-        language = COUNTRY_LANGUAGES.get(country, 'ru')
+        language = language or COUNTRY_LANGUAGES.get(country, 'ru')
         if not re.fullmatch('[a-z]{2,3}', language):
             language = 'en'
         data = self.request('GET', f'https://{language}.wikipedia.org/w/api.php', params={
@@ -1304,8 +1308,14 @@ class RSSProvider:
     def search(self, query, country, limit=10, *, accept=None):
         from .normalization import CATEGORIES, clean_text, product_candidates, normalize_product
         if accept is not None:
-            from itertools import islice
-            return list(islice(filter(accept, self.discover(country, limit=None)), max(0, limit)))
+            from itertools import islice, zip_longest
+            from .extraction import domain_of
+            by_publisher = {}
+            for item in self.discover(country, limit=None):
+                if accept(item):
+                    by_publisher.setdefault(domain_of(item.url), []).append(item)
+            candidates = (item for group in zip_longest(*by_publisher.values()) for item in group if item is not None)
+            return list(islice(candidates, max(0, limit)))
         wanted = set(product_candidates(query))
         # A category query must also find its actual products in short RSS entries.
         category = clean_text(query)

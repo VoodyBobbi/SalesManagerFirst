@@ -36,11 +36,14 @@ from .statistics import (STATISTICS_SOURCES, _TAJ_RETAIL_REPORT, AnnualIndicator
                          retail_index_snapshot_facts, statistics_candidates, statistics_facts,
                          statistics_profile, trade_workbook_facts)
 from .registry import ADAPTERS, market_source_names
-from .localized_market import localized_claims, local_product_name, multilingual_market_hint
+from .demand_index import _evidence_key
+from .localized_market import (localized_claims, local_product_name, localized_product_mentioned,
+                               multilingual_market_hint)
 from .public_sources import (industry_catalogs, source_urls, public_source_host, navigation_links,
                              published_company_sites, select_navigation, company_directory_documents,
                              company_sites_from_directory_pdf, research_page_address)
-from .reporting import coverage_message, market_summary, source_coverage
+from .reporting import (MARKET_COOLDOWN_EXHAUSTED, MARKET_COOLDOWN_REASONS,
+                        coverage_message, market_summary, source_coverage)
 from .access import (PROOF_TTL, PROOF_VERSION, TAVILY_SEARCH_COST, credential_hash, free_access_allowed,
                      provider_access, reconcile_tavily_allowance, tavily_balance, verify_free_access)
 from .geography import COUNTRY_CODES, COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, canonical_countries, saved_research_countries
@@ -131,6 +134,8 @@ _MARKET_DEMAND_TERMS = {
 def _market_confirmation_needed(market):
     if market.get('index') is None:
         return False
+    if 'exact_corroborated' in market:
+        return not market['exact_corroborated']
     publishers = market.get('exact_publishers', market.get('independent_publishers', 0))
     events = market.get('exact_events', market.get('independent_events'))
     return publishers <= 1 or (events is not None and events <= 1)
@@ -303,7 +308,8 @@ class ResearchService:
                 pause = self.store.get_setting('search.gdelt_pause', {})
                 if (remaining := pause.get('retry_until', 0) - time.time()) > 0:
                     error = RateLimitError if pause.get('rate_limited') else TransientProviderError
-                    raise error('GDELT временно отложен после ошибки сервиса.', retry_after=remaining)
+                    raise error('GDELT временно отложен после ошибки сервиса.',
+                                retry_after=remaining, cooldown_active=True)
                 try:
                     result = self._request_json(method, url, key, host, provider, interval, overpass, **kwargs)
                 except TransientProviderError as exc:
@@ -319,6 +325,19 @@ class ResearchService:
                 return result
             finally:
                 _GDELT_REQUEST_LOCK.release()
+        if provider == 'wikidata' and getattr(self, '_active_kind', None) == 'market':
+            # Optional terminology lookups (including Comtrade enrichment)
+            # share the endpoint's cooldown with normal Wikidata work.
+            state = self.provider_status('wikidata')
+            if (remaining := state.get('retry_until', 0) - time.time()) > 0:
+                raise RateLimitError('Wikidata временно отложен.', retry_after=remaining)
+            try:
+                return self._request_json(method, url, key, host, provider, interval, overpass, **kwargs)
+            except RateLimitError as exc:
+                if exc.diagnostic_reason == 'maxlag':
+                    exc.retry_after = max(5, exc.retry_after)
+                self._record_status('wikidata', exc)
+                raise
         return self._request_json(method, url, key, host, provider, interval, overpass, **kwargs)
 
     def _request_json(self, method, url, key, host, provider, interval, overpass, **kwargs):
@@ -915,7 +934,7 @@ class ResearchService:
             key = _key('search:excluded-domains:', [key, sorted(set(exclude_domains))])
         regional_confirmation = confirmation_product and name == 'rss' and isinstance(provider, RSSProvider)
         if regional_confirmation:
-            key = _key('rss-confirmation:v1:', [key, confirmation_product])
+            key = _key('rss-confirmation:v2:', [key, confirmation_product])
         cached = None
         if not (force or self._force_refresh):
             cached = self._cache(key)
@@ -934,7 +953,7 @@ class ResearchService:
         if not market and not force and not (name == 'overpass' and company_scope) and state.get('retry_until', 0) > time.time():
             if company_scope and state['status'] == RateLimitError.status:
                 raise RateLimitError(state.get('message', 'Источник временно отложен.'),
-                                     retry_after=max(.01, state['retry_until'] - time.time()))
+                                     retry_after=max(.01, state['retry_until'] - time.time()), cooldown_active=True)
             if company_scope and state['status'] == TransientProviderError.status and not state.get('access_verification'):
                 state = {}
         if not market and not force and not (name == 'overpass' and company_scope) and state.get('retry_until', 0) > time.time():
@@ -950,6 +969,8 @@ class ResearchService:
         options = {'countries': scope} if name == 'gdelt' and getattr(provider, 'MARKET_NAMES', None) else {}
         if exclude_domains and isinstance(provider, ExaProvider):
             options['exclude_domains'] = exclude_domains
+        if name == 'mediawiki' and channel.startswith('language:') and isinstance(provider, MediaWikiProvider):
+            options['language'] = channel.removeprefix('language:')
         for attempt in range(2):
             try:
                 if name == 'comtrade' and selected_countries and callable(getattr(provider, 'market_search', None)):
@@ -973,12 +994,14 @@ class ResearchService:
                 raise
             except ProviderError as exc:
                 # A short rate limit can be retried once; long waits stay queued.
-                retry = not company_scope and isinstance(exc, RateLimitError) and 0 < exc.retry_after <= 2
+                retry = (not company_scope and not exc.cooldown_active
+                         and isinstance(exc, RateLimitError) and 0 < exc.retry_after <= 2)
                 if not market and attempt == 0 and retry:
                     if self._cancel.wait(exc.retry_after):
                         raise Paused('Поиск приостановлен.')
                     continue
-                self._record_status(name, exc, search_key=access_key if isinstance(access_key, str) else None)
+                if not exc.cooldown_active:
+                    self._record_status(name, exc, search_key=access_key if isinstance(access_key, str) else None)
                 self._unavailable.add(name)
                 raise
         cached_rss = (name == 'rss' and getattr(provider, 'last_responded', 0)
@@ -1255,6 +1278,8 @@ class ResearchService:
         route = self._web_route(providers)
         kind = normalize_product(product_name)
         directions = buyer_segments(product_name)
+        input_language = ('ru' if re.search(r'[А-Яа-яЁё]', product_name) else
+                          'en' if product_name.isascii() else '')
         for country in countries:
             language = COUNTRY_LANGUAGES.get(country, 'en')
             localized = local_product_name(kind, language) or product_name
@@ -1269,6 +1294,12 @@ class ResearchService:
                                 for url in industry_catalogs(country, directions))
                     else:
                         tasks.append({'phase': 'search', 'provider': provider, 'query': product_name, 'country': country})
+            if (input_language and input_language != language and kind not in PRODUCTS
+                    and isinstance(providers.get('mediawiki'), MediaWikiProvider)):
+                # Technical references often use the input language. They can
+                # give a process to look for within the selected market.
+                tasks.append({'phase': 'search', 'provider': 'mediawiki', 'query': product_name,
+                              'country': country, 'channel': 'language:' + input_language})
             if language == 'ru' or kind in PRODUCTS or re.search(r'[А-Яа-яЁё]', product_name):
                 for segment in directions:
                     for provider in route:
@@ -1313,7 +1344,11 @@ class ResearchService:
     def _prepare_buyer_queries(self, run_id, product_id, task, providers, blocked, emit):
         product = task['product']
         countries = task['countries']
-        route = [provider for provider in self._web_route(providers) if provider not in blocked]
+        def available(name):
+            return (name in providers and name not in blocked
+                    and self._company_provider_ready_at(name, providers[name]) <= time.time())
+
+        route = [name for name in self._web_route(providers) if available(name)]
         evidence = self.store.query('''SELECT source_id,excerpt FROM market_observations
             WHERE product_id=? AND metric!='demand_decline'
             AND country IN (SELECT value FROM json_each(?)) ORDER BY published_at DESC,id DESC LIMIT 5''',
@@ -1338,8 +1373,7 @@ class ResearchService:
             if len(first_party) >= 8:
                 break
         evidence = first_party + evidence
-        application_sources = route + [name for name in ('mediawiki', 'rss', 'wikidata')
-                                       if name in providers and name not in blocked]
+        application_sources = route + [name for name in ('rss', 'wikidata') if available(name)]
         if application_sources and normalize_product(product) not in PRODUCTS and not buyer_segments(
                 product, evidence=[row['excerpt'] for row in evidence], technical_only=True):
             language = COUNTRY_LANGUAGES.get(countries[0], 'en')
@@ -1382,10 +1416,14 @@ class ResearchService:
         unresolved = {language for language in foreign
                       if not local_product_name(kind, language)}
         localized = {}
-        if unresolved and isinstance(lookup, WikidataProvider) and 'wikidata' not in blocked:
+        if unresolved and isinstance(lookup, WikidataProvider) and available('wikidata'):
             try:
                 localized = lookup.product_labels(product, unresolved)
             except ProviderError as exc:
+                if isinstance(exc, RateLimitError):
+                    self._record_status('wikidata', exc)
+                    lane = ('source', 'wikidata')
+                    self._market_cooldown[lane] = max(self._market_cooldown.get(lane, 0), time.time() + exc.retry_after)
                 log_market('buyer_language_lookup_failed', run_id, adapter='wikidata',
                            reason=type(exc).__name__)
         for country in countries:
@@ -1397,12 +1435,12 @@ class ResearchService:
             log_market('buyer_language_hint', run_id, country=country,
                        source=hint['source'])
             roles = _BUYER_ROLE_QUERIES.get(language, _BUYER_ROLE_QUERIES['en'])
-            regional = route or [p for p in ('wikidata', 'mediawiki') if p in providers and p not in blocked]
+            regional = route or [p for p in ('wikidata', 'mediawiki') if available(p)]
             for provider in regional:
-                for role in roles:
+                for query in ([f'{term} {role} {COUNTRY_NAMES[country][-1]}' for role in roles]
+                              if provider in route else [term]):
                     self._enqueue(run_id, {'phase': 'search', 'provider': provider,
-                        'query': f'{term} {role} {COUNTRY_NAMES[country][-1]}',
-                        'country': country, 'priority': 3})
+                        'query': query, 'country': country, 'priority': 3})
         directions = buyer_segments(product)
         segments = buyer_segments(product, evidence=[row['excerpt'] for row in evidence], technical_only=True)
         if not segments and evidence and route and (ai := self._semantic_service('ai.auto_assess')):
@@ -1434,7 +1472,7 @@ class ResearchService:
                 # without mentioning the purchased material. Treat these hits
                 # only as candidates; the normal product/identity checks remain.
                 for name in ('wikidata', 'mediawiki', 'rss'):
-                    if name in providers and name not in blocked:
+                    if available(name):
                         self._enqueue(run_id, {'phase': 'search', 'provider': name,
                             'query': segment, 'country': country, 'priority': 3})
                 # The initial plan already covers product + established segments.
@@ -1449,7 +1487,7 @@ class ResearchService:
     def _buyer_followups(self, run_id, product_id, countries, providers, blocked):
         web = self._web_route(providers)
         route = [name for name in (*web, 'rss', 'wikidata', 'mediawiki') if name in providers and name not in blocked
-                 and name not in self._unavailable and self.provider_status(name).get('retry_until', 0) <= time.time()]
+                 and name not in self._unavailable and self._company_provider_ready_at(name, providers[name]) <= time.time()]
         if not route or product_id is None:
             return False
         product = self.store.one('SELECT name FROM products WHERE id=?', (product_id,))['name']
@@ -1510,8 +1548,7 @@ class ResearchService:
                 WHERE kind='market' AND product_id IS NULL AND countries=? ORDER BY id DESC LIMIT 1""",
                                     (f'-{SOURCE_PAUSE_RECOVERY_HOURS} hours',
                                      json.dumps(canonical_countries(countries), ensure_ascii=False)))
-            if latest and latest['old'] and not latest['local_work'] and latest['reason'] in (
-                    'cooldown', 'source_cooldown'):
+            if latest and latest['old'] and not latest['local_work'] and latest['reason'] in MARKET_COOLDOWN_REASONS:
                 return None
             if latest and latest['reason'] != 'user' and latest['status'] in (
                     'paused', 'interrupted', 'failed', 'running', 'complete_partial'):
@@ -1520,14 +1557,40 @@ class ResearchService:
                     latest['reason'] in ('discovery_limited', 'cooldown') or latest['status'] == 'complete'):
                 return latest
             return None
-        return self.store.one("SELECT id FROM job_runs WHERE kind=? AND product_id IS ? AND countries=? AND status IN ('paused','interrupted','failed','running','complete_partial') AND reason!='user' AND (status!='complete_partial' OR EXISTS(SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id AND q.status!='done')) ORDER BY id DESC LIMIT 1",
-                              (kind, product_id, json.dumps(countries, ensure_ascii=False)))
+        if kind != 'companies':
+            return self.store.one("""SELECT id FROM job_runs WHERE kind=? AND product_id IS ? AND countries=?
+                AND status IN ('paused','interrupted','failed','running','complete_partial') AND reason!='user'
+                AND (status!='complete_partial' OR EXISTS(
+                    SELECT 1 FROM job_queue q WHERE q.run_id=job_runs.id AND q.status!='done'))
+                ORDER BY id DESC LIMIT 1""", (kind, product_id, json.dumps(countries, ensure_ascii=False)))
+        latest = self.store.one("""SELECT id,status,reason FROM job_runs
+            WHERE kind=? AND product_id IS ? AND countries=? ORDER BY id DESC LIMIT 1""",
+                               (kind, product_id, json.dumps(countries, ensure_ascii=False)))
+        if not latest or latest['reason'] == 'user':
+            return None
+        if latest['reason'] in ('cooldown', 'source_cooldown', 'company_sources_limited'):
+            ready = self.company_recovery_at(latest['id'])
+            return latest if ready is not None and ready <= time.time() else None
+        if latest['status'] in ('paused', 'interrupted', 'failed', 'running'):
+            return latest
+        if latest['status'] == 'complete_partial' and self.store.one(
+                "SELECT 1 FROM job_queue WHERE run_id=? AND status!='done' LIMIT 1", (latest['id'],)):
+            return latest
+        return None
 
     def resume_companies(self, run_id, product_id, countries, emit=lambda message: None, cancel=None):
         countries = self._countries(countries)
-        run = self.store.one("SELECT * FROM job_runs WHERE id=? AND product_id=? AND (kind='companies' OR kind LIKE 'manual:%') AND status IN ('paused','interrupted','failed','running','complete_partial') AND reason!='user'", (run_id, product_id))
+        run = self.store.one("""SELECT * FROM job_runs WHERE id=? AND product_id=?
+            AND (kind='companies' OR kind LIKE 'manual:%') AND reason!='user'
+            AND (status IN ('paused','interrupted','failed','running','complete_partial')
+                 OR (kind='companies' AND status='complete' AND reason='company_sources_limited'))""",
+                             (run_id, product_id))
         if not run or saved_research_countries(run['countries']) != countries:
             raise ValueError('Сохранённое исследование не найдено или уже завершено.')
+        if run['reason'] == 'company_sources_limited':
+            ready = self.company_recovery_at(run_id)
+            if ready is None or ready > time.time():
+                raise ValueError('Сохранённые источники пока недоступны. Можно начать новый поиск.')
         providers = self._research_providers() if run['kind'] == 'companies' else self._providers()
         product = self.store.one('SELECT name FROM products WHERE id=?', (product_id,))
         tasks = self._company_tasks(product['name'], countries, providers) if run['kind'] == 'companies' else []
@@ -1601,7 +1664,8 @@ class ResearchService:
             for url, input_kind, country, prefix in rss.market_expansion_inputs(expansion_regions):
                 self._enqueue(run_id, self._market_feed_task(url, input_kind, country, countries, prefix))
                 added = True
-        by_region = {country: [] for country in deficient}
+        gaps = deficient or expansion_regions
+        by_region = {country: [] for country in gaps}
         candidates = defaultdict(list)
         for row in (*ranking['unscored_groups'], *ranking['rows']):
             for market in row['index_inputs']:
@@ -1629,7 +1693,7 @@ class ResearchService:
             # Combine markets with the same gap when the adapter accepts a
             # broad query. Give all deficient markets a first turn before any
             # of them receives a second category query.
-            budget = max(8, len(deficient))
+            budget = max(8, len(gaps))
             for offset in range(max(map(len, queries_by_country.values()), default=0)):
                 grouped = {}
                 for country, queries in queries_by_country.items():
@@ -1673,11 +1737,11 @@ class ResearchService:
                         added = True
             remaining = [name for name in emerging if name not in targeted]
             added |= self._enqueue_gdelt_followups(run_id, countries, remaining[:6 - len(targeted)])
-            if deficient and 'gdelt' not in previous:
+            if gaps and 'gdelt' not in previous:
                 gdelt_goods = [good for goods in CATEGORIES.values() for good in goods
                                if good not in targeted and GDELTProvider.product_topic(good)
-                               and any(good not in represented[country] for country in deficient)]
-                added |= self._enqueue_gdelt_followups(run_id, countries, gdelt_goods[:6], search_scope=deficient)
+                               and any(good not in represented[country] for country in gaps)]
+                added |= self._enqueue_gdelt_followups(run_id, countries, gdelt_goods[:6], search_scope=gaps)
         for source in sources:
             if source not in self._web_route(providers):
                 continue
@@ -1701,17 +1765,38 @@ class ResearchService:
                 and getattr(self, '_market_cooldown', {}).get(('adapter', name), 0) <= now)
 
     def _market_confirmation_yields(self, run_id):
-        return self.store.query("""SELECT DISTINCT
-            json_extract(q.payload,'$.result.metadata.signal_confirmation_key') AS query_key,
-            json_extract(q.payload,'$.result.metadata.signal_confirmation_adapter') AS adapter
-            FROM job_queue q JOIN job_runs r ON r.id=q.run_id
-            JOIN market_observations o ON o.source_id=json_extract(q.payload,'$.result.metadata.market_source_id')
-            JOIN products p ON p.id=o.product_id
-            WHERE q.run_id=? AND q.status='done' AND json_extract(q.payload,'$.phase')='market_page'
-                AND query_key IS NOT NULL AND p.name=json_extract(q.payload,'$.result.metadata.signal_confirmation')
-                AND o.country=json_extract(q.payload,'$.result.metadata.signal_confirmation_country')
-                AND o.created_at>=r.created_at AND o.measured=1 AND o.approximate=0
-                AND o.metric NOT IN ('imports','demand_decline')""", (run_id,))
+        rows = self.store.query("""WITH confirmation AS (
+            SELECT json_extract(payload,'$.result.metadata.signal_confirmation_key') AS query_key,
+                json_extract(payload,'$.result.metadata.signal_confirmation_adapter') AS adapter,
+                json_extract(payload,'$.result.metadata.signal_confirmation') AS product,
+                json_extract(payload,'$.result.metadata.signal_confirmation_country') AS country,
+                json_extract(payload,'$.result.metadata.market_source_id') AS source_id
+            FROM job_queue WHERE run_id=? AND status='done' AND json_extract(payload,'$.phase')='market_page'
+                AND query_key IS NOT NULL AND source_id IS NOT NULL)
+            SELECT o.*,s.url,c.query_key,c.adapter
+            FROM market_observations o JOIN products p ON p.id=o.product_id
+            JOIN sources s ON s.id=o.source_id JOIN job_runs r ON r.id=?
+            LEFT JOIN confirmation c ON c.product=p.name AND c.country=o.country AND c.source_id=o.source_id
+                AND o.created_at>=r.created_at
+            WHERE o.measured=1 AND o.approximate=0 AND o.value IS NOT NULL
+                AND o.metric NOT IN ('imports','demand_decline')
+                AND EXISTS (SELECT 1 FROM confirmation t WHERE t.product=p.name AND t.country=o.country)
+            ORDER BY o.created_at,o.id""", (run_id, run_id))
+        as_of = datetime.now(timezone.utc)
+        events, publishers, yielding = defaultdict(set), defaultdict(set), {}
+        for row in rows:
+            if not _current_fact(row, as_of):
+                continue
+            target = row['product_id'], row['country']
+            event = _evidence_key(row)
+            publisher = domain_of(row['url'])
+            if (row['query_key'] and publisher and publisher not in publishers[target]
+                    and event not in events[target]):
+                yielding[row['query_key']] = row
+            if event not in events[target] and publisher:
+                publishers[target].add(publisher)
+            events[target].add(event)
+        return list(yielding.values())
 
     def _confirm_discovered_market_signals(self, run_id, countries, providers, blocked):
         web = [name for name in self._web_route(providers) if self._market_adapter_ready(name, blocked)]
@@ -1748,14 +1833,16 @@ class ResearchService:
         for row in ranking.get('rows', ())[:10]:
             for market in row.get('index_inputs', ()):
                 if _market_confirmation_needed(market):
-                    publishers = market.get('exact_evidence_publishers', market.get('evidence_publishers', ()))
+                    publishers = market.get('exact_origin_publishers',
+                                            market.get('exact_evidence_publishers', market.get('evidence_publishers', ())))
                     prospects[market['country']].append((0, row['name'], publishers))
         for row in ranking.get('unscored_groups', ()):
             for market in row.get('index_inputs', ()):
                 country = market['country']
                 if (country in countries and not market['contradictory']
                         and confirmed_sources.intersection(market['activity_sources'])):
-                    publishers = market.get('exact_evidence_publishers', market.get('evidence_publishers', ()))
+                    publishers = market.get('exact_origin_publishers',
+                                            market.get('exact_evidence_publishers', market.get('evidence_publishers', ())))
                     prospects[country].append((len(market['activity_sources']), row['name'], publishers))
         useful = self._market_metrics['useful'] if getattr(self, '_market_metrics', None) else {}
         yield_by_adapter = Counter(row['adapter'] for row in yielding)
@@ -1768,26 +1855,33 @@ class ResearchService:
         added = False
         for country in sorted(prospects, key=lambda item: (existing[item], measured[item])):
             language = COUNTRY_LANGUAGES[country]
-            choices = sorted(prospects[country], key=lambda item: (tried[country, item[1]], item[0], item[1]))
+            # Survey several products first, then test alternate methods on
+            # the most promising instead of spending the whole base budget on
+            # one query per row of a single publisher's report.
+            depth = existing[country] >= MARKET_CONFIRMATION_LIMIT // 2 and bool(web or 'gdelt' in alternatives)
+            choices = sorted(prospects[country], key=lambda item: (
+                tried[country, item[1]] != 1 if depth else tried[country, item[1]], item[0]))
             for unscored_sources, product, publishers in choices:
                 localized = local_product_name(product, language)
                 terms = _MARKET_DEMAND_TERMS.get(language) if localized else None
                 sales = (f'"{localized}" {terms} {COUNTRY_NAMES[country][-1]}' if terms else
                          f'"{product}" объём продаж {country}')
-                english = local_product_name(product, 'en') or product
+                english = local_product_name(product, 'en')
                 purchases = (f'"{english}" procurement contracts sales statistics {COUNTRY_ENGLISH[country]}'
-                             if terms else f'"{product}" закупки торговые сделки {country}')
+                             if english else f'"{product}" закупки торговые сделки {country}')
                 prior = tried[country, product]
                 # The RSS discovery lane includes regional statistics and
                 # feeds. Its successes do not predict the generic RSS search.
                 queries = [(source, sales if turn == 0 else purchases) for turn, source in enumerate(web)]
-                if 'gdelt' in alternatives and GDELTProvider.topic_for(product):
-                    queries.append(('gdelt', product))
-                retry_web = web[0] if not unscored_sources and len(web) == 1 else None
-                if retry_web:
-                    queries.append((retry_web, purchases))
+                if 'gdelt' in alternatives:
+                    gdelt_query = product if GDELTProvider.topic_for(product) else english
+                    if gdelt_query:
+                        queries.append(('gdelt', gdelt_query))
                 if 'rss' in alternatives:
                     queries.append(('rss', localized or product))
+                retry_web = web[0] if web and not unscored_sources else None
+                if retry_web:
+                    queries.append((retry_web, purchases))
                 for source, query in queries:
                     identity = (country, product, source)
                     if used[identity] >= (2 if source == retry_web else 1) or (*identity, query) in used_queries:
@@ -1956,10 +2050,72 @@ class ResearchService:
             return ('site', domain_of(task.get('url') or task.get('result', {}).get('url', '')))
         return None
 
+    def _company_provider_ready_at(self, name, provider):
+        state = self.provider_status(name)
+        ready = state.get('retry_until', 0) if (
+            state.get('status') == RateLimitError.status or state.get('access_verification')) else 0
+        if name == 'gdelt':
+            ready = max(ready, self.store.get_setting('search.gdelt_pause', {}).get('retry_until', 0))
+        if isinstance(provider, OverpassProvider):
+            delay = provider.retry_delay()
+            if delay:
+                # The adapter's per-mirror deadlines are more precise than a
+                # provider status originating from only one of those mirrors.
+                return time.time() + delay
+        return ready
+
+    def company_recovery_at(self, run_id):
+        """Earliest saved task that can be dispatched within the retry grace."""
+        run = self.store.one('SELECT countries FROM job_runs WHERE id=?', (run_id,))
+        countries = set(saved_research_countries(run['countries'])) if run else set()
+        if not countries:
+            return None
+        providers = self._research_providers()
+        cooldown = {('source', name): self._company_provider_ready_at(name, provider)
+                    for name, provider in providers.items()}
+        ready = []
+        rows = self.store.query("""SELECT status,payload FROM job_queue WHERE run_id=?
+            AND (status IN ('pending','deferred','running')
+                 OR json_extract(payload,'$.lane_ready_at')>?)""", (run_id, time.time()))
+        tasks = [(row['status'], json.loads(row['payload'])) for row in rows]
+        for _, task in tasks:
+            if 'lane_ready_at' in task and (lane := self._company_source_lane(task)):
+                cooldown[lane] = max(cooldown.get(lane, 0), task['lane_ready_at'])
+        for status, task in tasks:
+            if status not in ('pending', 'deferred', 'running') or task.get('phase') not in ('search', 'discovery', 'company'):
+                continue
+            country = task.get('country') or task.get('result', {}).get('country')
+            if country and not countries.intersection(canonical_countries([country])):
+                continue
+            lane = self._company_source_lane(task)
+            deadline = max(task.get('ready_at', 0), cooldown.get(lane, 0))
+            if task['phase'] == 'search':
+                name = task['provider']
+                if name == 'web':
+                    candidates = [p for p in task.get('route', self._web_route(providers)) if p in providers]
+                    if not candidates:
+                        continue
+                    deadline = max(deadline, min(cooldown.get(('source', p), 0) for p in candidates))
+                elif name not in providers or (task.get('public_page') and not self._public_task_allowed(task, providers[name])):
+                    continue
+                elif name == 'gdelt' and isinstance(providers[name], GDELTProvider) and not providers[name].topic_for(task['query']):
+                    continue
+            ready.append(deadline)
+        return min((deadline for deadline in ready if deadline <= time.time() + MARKET_RETRY_GRACE), default=None)
+
     def _market_queue_failure(self, row, payload, source, exc, blocked):
         transient = isinstance(exc, (TransientProviderError, TransientFetchError, InvalidResponseError))
         market = self._active_kind == 'market'
         lane = row.get('_lane')
+        if not market and isinstance(exc, TransientProviderError) and exc.cooldown_active:
+            ready = time.time() + max(.01, exc.retry_after)
+            payload.update(ready_at=ready, outcome='deferred')
+            if lane:
+                payload['lane_ready_at'] = ready
+                self._market_cooldown[lane] = max(self._market_cooldown.get(lane, 0), ready)
+            self.store.execute("UPDATE job_queue SET status='pending',payload=? WHERE id=?",
+                               (json.dumps(payload, ensure_ascii=False), row['id']))
+            return True
         attempt = int(payload.get('failures', 0)) + 1
         payload['failures'] = attempt
         delay = getattr(exc, 'retry_after', 0) or 2
@@ -2045,7 +2201,8 @@ class ResearchService:
 
     @staticmethod
     def _market_ready_at(row, cooldown):
-        return max(row['_payload'].get('ready_at', 0), cooldown.get(row.get('_lane'), 0))
+        payload = row['_payload']
+        return max(payload.get('ready_at', 0), payload.get('lane_ready_at', 0), cooldown.get(row.get('_lane'), 0))
 
     def _defer_tasks(self, run_id, rows, reason, message, cooldown):
         records = []
@@ -2183,6 +2340,11 @@ class ResearchService:
                                (run_id, source, str(exc), now()))
             return False
         except (ProviderError, FetchError) as exc:
+            if (getattr(self, '_active_kind', None) == 'companies'
+                    and isinstance(providers.get(source), OverpassProvider)):
+                if delay := providers[source].retry_delay():
+                    lane = ('source', source)
+                    self._market_cooldown[lane] = max(self._market_cooldown.get(lane, 0), time.time() + delay)
             if market or (getattr(self, '_active_kind', None) == 'companies' and
                           (payload.get('public_page') or isinstance(exc, (TransientProviderError, TransientFetchError)))):
                 return self._market_queue_failure(row, payload, source, exc, blocked)
@@ -2304,13 +2466,34 @@ class ResearchService:
                    'requests_per_batch': self._batch_size, 'batches': (self._requests + self._batch_size - 1) // self._batch_size}
         details['confirmation_yielding_queries'] = (len(self._market_confirmation_yields(run_id))
                                                    if work['confirmation_done'] else 0)
+        targets = self.store.one("""WITH pages AS (
+            SELECT json_extract(payload,'$.result.metadata.market_source_id') AS source_id,
+                json_extract(payload,'$.result.metadata.signal_confirmation') AS product,
+                json_extract(payload,'$.result.metadata.signal_confirmation_country') AS country
+            FROM job_queue WHERE run_id=? AND status='done' AND json_extract(payload,'$.phase')='market_page'
+                AND product IS NOT NULL)
+            SELECT COUNT(*) AS confirmation_pages_checked, (SELECT COUNT(DISTINCT o.id)
+                FROM pages page JOIN market_observations o ON o.source_id=page.source_id
+                JOIN products p ON p.id=o.product_id JOIN job_runs r ON r.id=?
+                WHERE p.name=page.product AND o.country=page.country AND o.created_at>=r.created_at
+                AND o.metric NOT IN ('imports','demand_decline')) AS confirmation_new_target_observations
+            FROM pages""", (run_id, run_id))
+        details.update(targets)
         details['confirmation_bonus_planned'] = max(0, work['confirmation_tasks'] - MARKET_CONFIRMATION_LIMIT)
         details['facts_rejected'] = (metrics['counts']['facts_extracted'] - metrics['counts']['facts_accepted'])
         details['claim_rejections'] = sum(value for field, value in metrics['counts'].items()
                                           if field.startswith('rejected_'))
-        if status in ('plan_complete', 'sources_exhausted', 'discovery_limited', 'source_cooldown'):
+        details['groups_needing_confirmation'] = sum(
+            any(_market_confirmation_needed(market) for market in row.get('index_inputs', ())) for row in rows)
+        if status in ('plan_complete', 'sources_exhausted', 'discovery_limited', 'source_cooldown',
+                      'source_cooldown_exhausted'):
             if len(rows) == 10:
-                details['outcome'] = 'regional_coverage_incomplete' if missing_countries else 'confirmed_results'
+                if missing_countries:
+                    details['outcome'] = 'regional_coverage_incomplete'
+                elif details['groups_needing_confirmation']:
+                    details['outcome'] = 'limited_corroboration'
+                else:
+                    details['outcome'] = 'confirmed_results'
             elif rows:
                 details['outcome'] = 'insufficient_data'
             elif work['page_failures'] or work['source_failures']:
@@ -2349,6 +2532,7 @@ class ResearchService:
             if run_id is not None:
                 existing = self.store.one("""SELECT * FROM job_runs WHERE id=? AND kind=? AND product_id IS ?
                     AND (status IN ('paused','interrupted','failed','running','complete_partial') OR
+                         (kind='companies' AND status='complete' AND reason='company_sources_limited') OR
                          (kind='market' AND status='complete' AND EXISTS(SELECT 1 FROM job_queue q
                              WHERE q.run_id=job_runs.id AND q.status='deferred')))
                     AND reason!='user'""", (run_id, kind, product_id))
@@ -2449,7 +2633,8 @@ class ResearchService:
                 # list, if present, still gets screened and drained below.
                 self.store.execute("""UPDATE job_queue SET status='done',error='Перенесено в задания отдельных лент'
                     WHERE run_id=? AND status='pending' AND json_extract(payload,'$.phase')='search'
-                    AND json_extract(payload,'$.provider')='rss' AND json_extract(payload,'$.rss_input') IS NULL
+                    AND json_extract(payload,'$.provider')='rss' AND json_extract(payload,'$.discover')=1
+                    AND json_extract(payload,'$.rss_input') IS NULL
                     AND json_extract(payload,'$.rss_remaining') IS NULL""", (run_id,))
             if kind == 'companies':
                 # Upgrade preliminary cards saved by 1.4.9 only when the user
@@ -2502,13 +2687,13 @@ class ResearchService:
                     exhausted.add('firecrawl')
                 blocked.update(exhausted)
                 self._unavailable.update(exhausted)
-            if source_pool or company_pool:
-                for name in providers:
-                    state = self.provider_status(name)
-                    if (state.get('status') == RateLimitError.status or state.get('access_verification')) and (
-                            state.get('retry_until', 0) > time.time()):
-                        cooldown[('adapter' if source_pool else 'source', name)] = state['retry_until']
-                if 'gdelt' in providers:
+            if source_pool or kind == 'companies':
+                for name, provider in providers.items():
+                    deadline = (self.provider_status(name).get('retry_until', 0) if source_pool
+                                else self._company_provider_ready_at(name, provider))
+                    if deadline > time.time():
+                        cooldown[('adapter' if source_pool else 'source', name)] = deadline
+                if source_pool and 'gdelt' in providers:
                     pause = self.store.get_setting('search.gdelt_pause', {})
                     lane = ('adapter' if source_pool else 'source', 'gdelt')
                     cooldown[lane] = max(cooldown.get(lane, 0), pause.get('retry_until', 0))
@@ -2550,7 +2735,7 @@ class ResearchService:
                         if source_pool:
                             row['_lane'] = self._market_source_lane(row['_payload'])
                             row['_market_country'] = self._market_task_country(row['_payload'])
-                        elif company_pool:
+                        elif kind == 'companies':
                             row['_lane'] = self._company_source_lane(row['_payload'])
                             row['_market_country'] = self._market_task_country(row['_payload'])
                         loaded_id = max(loaded_id, row['id'])
@@ -2590,9 +2775,16 @@ class ResearchService:
                             fresh = [row for row in pending
                                      if self._fresh_discovery_task(row['_payload'], discovery_limit)]
                             if fresh:
-                                self._market_metrics['counts']['discovery_limit_reached'] = 1
-                                self._defer_tasks(run_id, fresh, discovery_limit,
-                                                         'Отложено: предел расширения поиска', cooldown)
+                                timestamp = time.time()
+                                ready = [row for row in fresh if self._market_ready_at(row, cooldown) <= timestamp]
+                                cooling = [row for row in fresh if self._market_ready_at(row, cooldown) > timestamp]
+                                if ready:
+                                    self._market_metrics['counts']['discovery_limit_reached'] = 1
+                                    self._defer_tasks(run_id, ready, discovery_limit,
+                                                      'Отложено: предел расширения поиска', cooldown)
+                                if cooling:
+                                    self._defer_tasks(run_id, cooling, 'cooldown',
+                                                      'Отложено: интервал источника', cooldown)
                                 deferred_ids = {row['id'] for row in fresh}
                                 rows = pending = [row for row in pending if row['id'] not in deferred_ids]
                         busy = {lane for _, lane in active_sources.values()}
@@ -2646,7 +2838,8 @@ class ResearchService:
                             ready = min(self._market_ready_at(row, cooldown) for row in available_slots)
                             if ready <= timestamp:
                                 continue
-                            if ready - timestamp <= cooldown_wait:
+                            grace = min(cooldown_wait, max(0, self._market_deadline - time.monotonic())) if source_pool else cooldown_wait
+                            if ready - timestamp <= grace:
                                 delay = ready - timestamp
                                 self._cancel.wait(delay)
                                 cooldown_wait -= delay
@@ -2654,8 +2847,9 @@ class ResearchService:
                             self._defer_tasks(run_id, pending, 'cooldown',
                                                      'Отложено: интервал источника', cooldown)
                             pending = []
-                        if kind == 'market' and not self.store.one(
-                                "SELECT 1 FROM job_queue WHERE run_id=? AND status='deferred' LIMIT 1", (run_id,)):
+                        if kind == 'market' and not self.store.one("""SELECT 1 FROM job_queue
+                                WHERE run_id=? AND status='deferred'
+                                AND COALESCE(json_extract(payload,'$.deferred_reason'),'')!='cooldown' LIMIT 1""", (run_id,)):
                             self._review_market(countries, emit)
                             self._check_cancelled()
                             with self.store.db as db:
@@ -2701,7 +2895,7 @@ class ResearchService:
                         source = payload.get('provider')
                         search_turns[source] = search_turns.get(source, 0) + 1
                     args = (run_id, product_id, todo, providers, emit, blocked)
-                    if lane := todo.get('_lane'):
+                    if (lane := todo.get('_lane')) and (source_pool or company_pool):
                         if company_pool:
                             pool = company_pool
                         else:
@@ -2755,22 +2949,27 @@ class ResearchService:
             count = len(market_rows) if kind == 'market' else len(companies)
             fit_pending = self.store.one("""SELECT COUNT(*) AS n FROM job_queue WHERE run_id=? AND status='pending'
                 AND json_extract(payload,'$.phase')='fit_review'""", (run_id,))['n']
-            waiting = self.store.one("""SELECT COUNT(*) AS n, MIN(MAX(COALESCE(json_extract(payload,'$.ready_at'),0),
+            waiting = self.store.one("""SELECT COUNT(*) AS n,
+                COUNT(CASE WHEN json_extract(payload,'$.deferred_reason') IN ('time_limit','request_limit') THEN 1 END) AS discovery,
+                MIN(MAX(COALESCE(json_extract(payload,'$.ready_at'),0),
                 COALESCE(json_extract(payload,'$.lane_ready_at'),0))) AS ready_at
                 FROM job_queue WHERE run_id=? AND status='deferred'""", (run_id,))
             deferred = waiting['n']
-            if status == 'complete' and deferred:
-                status, reason = 'paused', 'discovery_limited' if discovery_limit else 'cooldown'
-                if reason == 'discovery_limited' and kind == 'market' and count >= 10:
-                    status = 'complete_partial'
-                elif reason == 'cooldown' and count and (kind == 'companies' or count >= 10
-                        or waiting['ready_at'] > time.time() + MARKET_PASS_SECONDS):
-                    status, reason = 'complete_partial', 'source_cooldown'
+            if status == 'complete' and deferred and kind == 'market':
+                if waiting['discovery']:
+                    status, reason = ('complete_partial' if count >= 10 else 'paused'), 'discovery_limited'
+                else:
+                    reason = MARKET_COOLDOWN_EXHAUSTED
+            elif status == 'complete' and deferred:
+                if kind == 'companies':
+                    reason = 'company_sources_limited'
+                else:
+                    status, reason = 'paused', 'cooldown'
             if status == 'complete' and fit_pending:
                 status, reason = 'complete_partial', 'ai_pending'
-            if status == 'complete' and (not self._responded or (kind == 'market' and count < 10)):
+            if status == 'complete' and not reason and (not self._responded or (kind == 'market' and count < 10)):
                 reason = 'sources_exhausted'
-            if kind == 'companies' and status == 'complete':
+            if kind == 'companies' and status == 'complete' and reason != 'company_sources_limited':
                 reason = ('directions_exhausted' if count else
                           'sources_unavailable' if self._unavailable else 'sources_exhausted')
             noun = 'товаров' if kind == 'market' else 'компаний'
@@ -2788,11 +2987,13 @@ class ResearchService:
                        if status in ('complete', 'complete_partial') else 'Работа прервана. Незавершённое исследование сохранено для восстановления.')
             if reason == 'sources_unavailable':
                 message += ' Часть источников не ответила. Причины сохранены в диагностике.'
+            if reason == 'company_sources_limited':
+                message += ' Часть источников временно недоступна. Доступные направления проверены.'
             if status == 'paused':
                 message = f'Исследование продолжится автоматически. Найдено {noun}: {count}.'
             elif reason == 'user':
                 message = f'Поиск отменён. Найденные результаты сохранены. Найдено {noun}: {count}.'
-            if kind == 'companies' and not count and reason in ('sources_unavailable', 'cooldown'):
+            if kind == 'companies' and not count and reason in ('sources_unavailable', 'company_sources_limited'):
                 failures = self.store.query("""SELECT DISTINCT message FROM job_diagnostics
                     WHERE run_id=? AND provider='tavily'""", (run_id,))
                 if failures:
@@ -3279,6 +3480,12 @@ class ResearchService:
             news = bool(result and result.metadata.get('provider') in ('rss', 'gdelt'))
             country = task['country']
             query_topic = (application or {}).get('direction') or task.get('query', '')
+            if procurement and product and not application:
+                term = product['name']
+                localized = local_product_name(normalize_product(term), COUNTRY_LANGUAGES.get(country, 'en'))
+                if not any(matches_product(name, text) for name in {term, localized} if name):
+                    log_market('buyer_procurement_links_skipped', run_id, url=task['url'], links=len(candidates))
+                    return
             if news and not application and candidates and product:
                 # Outbound links of a news article are leads only when the
                 # article itself concerns the product or the searched buyer
@@ -4045,13 +4252,16 @@ class ResearchService:
             return False
         if not market_publication_possible(normalize_search_date(result.published_at, as_of), as_of):
             return False
-        if not (SIGNAL.search(summary) or TRANSACTION.search(summary) or MARKET_HINT.search(summary)
+        # GDELT already searched the body for demand terms and returns the
+        # headline only. Verify its article instead of requiring a repeated
+        # demand phrase in the headline.
+        if not (result.metadata.get('provider') == 'gdelt' or SIGNAL.search(summary)
+                or TRANSACTION.search(summary) or MARKET_HINT.search(summary)
                 or multilingual_market_hint(summary) or re.search(r'\bconsumption\b', summary, re.I)):
             return False
         if matches_product(product, summary) or market_product_kind(product) in market_product_candidates(summary):
             return True
-        localized = local_product_name(product, COUNTRY_LANGUAGES[country])
-        return bool(localized and re.search(rf'\b{re.escape(localized)}\b', summary, re.I))
+        return localized_product_mentioned(product, summary, tuple({COUNTRY_LANGUAGES[country], 'en'}))
 
     @staticmethod
     def _market_candidate(result):

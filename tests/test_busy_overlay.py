@@ -1,6 +1,7 @@
 """Foreground activity stays centered, responsive and safe for dialog actions."""
 import json
 import threading
+import time
 
 import pytest
 from PySide6.QtCore import Qt
@@ -181,14 +182,18 @@ def test_pause_from_current_session_can_be_cancelled_on_its_tab(window, kind, ta
     if pid:
         window.open_product(pid)
     run = window.store.execute("""INSERT INTO job_runs(kind,product_id,status,reason,countries,created_at,updated_at)
-        VALUES(?,?,'complete_partial','source_cooldown',?,?,?)""",
-        (kind, pid, json.dumps(window.countries, ensure_ascii=False), now(), now()))
+        VALUES(?,?,'complete_partial',?,?,?,?)""",
+        (kind, pid, 'source_cooldown' if tab else 'discovery_limited',
+         json.dumps(window.countries, ensure_ascii=False), now(), now()))
     window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,'waiting',?,'deferred')",
                          (run, '{"ready_at":9999999999}'))
     window.restore_research_notices()
     assert window.busy_overlay.isHidden()
     if tab:
         assert 'Нажмите «Найти компании»' in window.company_research_notice.text()
+        retry_at = time.time() + 10
+        monkeypatch.setattr(window.research, 'company_recovery_at', lambda _: retry_at, raising=False)
+        monkeypatch.setattr(window.research, 'resume_market', lambda *_: None, raising=False)
     else:
         assert window.market_research_notice.isHidden()
     def resume(run_id, *_):
@@ -197,6 +202,8 @@ def test_pause_from_current_session_can_be_cancelled_on_its_tab(window, kind, ta
     monkeypatch.setattr(window.research, 'resume_companies' if tab else 'resume_market', resume, raising=False)
     window.start_research(kind, run_id=run)
     qtbot.waitUntil(lambda: not window.workers)
+    if tab:
+        assert window._recovery_run()[0]['ready_at'] == retry_at
     window.tabs.setCurrentIndex(2)
     assert window.busy_overlay.isHidden()
     window.tabs.setCurrentIndex(tab)
@@ -208,6 +215,26 @@ def test_pause_from_current_session_can_be_cancelled_on_its_tab(window, kind, ta
     assert window.busy_overlay.isHidden()
     assert window.store.one('SELECT reason FROM job_runs WHERE id=?', (run,))['reason'] == 'user'
     assert window._recovery_run() is None
+
+
+def test_company_cooldown_without_executable_work_does_not_recover(window, monkeypatch):
+    product_id = window.store.ensure_product('Кофе')['id']
+    window.open_product(product_id)
+    window.tabs.setCurrentIndex(1)
+    run_id = window.store.execute("""INSERT INTO job_runs(kind,product_id,status,reason,countries,created_at,updated_at)
+        VALUES('companies',?,'paused','cooldown',?,?,?)""",
+        (product_id, json.dumps(window.countries, ensure_ascii=False), now(), now()))
+    window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,'waiting',?,'deferred')",
+                         (run_id, '{"phase":"search","provider":"overpass"}'))
+    window._session_research_runs[run_id] = ('companies', tuple(window.countries), product_id)
+    monkeypatch.setattr(window.research, 'company_recovery_at', lambda _: None, raising=False)
+    monkeypatch.setattr(window.research, 'resume_market', lambda *_: None, raising=False)
+    monkeypatch.setattr(window, 'start_research', lambda *args, **kwargs: pytest.fail('Started blocked recovery'))
+    window.restore_research_notices()
+    assert window.busy_overlay.isHidden()
+    assert not window.schedule_recovery() and not window.recovery_timer.isActive()
+    window.recover_research()
+    assert 'Нажмите «Найти компании»' in window.company_research_notice.text()
 
 
 def test_explicitly_cancelled_run_does_not_recover(window, monkeypatch, qtbot):

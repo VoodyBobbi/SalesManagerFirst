@@ -173,15 +173,24 @@ def market_index(facts, countries, as_of):
         # publishers that reported it.
         clusters = defaultdict(set)
         exact_clusters = defaultdict(set)
+        originals, exact_originals = {}, {}
         for item in observed:
             if item['measured'] and type(item['value']) in (int, float) and isfinite(item['value']):
                 key = _evidence_key(item)
                 clusters[key].add(item['publisher'])
+                if item['publisher']:
+                    origin = (item.get('published_at') or item['fact_date'].isoformat(),
+                              item['source_id'], item['publisher'])
+                    originals[key] = min(originals.get(key, origin), origin)
                 if not item.get('approximate'):
                     exact_clusters[key].add(item['publisher'])
+                    if item['publisher']:
+                        exact_originals[key] = min(exact_originals.get(key, origin), origin)
         measured_publishers = sorted({publisher for group in clusters.values() for publisher in group if publisher})
         exact_publishers = sorted({publisher for group in exact_clusters.values() for publisher in group if publisher})
         independent_events = len(clusters)
+        origin_publishers = {entry[2] for entry in originals.values()}
+        exact_origin_publishers = sorted({entry[2] for entry in exact_originals.values()})
         by_product[pid].append({
             'country': country, 'index': index, 'dimensions': dimensions,
             'level': level_inputs,
@@ -194,10 +203,13 @@ def market_index(facts, countries, as_of):
             'independent_events': independent_events,
             'exact_events': len(exact_clusters),
             'exact_publishers': len(exact_publishers),
+            'exact_corroborated': len(exact_origin_publishers) >= 2,
+            'exact_origin_publishers': exact_origin_publishers,
             'approximate': (any(item['approximate'] for item in level_inputs)
                             or any(item.get('approximate') for item in changes)
                             or bool(dimensions and trade and trade['approximate'])),
-            'evidence_quality': _evidence_quality(len(measured_publishers), independent_events),
+            'evidence_quality': _evidence_quality(
+                len(origin_publishers) if independent_events >= 2 else len(measured_publishers), independent_events),
             'evidence_publishers': measured_publishers, 'exact_evidence_publishers': exact_publishers,
             'measured': bool(clusters), 'contradictory': contradictory,
         })
@@ -207,7 +219,7 @@ def market_index(facts, countries, as_of):
         markets.sort(key=lambda item: item['country'])
         contradicts = any(item['contradictory'] for item in markets)
         covered = len(markets) == len(selected_countries)
-        corroborated = all(item['exact_publishers'] >= 2 and item['exact_events'] >= 2 for item in markets)
+        corroborated = all(item['exact_corroborated'] for item in markets)
         confidence = ('высокая' if covered and corroborated and not contradicts
                       and all(item['level'] and not item['approximate'] for item in markets)
                       else 'средняя' if covered and not contradicts

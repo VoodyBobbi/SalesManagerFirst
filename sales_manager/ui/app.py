@@ -29,7 +29,7 @@ from sales_manager.research.market import MARKET_PERIOD_LABEL, import_statistics
 from sales_manager.research.providers import (
     ANONYMOUS_KEYED_PROVIDERS, InvalidKeyError, QuotaError, RateLimitError, close_provider_http,
 )
-from sales_manager.research.reporting import coverage_message, market_summary
+from sales_manager.research.reporting import MARKET_COOLDOWN_REASONS, coverage_message, market_summary
 from sales_manager.research.service import SOURCE_PAUSE_RECOVERY_HOURS
 from sales_manager.storage import Secrets, Store
 from sales_manager.storage.settings_save import apply_settings
@@ -936,7 +936,7 @@ class Window(QMainWindow):
         hidden_recovery = recovery and (not visible_scope or run_id != self._visible_research_run_id(launch_scope))
         background = hidden_recovery or bool(recovery and run_id and self.store.one(
             "SELECT 1 FROM job_runs WHERE id=? AND status='complete_partial' "
-            "AND reason IN ('source_cooldown','discovery_limited')", (run_id,)))
+            "AND reason='discovery_limited'", (run_id,)))
         self._background_research = background
         if not background:
             self.clear_guide()
@@ -1056,10 +1056,18 @@ class Window(QMainWindow):
                 self.market_hint.clear()
             return
         run_id = self._visible_research_run_id(scope)
-        run = self.store.one("""SELECT r.id,r.status,r.reason,EXISTS(SELECT 1 FROM job_queue q
+        run = self.store.one("""SELECT r.id,r.kind,r.status,r.reason,EXISTS(SELECT 1 FROM job_queue q
             WHERE q.run_id=r.id AND q.status IN ('pending','deferred','running')) AS queued
             FROM job_runs r WHERE r.id=?""", (run_id,)) if run_id is not None else None
         if not run or not run['queued'] or run['reason'] == 'user':
+            self.busy_overlay.stop()
+            return
+        if run['kind'] == 'market' and run['reason'] in MARKET_COOLDOWN_REASONS:
+            self.busy_overlay.stop()
+            return
+        if run['kind'] == 'companies' and (run['status'] == 'complete' or (
+                run['reason'] in ('cooldown', 'source_cooldown')
+                and self.research.company_recovery_at(run['id']) is None)):
             self.busy_overlay.stop()
             return
         if run['status'] == 'complete_partial' and run['reason'] not in (
@@ -1124,7 +1132,8 @@ class Window(QMainWindow):
                          'sources_unavailable': 'Часть источников не ответила. '}.get(result.get('reason'), '')
             message = (f'Поиск завершён. {exhausted}Найдено компаний: {count}.' if status in ('complete', 'completed', 'complete_partial') else
                        'Не удалось закончить поиск. Найденные результаты сохранены.')
-            if status in ('paused', 'interrupted') or result.get('reason') in ('user', 'source_cooldown'):
+            if status in ('paused', 'interrupted') or result.get('reason') in (
+                    'user', 'source_cooldown', 'company_sources_limited'):
                 message = result.get('message', message)
             elif result.get('sources_total') and status in ('complete', 'completed', 'complete_partial'):
                 message += coverage_message(result)
@@ -1223,7 +1232,9 @@ class Window(QMainWindow):
                     text = row['message']
                 elif row and row['status'] in ('paused', 'failed', 'running', 'interrupted', 'complete_partial'):
                     text = 'Незавершённый поиск сохранён.'
-                    if self._can_auto_continue(row):
+                    if self._can_auto_continue(row) and (
+                            row['kind'] != 'companies' or row['reason'] not in ('cooldown', 'source_cooldown')
+                            or self.research.company_recovery_at(row['id']) is not None):
                         text += ' Поиск продолжится автоматически.'
                     elif row['kind'].startswith('manual:'):
                         text += ' В меню «Ещё» выберите «Продолжить поиск по ссылке».'
@@ -1271,10 +1282,13 @@ class Window(QMainWindow):
                 r.status IN ('paused','interrupted','failed','running') OR
                 (r.status='complete_partial' AND r.reason IN ('ai_pending','source_cooldown','discovery_limited')) OR
                 (r.status='complete' AND r.kind='market' AND q.status='deferred'))
-            GROUP BY r.id ORDER BY ready_at,r.id DESC""",
+            GROUP BY r.id""",
                                 (f'-{SOURCE_PAUSE_RECOVERY_HOURS} hours', *self._session_research_runs))
+        eligible = []
         for run in runs:
             if not self._can_auto_continue(run):
+                continue
+            if run['kind'] == 'market' and run['reason'] in MARKET_COOLDOWN_REASONS:
                 continue
             if run['kind'] == 'market' and run['reason'] == 'error' and run['id'] != self._market_run_id:
                 continue
@@ -1282,13 +1296,17 @@ class Window(QMainWindow):
             if not countries:
                 continue
             if run['reason'] in ('cooldown', 'source_cooldown') and not run['local_work']:
-                scope = ('market', tuple(self.countries), None) if run['kind'] == 'market' else (
-                    'companies', tuple(self.countries), self.product_id)
+                scope = ('companies', tuple(self.countries), self.product_id)
                 active = run['id'] == self._visible_research_run_id(scope)
                 if not active and (run['old'] or countries != self.countries):
                     continue
-            return run, countries
-        return None
+            if run['kind'] == 'companies' and run['reason'] in ('cooldown', 'source_cooldown'):
+                ready_at = self.research.company_recovery_at(run['id'])
+                if ready_at is None:
+                    continue
+                run['ready_at'] = ready_at
+            eligible.append((run, countries))
+        return min(eligible, key=lambda item: (item[0]['ready_at'], -item[0]['id']), default=None)
 
     def schedule_recovery(self, *, minimum_delay=100):
         if self._closing or not hasattr(self.research, 'resume_market'):

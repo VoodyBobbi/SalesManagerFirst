@@ -139,42 +139,28 @@ def test_market_history_does_not_populate_a_reopened_window(window, monkeypatch,
     assert reopened.statusBar().isHidden()
 
 
-def test_long_source_recovery_refreshes_current_ranking_without_blocking_navigation(window, monkeypatch, qtbot):
-    run_id = saved_market(window, monkeypatch, 'complete_partial', 4)
-    window.store.execute("UPDATE job_runs SET reason='source_cooldown' WHERE id=?", (run_id,))
+@pytest.mark.parametrize('status,reason', [
+    ('complete_partial', 'source_cooldown'),
+    ('complete', 'source_cooldown_exhausted'),
+])
+def test_long_source_cooldown_preserves_ranking_without_waiting(window, monkeypatch, qtbot, status, reason):
+    run_id = saved_market(window, monkeypatch, status, 4)
+    window.store.execute("UPDATE job_runs SET reason=? WHERE id=?", (reason, run_id))
     window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,'deferred')",
                          (run_id, 'later_query', '{"ready_at":9999999999}'))
     window.store.set_setting('research.countries', window.countries)
     monkeypatch.setattr(window.research, 'research_market', lambda countries, *_: {
-        'run_id': run_id, 'status': 'complete_partial', 'ranking': app.market_ranking(window.store, countries)},
+        'run_id': run_id, 'status': status,
+        'message': app.market_summary(window.store, run_id, countries)['message'],
+        'ranking': app.market_ranking(window.store, countries)},
                         raising=False)
     window.start_market()
     qtbot.waitUntil(lambda: not window.workers)
     assert window.market_table.rowCount() == 4
-    assert window.market_research_notice.text().startswith('Поиск приостановлен.')
-    assert window._recovery_run()[0]['id'] == run_id
-    entered, finish = threading.Event(), threading.Event()
-
-    def resume(saved, countries, emit, cancel):
-        assert saved == run_id and countries == ['Россия']
-        entered.set()
-        assert finish.wait(3)
-        window.store.execute("UPDATE job_queue SET status='done' WHERE run_id=?", (run_id,))
-        window.store.execute("UPDATE job_runs SET status='complete',reason='' WHERE id=?", (run_id,))
-        return {'run_id': run_id, 'status': 'complete', 'message': 'Поиск завершён.',
-                'ranking': app.market_ranking(window.store, countries)}
-
-    monkeypatch.setattr(window.research, 'resume_market', resume, raising=False)
-    window.store.execute("UPDATE job_queue SET payload='{}' WHERE run_id=?", (run_id,))
-    window.recover_research()
-    try:
-        qtbot.waitUntil(entered.is_set)
-        assert window.busy_overlay.isVisible() and window.busy_overlay.message.text() == 'Идёт поиск…'
-        assert window.country_button.isEnabled() and window.market_table.rowCount() == 4
-    finally:
-        finish.set()
-        qtbot.waitUntil(lambda: not window.workers)
-        window.recovery_timer.stop()
+    assert window.market_research_notice.text().startswith('Поиск завершён.')
+    assert window._recovery_run() is None
+    assert window.busy_overlay.isHidden()
+    assert window.country_button.isEnabled()
 
 
 def test_paused_manual_url_does_not_intercept_regular_company_search(window, monkeypatch):

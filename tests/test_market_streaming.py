@@ -146,6 +146,31 @@ def test_existing_rss_queue_is_screened_and_resumed(market, monkeypatch):
     assert visited == [url]
 
 
+def test_saved_rss_confirmation_is_resumed_after_time_limit(market, monkeypatch):
+    store, research = market
+    countries = ['Молдова']
+    run_id = store.execute("""INSERT INTO job_runs(kind,status,reason,countries,created_at,updated_at)
+        VALUES('market','paused','discovery_limited',?,?,?)""",
+        (json.dumps(countries, ensure_ascii=False), now(), now()))
+    task = dict(phase='search', provider='rss', query='кофе', country=countries[0], market=True,
+                selected_countries=countries, confirmation_product='кофе', followup='confirm_signal',
+                deferred_reason='time_limit')
+    research._enqueue(run_id, task)
+    store.execute("UPDATE job_queue SET status='deferred' WHERE run_id=?", (run_id,))
+    feed = RSSProvider(lambda url: feed_document(url, []), ['https://publisher.test/feed'])
+    report = SearchResult('https://independent.test/report', 'В Молдове вырос спрос на кофе.', published_at=now())
+    monkeypatch.setattr(research, '_providers', lambda: {'rss': feed})
+    monkeypatch.setattr(feed, 'discover', lambda *args, **kwargs: [report])
+    visited = []
+    monkeypatch.setattr(research, '_market_evidence', lambda result, emit: visited.append(result.url))
+
+    result = research.resume_market(run_id, countries)
+
+    assert result['run_id'] == run_id and result['status'] == 'complete'
+    assert result['diagnostic']['confirmation_pages_checked'] == 1
+    assert visited == [report.url]
+
+
 def test_market_reads_bounded_reserve_after_strong_publications(market, monkeypatch):
     _, research = market
     countries = ['Молдова']
@@ -231,7 +256,8 @@ def test_market_cooling_pages_do_not_starve_discovery(market, monkeypatch):
 
     monkeypatch.setattr(research, '_handle', handle)
     result = research._run('market', None, countries, tasks, {'fixture': object()}, lambda _: None, None)
-    assert result['status'] == 'paused' and result['pending'] == 0
+    assert result['status'] == 'complete' and result['pending'] == 0
+    assert result['reason'] == 'source_cooldown_exhausted'
     assert healthy == ['https://healthy.test/0']
     assert store.one("SELECT COUNT(*) n FROM job_queue WHERE status='deferred'")['n'] == 4
 

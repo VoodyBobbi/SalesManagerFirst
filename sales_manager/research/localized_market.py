@@ -126,6 +126,17 @@ _PRODUCTS_BY_LANGUAGE.update({
     language: {_key(form): product for product, forms in products.items() for form in forms}
     for language, products in _LOCAL_PRODUCT_FORMS.items()
 })
+
+
+def localized_product_mentioned(product, text, languages):
+    """Match complete known forms in a discovery summary."""
+    kind = market_product_kind(product) or _key(product)
+    summary = _key(text)
+    return any(declared == kind and re.search(rf'\b{re.escape(form)}\b', summary)
+               for language in languages
+               for form, declared in _PRODUCTS_BY_LANGUAGE.get(language, {}).items())
+
+
 # Neutral qualifiers may surround a known product without changing its type.
 # An unknown word (for example, "cases") prevents the fallback on purpose.
 _PRODUCT_QUALIFIERS = frozenset('''

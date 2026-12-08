@@ -67,14 +67,15 @@ def test_ten_ranked_products_can_still_use_another_confirmation_provider(tmp_pat
         run = store.execute("INSERT INTO job_runs(kind,status,created_at,updated_at) VALUES('market','running',?,?)",
                             (now(), now()))
         rows = [{'name': f'Товар {i}', 'index_inputs': [{'country': 'Россия', 'index': 65,
-                 'independent_publishers': 1 if i == 0 else 2}]} for i in range(10)]
+                     'exact_corroborated': i != 0}]} for i in range(10)]
         monkeypatch.setattr(module, 'market_ranking', lambda *a, **k: {'rows': rows, 'unscored_groups': []})
         providers = dict(exa=object(), tavily=object())
-        for _ in providers:
+        for _ in range(3):
             assert service._confirm_discovered_market_signals(run, ['Россия'], providers, set())
         assert not service._confirm_discovered_market_signals(run, ['Россия'], providers, set())
         tasks = [json.loads(row['payload']) for row in store.query('SELECT payload FROM job_queue')]
         assert {task['provider'] for task in tasks} == set(providers)
+        assert len({(task['provider'], task['query']) for task in tasks}) == 3
         assert all(task['confirmation_product'] == 'Товар 0' for task in tasks)
     finally:
         store.close()

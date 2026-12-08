@@ -1917,7 +1917,9 @@ def market_ranking(store, countries, limit=10, as_of=None, *, assessment=True, s
         if pid in reviews:
             row['trend'] = reviews[pid]
         result.append(row)
-    preliminary = len(result) < limit or any(row['confidence'] == 'ограниченная' for row in result)
+    preliminary = len(result) < limit or any(
+        row['confidence'] == 'ограниченная' or any(not item['exact_corroborated'] for item in row['index_inputs'])
+        for row in result)
     caption = ('Индекс востребованности — сравнительная оценка по наблюдаемым рыночным данным. '
                '50% соответствует измеренной нейтральной динамике или середине сопоставимой выборки. '
                'При отсутствии измеримого основания индекс не рассчитывается. '

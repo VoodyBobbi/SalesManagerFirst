@@ -49,8 +49,10 @@ def test_refresh_failure_explains_why_no_source_can_run(research, monkeypatch, k
     assert reason in research.provider_status('tavily')['message']
     if kind == 'market':
         assert reason not in result['message']
-    assert result['reason'] == ('cooldown' if error_class is RateLimitError else
-                                'sources_unavailable' if kind == 'companies' else 'sources_exhausted')
+    expected = ({'market': 'source_cooldown_exhausted', 'companies': 'company_sources_limited'}
+                if error_class is RateLimitError else
+                {'market': 'sources_exhausted', 'companies': 'sources_unavailable'})
+    assert result['status'] == 'complete' and result['reason'] == expected[kind]
 
     assert request.call_count == 1
     assert request.call_args.args == ('GET', 'https://api.tavily.com/usage')
@@ -105,7 +107,7 @@ def test_transient_tavily_access_retries_after_cooldown_and_rechecks_free_mode(r
 
     for _ in range(2):
         result = research.research_market(['Россия'])
-        assert result['reason'] == 'cooldown'
+        assert result['reason'] == 'source_cooldown_exhausted'
         assert 'Временное ограничение запросов' in research.provider_status('tavily')['message']
         assert 'Временное ограничение' not in result['message']
     request.assert_called_once()
@@ -130,7 +132,7 @@ def test_transient_tavily_access_retries_after_cooldown_and_rechecks_free_mode(r
 def test_replacement_tavily_key_is_checked_without_inheriting_old_proof(research, monkeypatch):
     request = Mock(side_effect=RateLimitError('Временное ограничение запросов'))
     monkeypatch.setattr(research_module, 'json_http', request)
-    assert research.research_market(['Россия'])['status'] == 'paused'
+    assert research.research_market(['Россия'])['reason'] == 'source_cooldown_exhausted'
     assert 'Временное ограничение' in research.provider_status('tavily')['message']
     status = research.store.get_setting('search.tavily_status')
     research.store.set_setting('search.tavily_status', {**status, 'retry_until': time.time() - 1})
@@ -138,7 +140,7 @@ def test_replacement_tavily_key_is_checked_without_inheriting_old_proof(research
                         lambda name, default='': 'replacement-key' if name == 'tavily_key' else default)
 
     assert 'tavily' in research.configured_sources('market')
-    assert research.research_market(['Казахстан'])['status'] == 'paused'
+    assert research.research_market(['Казахстан'])['reason'] == 'source_cooldown_exhausted'
     assert request.call_count == 2
     assert request.call_args.args == ('GET', 'https://api.tavily.com/usage')
     assert request.call_args.kwargs['headers']['Authorization'] == 'Bearer replacement-key'
@@ -179,7 +181,7 @@ def test_saved_legacy_tavily_failure_retries_only_identifiable_transient_checks(
 
     assert ('tavily' in research.configured_sources('market')) == should_retry
     if should_retry:
-        assert research.research_market(['Россия'])['reason'] == 'cooldown'
+        assert research.research_market(['Россия'])['reason'] == 'source_cooldown_exhausted'
     else:
         with pytest.raises(NoSourcesError):
             research.research_market(['Россия'])

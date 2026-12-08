@@ -5,6 +5,10 @@ from .market import market_ranking
 from .registry import market_source_names
 
 
+MARKET_COOLDOWN_EXHAUSTED = 'source_cooldown_exhausted'
+MARKET_COOLDOWN_REASONS = (MARKET_COOLDOWN_EXHAUSTED, 'source_cooldown', 'cooldown')
+
+
 def source_coverage(store, run_id, *, market=False):
     planned = {row['provider']: row for row in store.query(
         'SELECT provider,live,cached FROM job_source_coverage WHERE run_id=?', (run_id,))}
@@ -59,8 +63,11 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
                                "AND json_valid(message) ORDER BY id DESC LIMIT 1", (run_id,))
         if diagnostic:
             outcome = json.loads(diagnostic['message']).get('outcome')
-    background = state == 'complete_partial' and reason in ('source_cooldown', 'discovery_limited') and deferred and not pending
-    if (pending or deferred) and state in ('complete', 'complete_partial') and not background:
+    cooling = state in ('complete', 'complete_partial', 'paused') and reason in MARKET_COOLDOWN_REASONS and not pending
+    background = state == 'complete_partial' and reason == 'discovery_limited' and deferred and not pending
+    if cooling:
+        state = 'complete'
+    if (pending or deferred) and state in ('complete', 'complete_partial') and not (background or cooling):
         state = 'paused' if deferred and not pending else 'interrupted'
         if state == 'paused':
             reason = 'cooldown'
@@ -68,8 +75,7 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
         message = f'Идёт исследование. Найдено товаров: {count} из 10.' + coverage_message(coverage)
     elif background:
         message = f'Результаты доступны. Найдено товаров: {count}.' + coverage_message(coverage)
-        if reason == 'discovery_limited':
-            message += ' Сохранённые запросы продолжатся в фоне.'
+        message += ' Сохранённые запросы продолжатся в фоне.'
     elif state == 'paused' and reason in ('cooldown', 'discovery_limited'):
         message = f'Исследование продолжается. Найдено товаров: {count}.' + coverage_message(coverage)
     elif state in ('paused', 'interrupted', 'failed'):
@@ -81,13 +87,17 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
         message += coverage_message(coverage)
     elif state in ('complete', 'complete_partial'):
         state = 'complete'
-        exhausted = not deferred and (reason == 'sources_exhausted' or (outcome is None and count < 10))
+        exhausted = cooling or (not deferred and (reason == 'sources_exhausted' or (outcome is None and count < 10)))
         message = 'Поиск завершён. ' + ('Доступные источники исчерпаны. ' if exhausted else '')
         message += f'Найдено товаров: {count}.'
+        if cooling:
+            message += ' Часть источников временно ограничила доступ или не ответила.'
         if 0 < count < 10:
             message += ' Для полного рейтинга недостаточно достоверных данных.'
         elif outcome == 'regional_coverage_incomplete':
             message += ' В рейтинге представлены данные только по части выбранных регионов.'
+        elif outcome == 'limited_corroboration':
+            message += ' Для части товаров пока недостаточно независимых подтверждений.'
         if not count:
             detail = {'no_qualifying_facts': ' Подходящих товаров по полученным данным нет.',
                       'no_source_data': ' Доступные источники не вернули публикаций.',

@@ -60,7 +60,8 @@ def test_adapter_backoff_survives_restarts_and_preserves_healthy_and_deferred_wo
                 assert result['run_id'] == saved_run
                 recovered = True
             saved_run = result['run_id']
-            assert result['status'] == 'paused'
+            assert result['status'] == 'complete'
+            assert result['reason'] == 'source_cooldown_exhausted'
             assert result['deferred'] > 0
             assert store.one("SELECT COUNT(*) n FROM job_queue WHERE status='skipped'")['n'] == 0
             ready = store.one("""SELECT MIN(ready) ready FROM (
@@ -70,7 +71,7 @@ def test_adapter_backoff_survives_restarts_and_preserves_healthy_and_deferred_wo
         finally:
             store.close()
         passed_seconds += max(0, ready - clock.time()) + 1
-    assert recovered and result['status'] == 'paused'
+    assert recovered and result['status'] == 'complete'
     assert ADAPTER_MAX_FAILURES <= broken.search.call_count < len(tasks)
     assert healthy.search.call_count == 8
 
