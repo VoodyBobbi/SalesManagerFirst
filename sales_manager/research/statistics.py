@@ -1,12 +1,14 @@
 """Read attributable product measurements from public reports and registers."""
 from collections import defaultdict
 from contextlib import contextmanager
+import json
 import math
 import re
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
+from pathlib import Path
 from unicodedata import combining, normalize
 from urllib.parse import urlencode, urljoin, urlsplit
 from xml.etree.ElementTree import ParseError
@@ -34,13 +36,6 @@ class RetailTable:
 
 
 @dataclass(frozen=True)
-class RetailIndexSnapshot:
-    year: int
-    sha256: str
-    rows: tuple[tuple[int, str, str], ...]
-
-
-@dataclass(frozen=True)
 class RetailIndexReport:
     url: str
     country: str
@@ -49,7 +44,6 @@ class RetailIndexReport:
     scope: str
     pages: tuple[int, ...]
     alternate_url: str = ''
-    snapshot: RetailIndexSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -140,17 +134,6 @@ _TAJ_RETAIL_REPORT = RetailIndexReport(
     'индексы физического объема реализации товаров народного потребления',
     'негосударственный сектор', (24, 26, 28, 30),
     'https://stat.tj/wp-content/uploads/2026/11/sbornik-torgovlya-i-uslug-35-solagi-2026-s.pdf',
-    # Published 2025 table cells, read from the linked PDF. Agency on
-    # Statistics under the President of Tajikistan, CC BY 4.0.
-    RetailIndexSnapshot(2025, '82388ad5ff28a6e829ee3df854aa7c543872c89740dc853cd36f521fdeb47fff', (
-        (24, 'растительное масло', '101,8'), (24, 'Сыр', '113,8'),
-        (26, 'Яйца и яйцепродукты', '104,8'), (26, 'Сахар', '127,3'), (26, 'Чай натуральный', '117,0'),
-        (26, 'Соль', '117,2'), (26, 'Мука', '132,4'), (26, 'Макаронные изделия', '124,3'),
-        (26, 'Картофель', '106,6'), (26, 'Овощи', '101,8'), (26, 'Безалкогольные напитки', '114,7'),
-        (28, 'шелковые ткани', '135,9'), (28, 'льняные ткани', '150,4'), (28, 'Обувь – всего', '129,1'),
-        (28, 'Мыло хозяйственное', '128,9'), (28, 'Мыло туалетное', '128,9'), (28, 'Галантерея', '130,2'),
-        (30, 'Мебель', '129,4'), (30, 'Ковры и ковровые изделия', '137,5'), (30, 'Ювелирные изделия', '125,2'),
-    )),
 )
 _UZ_MARKET_REPORT = PublishedSalesReport(
     'https://www.moysklad.uz/poleznoe/marketplejsy/samye-prodavaemye-tovary-i-perspektivnie-nishi-na-uzum-market/',
@@ -206,6 +189,72 @@ STATISTICS_SOURCES = {source.url: source for source in (
     replace(_MD_CONTRACT_REGISTER, url=_MD_ARCHIVE),
     _TM_EXCHANGE_REGISTER, _UZ_TRADE_WORKBOOK,
 )}
+
+# Existing databases keep the earlier label; newly stored snapshots use the
+# second one. Both must stay readable so verified history is never discarded.
+STATISTICS_SNAPSHOT_PREFIXES = ('Встроенный исторический снимок · ',
+                                'Проверенный снимок из хранилища · ')
+
+
+def statistics_kind(source):
+    for name, source_type in (('retail_index', RetailIndexReport), ('retail_table', RetailTable),
+                              ('published_sales', PublishedSalesReport),
+                              ('annual_indicator', AnnualIndicator),
+                              ('contract_register', ContractRegister),
+                              ('exchange_register', ExchangeRegister),
+                              ('trade_workbook', TradeWorkbookRegister)):
+        if isinstance(source, source_type):
+            return name
+    return ''
+
+
+def statistics_snapshot_period(source, facts):
+    """The statistical period of a successful extraction, independent of source."""
+    if not facts:
+        return ''
+    period = next(iter(facts.values()))[0].get('period') or ''
+    if isinstance(source, PublishedSalesReport) and '/' in period:
+        return period.split('/', 1)[1]
+    return period
+
+
+def statistics_snapshot_current(kind, period, as_of):
+    """Use stored data only while it still describes the required period."""
+    if kind in ('retail_index', 'retail_table', 'annual_indicator', 'contract_register'):
+        if not re.fullmatch(r'20\d{2}', period):
+            return False
+        return period == str(as_of.year - 1) if kind == 'retail_index' else int(period) >= as_of.year - 1
+    if kind == 'published_sales':
+        try:
+            sample = date.fromisoformat(period)
+        except (TypeError, ValueError):
+            return False
+        return as_of - timedelta(days=366) <= sample <= as_of
+    if kind in ('exchange_register', 'trade_workbook'):
+        try:
+            first, last = (date.fromisoformat(value) for value in period.split('/', 1))
+        except (AttributeError, ValueError):
+            return False
+        window = 10 if kind == 'trade_workbook' else 7
+        return first <= last and as_of - timedelta(days=window) <= last <= as_of
+    return False
+
+
+def statistics_seed():
+    """Verified historical extractions shipped as data, not as source constants."""
+    try:
+        payload = json.loads(Path(__file__).with_name('statistics_seed.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return ()
+    snapshots = payload.get('snapshots') if isinstance(payload, dict) else None
+    if not isinstance(snapshots, list):
+        return ()
+    required = ('source_key', 'country', 'kind', 'document_url', 'title', 'period', 'provenance')
+    return tuple(item for item in snapshots
+                 if isinstance(item, dict) and all(isinstance(item.get(key), str) and item.get(key)
+                                                   for key in required)
+                 and isinstance(item.get('facts'), dict) and item['facts'])
+
 
 
 def _statistical_document(source, url):
@@ -534,20 +583,6 @@ def _index_excerpt_fact(report, excerpt):
     return product, dict(metric='sales_growth' if change > 0 else 'demand_decline', value=change,
                          unit='percent', period=match['year'], country=report.country, published_at='',
                          excerpt=excerpt, measured=True)
-
-
-def retail_index_snapshot_facts(source, as_of):
-    snapshot = source.snapshot
-    if snapshot is None or snapshot.year != as_of.year - 1:
-        return {}
-    facts = {}
-    for page, label, value in snapshot.rows:
-        excerpt = (f'Физический объём розничных продаж · {source.country} · {snapshot.year} · '
-                   f'{label} · {value} % к предыдущему году · {source.scope} · стр. {page}')
-        if parsed := _index_excerpt_fact(source, excerpt):
-            product, fact = parsed
-            facts[product] = [fact]
-    return facts
 
 
 def _retail_index_rows(report, page_number, previous, current, as_of):

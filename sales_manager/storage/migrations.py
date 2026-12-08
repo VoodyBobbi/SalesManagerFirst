@@ -263,11 +263,30 @@ CREATE TABLE protected_credentials(
 ) WITHOUT ROWID;
 '''
 
+STATISTICS_SNAPSHOTS = '''
+CREATE TABLE statistics_snapshots(
+    id INTEGER PRIMARY KEY,
+    source_key TEXT NOT NULL,
+    country TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    document_url TEXT NOT NULL,
+    title TEXT NOT NULL,
+    period TEXT NOT NULL,
+    published_at TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL DEFAULT '',
+    facts TEXT NOT NULL,
+    provenance TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    UNIQUE(source_key,document_url,period)
+);
+CREATE INDEX statistics_snapshots_lookup ON statistics_snapshots(country,kind,fetched_at DESC,id DESC);
+'''
+
 MIGRATIONS = {1: SCHEMA, 2: MARKET_AND_FIT, 3: MARKET_SOURCES, 4: PREDICTABLE_ACTIONS,
               5: MARKET_PROGRESS, 6: COMPANY_LOCATIONS, 7: USAGE_ACCOUNTING, 8: MAIL_DELIVERY_AND_OPT_OUT,
               9: LEGACY_OUTBOUND_RESERVATION, 10: RESUMABLE_REVIEWS_AND_COVERAGE, 11: EMPTY_REVIEW_EXPIRY,
               12: MAIL_REPLY_REVIEW, 13: SCOPED_COMPANY_RESULTS, 14: GMAIL_ONLY, 15: MARKET_APPROXIMATIONS,
-              16: PROTECTED_CREDENTIALS}
+              16: PROTECTED_CREDENTIALS, 17: STATISTICS_SNAPSHOTS}
 
 def migrate(connection):
     current = connection.execute('PRAGMA user_version').fetchone()[0]

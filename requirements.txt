@@ -16,6 +16,7 @@ openpyxl==3.1.5
 xlrd==2.0.2
 pypdf==7.2.0
 defusedxml==0.7.1
+phonenumbers==9.0.45
 
 # Тестирование и сборка (PyInstaller — основной способ, Nuitka — дополнительный)
 pytest==9.0.1

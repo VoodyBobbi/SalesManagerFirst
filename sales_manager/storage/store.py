@@ -365,6 +365,38 @@ class Store:
     def set_setting(self, key, value):
         self.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, json.dumps(value, ensure_ascii=False)))
 
+    def save_statistics_snapshot(self, *, source_key, country, kind, document_url, title, period,
+                                 facts, provenance, published_at='', sha256=''):
+        """Keep a verified extraction so a temporary source failure does not erase useful data."""
+        self.execute(
+            '''INSERT INTO statistics_snapshots(source_key,country,kind,document_url,title,period,
+               published_at,sha256,facts,provenance,fetched_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(source_key,document_url,period) DO UPDATE SET
+               country=excluded.country,kind=excluded.kind,title=excluded.title,
+               published_at=excluded.published_at,sha256=excluded.sha256,facts=excluded.facts,
+               provenance=excluded.provenance,fetched_at=excluded.fetched_at''',
+            (source_key, country, kind, document_url, title, period, published_at, sha256,
+             json.dumps(facts, ensure_ascii=False, sort_keys=True), provenance, now()))
+
+    def keep_statistics_snapshot(self, **snapshot):
+        """Keep packaged verified data, but never replace a fresher extraction."""
+        existing = self.one('SELECT id FROM statistics_snapshots '
+                            'WHERE source_key=? AND document_url=? AND period=?',
+                            (snapshot['source_key'], snapshot['document_url'], snapshot['period']))
+        if existing is None:
+            self.save_statistics_snapshot(**snapshot)
+
+    def latest_statistics_snapshot(self, country, kind):
+        row = self.one('SELECT * FROM statistics_snapshots WHERE country=? AND kind=? '
+                       'ORDER BY fetched_at DESC,id DESC LIMIT 1', (country, kind))
+        if row is None:
+            return None
+        try:
+            row['facts'] = json.loads(row['facts'])
+        except (ValueError, TypeError, UnicodeDecodeError):
+            return None
+        return row
+
     def set_company_fit_manual(self, product_id, company_id, status, reason):
         """Save a user's fit decision independently of permission to send mail."""
         if status not in ('FIT', 'NOT_FIT', 'INSUFFICIENT_EVIDENCE'):

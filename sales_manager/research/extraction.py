@@ -4,18 +4,18 @@ import re
 from itertools import groupby
 from urllib.parse import unquote, urljoin, urlsplit
 
+import phonenumbers
 from bs4 import BeautifulSoup, NavigableString, Tag
+from phonenumbers import NumberParseException, PhoneNumberFormat
+
 from sales_manager.core.contacts import LOCAL_PART, ascii_domain, is_contact_email, normalize_email
+from .geography import COUNTRY_CODES
 
 EMAIL_RE = re.compile(rf'(?<![\w.+\u0300-\u036f-]){LOCAL_PART}@(?:[^\W_][\w-]*\.)+[^\W_][\w-]*(?![\w-]|\.[\w-])', re.I)
-PHONE_RE = re.compile(r'(?<![\w+])(?:\+\d[\d ()\-.]{8,24}\d|8[ (\-][\d ()\-.]{8,23}\d)(?!\w)')
-RU_PHONE_RE = re.compile(
-    r'(?<![\w+])(?:\([3489][0-9]{2}\)[ \u00a0-]*|[3489][0-9]{2}[ \u00a0-])'
-    r'[0-9]{3}[ \u00a0-][0-9]{2}[ \u00a0-][0-9]{2}(?!\w)')
-LABELLED_PHONE_RE = re.compile(
-    r'\b(?:тел(?:ефон)?|моб|phone)[.: \u00a0]+([3489][0-9]{9})(?!\w)', re.I)
 NON_PHONE_LABEL_RE = re.compile(
-    r'\b(?:ИНН|ОГРНИП|ОГРН|КПП|артикул|SKU|код|ID)\s*[№:#=-]?\s*$', re.I)
+    r'\b(?:ИНН|ОГРНИП|ОГРН|КПП|БИК|КБК|ОКПО|артикул|SKU|код|ID|р/с|расч[её]тный\s+сч[её]т|'
+    r'сч[её]т|договор\s*№|паспорт)\s*[№:#=-]?\s*$', re.I)
+_NON_PHONE_AFTER_RE = re.compile(r'^\s*(?:руб|₽|%|шт|кг|мм|см|м\b|год|г\.)', re.I)
 INN_RE = re.compile(r'\bИНН\s*[:№]?\s*(\d{10}|\d{12})\b', re.I)
 DEVELOPER_LABEL = r'\b(?:разработк[аи]|создани[ея]|дизайн)\s+(?:этого\s+)?сайт\w*\b'
 DEVELOPER_CREDIT = r'\b(?:разработчик\w*\s+(?:этого\s+)?сайт\w*|сайт\s+(?:разработан|создан))\b'
@@ -38,8 +38,11 @@ HEADINGS = {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}
 TEXT_BLOCKS = HEADINGS | {'blockquote', 'dd', 'dt', 'p', 'title', 'tr'}
 LISTS = {'ol', 'ul'}
 AGGREGATOR_DOMAINS = {'wikipedia.org', 'wikidata.org', 'openstreetmap.org', '2gis.ru',
-                      '2gis.kz', 'yandex.ru', 'google.com', 'avito.ru', 'allbiz.ru',
+                      '2gis.kz', '2gis.tj', '2gis.kg', '2gis.uz', '2gis.az', '2gis.by',
+                      '2gis.am', '2gis.md', 'catalog.tj', 'yandex.ru', 'google.com',
+                      'avito.ru', 'allbiz.ru',
                       'all.biz', 'flagma.ru', 'flagma.kz', 'rusprofile.ru', 'list-org.com',
+                      'navigator.sk.ru', 'reestr.digital.gov.ru', 'whatsapp.com', 'wa.me',
                       'tass.ru', 'ria.ru', 'rbc.ru', 'kommersant.ru', 'vc.ru', 'dzen.ru',
                       'ozon.ru', 'wildberries.ru', 'megamarket.ru', 'aliexpress.ru',
                       'kaspi.kz', 'satu.kz', 'prom.ua', 'deal.by', 'cnews.ru', 'retail.ru',
@@ -119,30 +122,134 @@ def emails_in(text):
     return sorted({normalize_email(e) for e in EMAIL_RE.findall(text)
                    if is_contact_email(e) and not e.casefold().endswith(('.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp'))})
 
-def phone_normalize(value, country=''):
-    value = unquote(str(value)).split(';')[0]
-    digits = re.sub(r'[^0-9]', '', value)
-    if not 10 <= len(digits) <= 15:
+def _phone_region(country):
+    return COUNTRY_CODES.get(country, '')
+
+
+_POSSIBLE_FALLBACK_REGIONS = {'TJ'}
+
+
+def _parse_phone(value, country='', *, allow_possible=False):
+    """Return E.164 only for a valid number of the known country or an explicit +."""
+    raw = unquote(str(value or '')).strip()
+    raw = re.split(r'[;?]', raw, 1)[0].strip()
+    if raw.casefold().startswith('tel:'):
+        raw = raw[4:].strip()
+    if not raw or not re.search(r'\d', raw):
         return ''
-    entered_international = value.strip().startswith('+')
-    if country == 'Россия' and not entered_international:
-        if len(digits) == 10 and digits[0] in '3489':
-            return '+7' + digits
-        if len(digits) == 11 and digits[0] in '78':
-            return '+7' + digits[1:]
-    return ('+' if entered_international else '') + digits
+    raw = raw.replace(' ', ' ').strip(' .,;:')
+    if raw.startswith('00'):
+        raw = '+' + raw[2:]
+    region = _phone_region(country)
+    digits = re.sub(r'\D', '', raw)
+    attempts = []
+    if region:
+        attempts.append((raw, region, False))
+        # libphonenumber keeps the domestic trunk prefix 8 in the national
+        # number for these plans; the national significant number is 9 digits.
+        if region in ('UZ', 'TJ') and len(digits) == 10 and digits[0] == '8':
+            code = phonenumbers.country_code_for_region(region)
+            if code:
+                attempts.append(('+%d%s' % (code, digits[1:]), None, True))
+        # 8XXXXXXXXXX is the Russian national format; the leading 8 is the
+        # trunk prefix and must become +7 rather than a country code.
+        if region == 'RU' and len(digits) == 11 and digits[0] == '8':
+            attempts.append(('+7' + digits[1:], None, True))
+    if raw.startswith('+'):
+        attempts.append((raw, None, True))
+    possible = ''
+    for candidate, code, explicit in attempts:
+        try:
+            number = phonenumbers.parse(candidate, code)
+        except NumberParseException:
+            continue
+        if phonenumbers.is_valid_number(number):
+            return phonenumbers.format_number(number, PhoneNumberFormat.E164)
+        if possible or not phonenumbers.is_possible_number(number):
+            continue
+        # Some fixed-line plans have incomplete metadata. A merely possible
+        # number is kept only when the value is explicitly marked, carries an
+        # international prefix, or belongs to such a plan.
+        if explicit or (allow_possible and region in _POSSIBLE_FALLBACK_REGIONS):
+            possible = phonenumbers.format_number(number, PhoneNumberFormat.E164)
+    return possible
+
+
+def phone_normalize(value, country=''):
+    normalized = _parse_phone(value, country, allow_possible=True)
+    if normalized:
+        return normalized
+    # Keep an already-international value even when its plan is not in the
+    # metadata, but never invent a country prefix for a local number.
+    raw = unquote(str(value or '')).split(';')[0].strip()
+    digits = re.sub(r'[^0-9]', '', raw)
+    if raw.startswith('+') and 10 <= len(digits) <= 15:
+        return '+' + digits
+    return ''
+
+
+_DIGIT_RUN_RE = re.compile(r'\d+')
+_PHONE_GAP_RE = re.compile(r'[\s().\-‐-―/]{0,4}\Z')
+_PHONE_LABEL_RE = re.compile(
+    r'(?:тел(?:ефон)?|моб(?:ильный)?|phone|tel|whatsapp|viber)\s*[.:№#-]?\s*$', re.I)
+
+
+def _phone_spans(text, country):
+    """Yield maximal phone-like spans without merging two adjacent numbers."""
+    runs = list(_DIGIT_RUN_RE.finditer(text))
+    index = 0
+    while index < len(runs):
+        start = runs[index].start()
+        prefix = start
+        while prefix > 0 and text[prefix - 1] in '+(':
+            prefix -= 1
+        if prefix > 0 and (text[prefix - 1].isalnum() or text[prefix - 1] in '_-'):
+            index += 1
+            continue
+        spans = [(prefix, runs[index].end(), len(runs[index].group()))]
+        end = runs[index].end()
+        digits = len(runs[index].group())
+        following = index + 1
+        while following < len(runs) and following - index <= 6:
+            gap = text[end:runs[following].start()]
+            if not _PHONE_GAP_RE.fullmatch(gap):
+                break
+            digits += len(runs[following].group())
+            if digits > 15:
+                break
+            end = runs[following].end()
+            spans.append((prefix, end, digits))
+            following += 1
+        before = text[max(0, prefix - 48):prefix]
+        after = text[end:end + 12]
+        if NON_PHONE_LABEL_RE.search(before) or _NON_PHONE_AFTER_RE.search(after):
+            while index < len(runs) and runs[index].start() < end:
+                index += 1
+            continue
+        grouped = bool(re.search(r'[\s().+\-‐-―/]', text[prefix:end]))
+        best = None
+        if grouped or _PHONE_LABEL_RE.search(before):
+            for span_start, span_end, count in spans:
+                if count < 7:
+                    continue
+                raw = text[span_start:span_end]
+                if _parse_phone(raw, country):
+                    best = (span_start, span_end, raw)
+        if best:
+            yield best[2]
+            while index < len(runs) and runs[index].start() < best[1]:
+                index += 1
+        else:
+            while index < len(runs) and runs[index].start() < end:
+                index += 1
 
 
 def phones_in(text, country):
-    explicit = list(PHONE_RE.finditer(text))
-    phones = [match[0] for match in explicit]
-    if country in ('', 'Россия'):
-        for match in RU_PHONE_RE.finditer(text):
-            if (not any(item.start() <= match.start() < item.end() for item in explicit)
-                    and not NON_PHONE_LABEL_RE.search(text[max(0, match.start() - 30):match.start()])):
-                phones.append(match[0])
-        phones.extend(LABELLED_PHONE_RE.findall(text))
-    return phones
+    """Extract phones with a country-aware parser, not country-specific regexes."""
+    text = str(text or '')
+    current_country = country
+    return list(dict.fromkeys(_phone_spans(text, current_country)))
+
 
 
 def parse_feed(xml, url, country='', *, include_full_text=False):
@@ -441,7 +548,10 @@ def _page_contacts_and_legal_ids(soup, country, site_domain, qualified_only=Fals
         developer_emails.update(emails_in(' '.join(snippets['developer'])))
         excluded_emails.update(emails_in(' '.join(snippets['other'])))
         own_text = ' '.join(snippets[''] + snippets['own'])
-        phone_values.update(raw for raw in own_tel + phones_in(own_text, country) if phone_normalize(raw))
+        # Keep raw candidates: the organisation's country is resolved later and
+        # may differ from the search result's country.
+        phone_values.update(own_tel)
+        phone_values.update(phones_in(own_text, country))
     phones = {value for raw in phone_values if (value := phone_normalize(raw, country))}
     own_emails = emails - developer_emails - excluded_emails
     return (sorted(own_emails), sorted(phones), sorted(phone_values), sorted(developer_emails - own_emails),

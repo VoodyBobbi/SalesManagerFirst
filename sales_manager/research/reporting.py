@@ -1,5 +1,7 @@
 """Durable, user-facing market totals; transport details belong to diagnostics."""
 import json
+import time
+from datetime import datetime
 
 from .market import market_ranking
 from .registry import market_source_names
@@ -45,16 +47,27 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
     if count is None:
         count = len(rows)
     pending = rss_remaining = deferred = 0
+    paused_until = 0
     if run:
         queue = store.one("""SELECT
             COALESCE(SUM(status IN ('pending','running')),0) AS pending,
             COALESCE(SUM(status='deferred'),0) AS deferred,
+            MIN(CASE WHEN status='deferred' THEN MAX(COALESCE(json_extract(payload,'$.ready_at'),0),
+                COALESCE(json_extract(payload,'$.lane_ready_at'),0)) END) AS ready_at,
             COALESCE(SUM(CASE WHEN status IN ('pending','running') AND json_valid(payload)
             THEN COALESCE(json_array_length(payload,'$.rss_remaining'),
                  MAX(0, COALESCE(json_extract(payload,'$.entries_selected'),0) -
                         COALESCE(json_extract(payload,'$.cursor'),0))) END),0) AS rss_remaining
             FROM job_queue WHERE run_id=?""", (run_id,))
         pending, rss_remaining, deferred = queue['pending'], queue['rss_remaining'], queue['deferred']
+        # A provider-wide pause outlives the task that hit it, so the next
+        # allowed check is the later of the task and the provider pause.
+        paused = store.one("SELECT json_extract(value,'$.retry_until') AS retry_until FROM settings "
+                           "WHERE key='search.gdelt_pause' AND json_valid(value)")
+        paused_until = (paused['retry_until'] or 0) if paused else 0
+        ready_at = max(queue['ready_at'] or 0, paused_until)
+    else:
+        ready_at = 0
     state = status or (run['status'] if run else 'idle')
     if reason is None:
         reason = run['reason'] if run else ''
@@ -87,11 +100,16 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
         message += coverage_message(coverage)
     elif state in ('complete', 'complete_partial'):
         state = 'complete'
-        exhausted = cooling or (not deferred and (reason == 'sources_exhausted' or (outcome is None and count < 10)))
+        exhausted = not cooling and not deferred and (
+            reason == 'sources_exhausted' or (outcome is None and count < 10))
         message = 'Поиск завершён. ' + ('Доступные источники исчерпаны. ' if exhausted else '')
         message += f'Найдено товаров: {count}.'
         if cooling:
-            message += ' Часть источников временно ограничила доступ или не ответила.'
+            # Coverage stayed limited by a pause, so do not claim exhaustive results.
+            message += ' Охват ограничен: часть источников временно ограничила доступ или не ответила.'
+            moment = datetime.fromtimestamp(ready_at) if 0 < ready_at - time.time() <= 7 * 86400 else None
+            if moment:
+                message += f' Следующая проверка после {moment:%d.%m в %H:%M}.'
         if 0 < count < 10:
             message += ' Для полного рейтинга недостаточно достоверных данных.'
         elif outcome == 'regional_coverage_incomplete':
@@ -107,5 +125,6 @@ def market_summary(store, run_id, countries, status=None, *, count=None, reason=
         message += coverage_message(coverage)
     else:
         message = ''
-    return dict(run_id=run_id, status=state, count=count, pending=pending, rss_remaining=rss_remaining, deferred=deferred,
+    return dict(run_id=run_id, status=state, count=count, pending=pending, rss_remaining=rss_remaining,
+                deferred=deferred, next_check_at=ready_at if cooling else 0,
                 message=message, **coverage)

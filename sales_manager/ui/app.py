@@ -109,8 +109,23 @@ def spin(minimum, maximum, value):
     return item
 
 
+APP_USER_MODEL_ID = 'Argon.SalesManagerFirst'
+
+
+def configure_windows_identity():
+    """Give Windows a stable taskbar identity, independent of the build path."""
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except (AttributeError, OSError):
+        pass
+
+
 def configure_application(application):
     """Apply one theme to windows, popups and dialogs in every launch mode."""
+    configure_windows_identity()
     application.setApplicationName('SalesManagerFirst')
     application.setOrganizationName('Argon')
     application.setApplicationVersion(__version__)
@@ -126,6 +141,9 @@ class Window(QMainWindow):
     def __init__(self, store=None, secrets=None):
         super().__init__()
         configure_application(QApplication.instance())
+        # Windows may ignore the application default for a native top-level
+        # window; set the same icon explicitly so the taskbar never loses it.
+        self.setWindowIcon(QApplication.instance().windowIcon())
         self.store = store or Store(defer_legacy_review=True)
         self.secrets = secrets or Secrets(self.store, defer_restriction=True)
         self.research = ResearchService(self.store, self.secrets)
@@ -1752,21 +1770,26 @@ class Window(QMainWindow):
     def _source_action(name, state, key):
         status = state.get('status')
         if status == InvalidKeyError.status:
-            return 'Неверный API-ключ'
-        if status == QuotaError.status:
-            return {'tavily': 'Кредиты исчерпаны', 'firecrawl': 'Кредиты исчерпаны',
-                    'exa': 'Кредиты исчерпаны', 'jina': 'Токены закончились'}.get(name, 'Лимит запросов исчерпан')
-        if status == 'Нет ключа' or (name in KEYED_SOURCES and name not in ANONYMOUS_KEYED_PROVIDERS and not key):
-            return 'Введите API-ключ'
-        if status == 'Отключён: оплата не проверена':
-            return 'Бесплатный доступ не подтверждён'
-        if status == 'Коммерческий доступ не подтверждён':
-            return status
-        if status == RateLimitError.status:
-            return 'Временное ограничение запросов'
-        if not status or status == 'Не проверен':
-            return 'Нажмите «Проверить»'
-        return 'Источник недоступен'
+            action = 'Неверный API-ключ'
+        elif status == QuotaError.status:
+            action = {'tavily': 'Кредиты исчерпаны', 'firecrawl': 'Кредиты исчерпаны',
+                      'exa': 'Кредиты исчерпаны', 'jina': 'Токены закончились'}.get(name, 'Лимит запросов исчерпан')
+        elif status == 'Нет ключа' or (name in KEYED_SOURCES and name not in ANONYMOUS_KEYED_PROVIDERS and not key):
+            action = 'Введите API-ключ'
+        elif status == 'Отключён: оплата не проверена':
+            action = 'Бесплатный доступ не подтверждён'
+        elif status == 'Коммерческий доступ не подтверждён':
+            action = status
+        elif status == RateLimitError.status:
+            action = 'Временное ограничение запросов'
+        elif not status or status == 'Не проверен':
+            action = 'Нажмите «Проверить»'
+        else:
+            action = 'Источник недоступен'
+        retry_until = state.get('retry_until') or 0
+        if isinstance(retry_until, (int, float)) and retry_until > time.time():
+            action += ' · следующая проверка ' + datetime.fromtimestamp(retry_until).strftime('%d.%m в %H:%M')
+        return action
 
     def update_search_usage(self):
         self.search_usage_timer.stop()
@@ -1781,7 +1804,13 @@ class Window(QMainWindow):
             checking = name in self._source_probes
             working = state.get('status') in ('Работает', 'Нет результатов') and bool(state.get('checked_at'))
             if name in self._source_probe_errors:
-                working, action = False, 'Источник недоступен'
+                working = False
+                retry_until = state.get('retry_until') or 0
+                # A refused probe during a provider pause must still explain the
+                # reason and the next allowed check, not a generic failure.
+                action = (self._source_action(name, state, keys.get(name))
+                          if isinstance(retry_until, (int, float)) and retry_until > time.time()
+                          else 'Источник недоступен')
             else:
                 action = self._source_action(name, state, keys.get(name))
             self._show_probe_status(widget, checking, working, action)

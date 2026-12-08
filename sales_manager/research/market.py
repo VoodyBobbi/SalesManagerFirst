@@ -26,7 +26,7 @@ from .normalization import (ALIASES, MARKET_ALIASES, branch_identity, clean_text
                             market_product_candidates, market_product_kind, normalize_product,
                             product_candidates, product_phrase, validate_product_name)
 from .extraction import domain_of
-from .statistics import is_statistics_url, validate_retail_excerpt
+from .statistics import STATISTICS_SNAPSHOT_PREFIXES, is_statistics_url, validate_retail_excerpt
 
 SENTENCE_BOUNDARY = (r'(?<!тыс\.)(?<!млн\.)(?<!млрд\.)(?<!руб\.)(?<!шт\.)'
                      r'(?<!\bг\.)(?<!\bгг\.)(?<!\bкв\.)(?<=[.!?])\s+|[\r\n]+')
@@ -1504,7 +1504,7 @@ def measurement_basis(item):
     measure = (f"{METRICS.get(item['metric'], item['metric'])}: {qualifier}{_format_number(item['value'])} "
                f"{UNITS.get(item['unit'], item['unit'])}")
     historical = next((line for line in (item.get('text') or '').splitlines()
-                       if line.startswith('Встроенный исторический снимок · ')), '')
+                       if line.startswith(STATISTICS_SNAPSHOT_PREFIXES)), '')
     return ' · '.join(part for part in (measure, scope, period, item['country'], historical) if part)
 
 

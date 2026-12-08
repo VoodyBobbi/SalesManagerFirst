@@ -226,7 +226,12 @@ def test_only_rss_failure_completes_with_honest_exhausted_summary(case):
     assert first['status'] == 'complete' and first['sources_used'] == 0
     second = research._run('market', None, ['Россия'], [job], {'rss': rss}, lambda _: None, None)
     assert second['status'] == 'complete' and second['sources_used'] == 0
-    assert 'Доступные источники исчерпаны' in second['message']
+    # The only source is paused, not really exhausted: the summary must say the
+    # coverage is limited and when the next check happens.
+    assert 'Охват ограничен' in second['message']
+    assert 'Доступные источники исчерпаны' not in second['message']
+    assert 'Следующая проверка после' in second['message']
+    assert second['next_check_at'] > 0
     assert 'RSS' not in second['message']
     assert store.one("SELECT message FROM job_diagnostics WHERE message LIKE '%RSS%'")
     rss.discover.assert_called_once()

@@ -364,7 +364,11 @@ def _company_country(pages, metadata, country):
         return tld[0] if len(tld) == 1 else ''
     phones = [str(phone) for page in pages for phone in page.get('phones', ())]
     called_from = {item for item, prefixes in {'Россия': ('+73', '+74', '+78', '+79'),
-                                               'Казахстан': ('+76', '+77')}.items()
+                                               'Беларусь': ('+375',), 'Казахстан': ('+76', '+77'),
+                                               'Армения': ('+374',), 'Азербайджан': ('+994',),
+                                               'Кыргызстан': ('+996',), 'Молдова': ('+373',),
+                                               'Таджикистан': ('+992',), 'Туркменистан': ('+993',),
+                                               'Узбекистан': ('+998',)}.items()
                    if item in candidates and any(phone.startswith(prefixes) for phone in phones)}
     if len(called_from) == 1:
         return called_from.pop()

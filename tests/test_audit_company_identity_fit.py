@@ -4,11 +4,32 @@ from unittest.mock import Mock
 import pytest
 
 from sales_manager.core.company_listing import visible_companies
-from sales_manager.research.extraction import parse_page
-from sales_manager.research.fit_rules import evaluate_fit, semantic_evidence_allowed
+from sales_manager.research.extraction import is_directory, parse_page
+from sales_manager.research.fit_rules import _company_country, evaluate_fit, semantic_evidence_allowed
 from sales_manager.research.providers import SearchResult
 from sales_manager.research.service import ResearchService
 from sales_manager.storage import Store, now
+
+
+@pytest.mark.parametrize('url', ['https://2gis.tj/', 'https://catalog.tj/ru/',
+                                  'https://api.whatsapp.com/send', 'https://navigator.sk.ru/'])
+def test_regional_directories_and_service_hosts_are_not_company_sites(url):
+    assert is_directory(url)
+
+
+@pytest.mark.parametrize('country,phone', [
+    ('Россия', '+79991234567'), ('Беларусь', '+375291234567'),
+    ('Казахстан', '+77011234567'), ('Армения', '+37491123456'),
+    ('Азербайджан', '+994501234567'), ('Кыргызстан', '+996700123456'),
+    ('Молдова', '+37369123456'), ('Таджикистан', '+992901234567'),
+    ('Туркменистан', '+99365123456'), ('Узбекистан', '+998901234567'),
+])
+def test_company_country_accepts_a_local_phone_as_corroboration(country, phone):
+    page = {'url': 'https://shop.example/', 'text': 'Наш магазин работает ежедневно.',
+            'phones': [phone]}
+    assert _company_country([page], {}, country) == country
+    # The same evidence must not assign a different market.
+    assert _company_country([page], {}, 'Россия' if country != 'Россия' else 'Казахстан') == ''
 
 
 @pytest.mark.parametrize('title,expected', [
@@ -488,4 +509,6 @@ def test_resumed_company_task_uses_all_selected_countries_once(research):
     assert result['status'] == 'complete'
     research._page.assert_called_once_with(url, 'Россия')
     assert store.query('SELECT country FROM companies') == [{'country': 'Беларусь'}]
-    assert store.query('SELECT value FROM company_contacts') == [{'value': '80291234567'}]
+    # The page was parsed for Russia, but the organisation resolved to Belarus,
+    # so the same raw number is normalised for the buyer's own country.
+    assert store.query('SELECT value FROM company_contacts') == [{'value': '+375291234567'}]

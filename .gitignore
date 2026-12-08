@@ -19,7 +19,8 @@ __pycache__/
 *.log
 .env*
 build/
-/dist/
+/dist/*
+!/dist/SalesManagerFirst.exe
 *.build/
 *.dist/
 *.onefile-build/

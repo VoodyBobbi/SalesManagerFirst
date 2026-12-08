@@ -30,11 +30,12 @@ from .providers import (ANONYMOUS_KEYED_PROVIDERS, ExaProvider, FirecrawlProvide
                         ComtradeProvider, OVERPASS_HOSTS, RateLimitError, buyer_query_relevant, overpass_elements,
                         cancel_provider_http)
 from .safe_http import FetchError, SafeFetcher, TransientFetchError, _bounded_call, validate_url
-from .statistics import (STATISTICS_SOURCES, _TAJ_RETAIL_REPORT, AnnualIndicator, ContractRegister, ExchangeRegister, PublishedSalesReport,
-                         RetailIndexReport, TradeWorkbookRegister, exchange_facts, exchange_market_date,
-                         exchange_sessions, exchange_trades,
-                         retail_index_snapshot_facts, statistics_candidates, statistics_facts,
-                         statistics_profile, trade_workbook_facts)
+from .statistics import (STATISTICS_SOURCES, AnnualIndicator, ContractRegister, ExchangeRegister, PublishedSalesReport,
+                         RetailIndexReport, STATISTICS_SNAPSHOT_PREFIXES, TradeWorkbookRegister, exchange_facts,
+                         exchange_market_date, exchange_sessions, exchange_trades,
+                         statistics_candidates, statistics_facts, statistics_kind, statistics_profile,
+                         statistics_seed, statistics_snapshot_current, statistics_snapshot_period,
+                         trade_workbook_facts)
 from .registry import ADAPTERS, market_source_names
 from .demand_index import _evidence_key
 from .localized_market import (localized_claims, local_product_name, localized_product_mentioned,
@@ -181,6 +182,8 @@ class ResearchService:
         self._market_abort = False
         self.fetcher.cancel_check = self._check_cancelled
         self.fetcher.on_request = self._market_http_attempt
+        for snapshot in statistics_seed():
+            self.store.keep_statistics_snapshot(**snapshot)
 
     def _market_http_attempt(self, url):
         metrics = getattr(self, '_market_metrics', None)
@@ -778,6 +781,17 @@ class ResearchService:
             if name in ('catalog', 'procurement') and not source_urls(name, configured=self.store.get_setting(f'search.{name}_urls', [])):
                 return {'status': 'Не настроен', 'message': 'Публичные источники не настроены.', 'retry_until': 0, 'quota': None}
         status = self.store.get_setting(f'search.{name}_status', {})
+        if name == 'gdelt':
+            # The provider-wide pause is saved by the request layer; surface it
+            # even when the last recorded status predates the pause.
+            pause = self.store.get_setting('search.gdelt_pause', {})
+            pause = pause if isinstance(pause, dict) else {}
+            if pause.get('retry_until', 0) > time.time():
+                rate_limited = bool(pause.get('rate_limited'))
+                status = {**status, 'status': RateLimitError.status if rate_limited else ProviderError.status,
+                          'message': ('GDELT временно ограничил запросы.' if rate_limited
+                                      else 'GDELT временно недоступен после ошибки сервиса.'),
+                          'retry_until': pause['retry_until'], 'checked_at': status.get('checked_at')}
         if name in KEYED_PROVIDERS:
             key = self.secrets.get(name + '_key') if keys is None else keys.get(name, '')
             key = key if isinstance(key, str) else ''
@@ -3868,6 +3882,43 @@ class ResearchService:
                 self._enqueue(run_id, {**task, 'discovered_feed': True})
                 domains.add(domain)
 
+    def _statistics_snapshot(self, table, as_of):
+        """Return the newest stored extraction only while it still fits the period."""
+        kind = statistics_kind(table)
+        if not kind:
+            return None
+        saved = self.store.latest_statistics_snapshot(table.country, kind)
+        if saved is None or not statistics_snapshot_current(kind, saved.get('period', ''), as_of):
+            return None
+        return saved
+
+    def _snapshot_provenance(self, saved):
+        if (saved.get('provenance') or '').startswith(STATISTICS_SNAPSHOT_PREFIXES):
+            return saved['provenance']
+        line = f'Проверенный снимок из хранилища · {saved["period"]}'
+        if saved.get('sha256'):
+            line += f' · SHA-256 {saved["sha256"]}'
+        return line + ('\n' + saved['provenance'] if saved.get('provenance') else '')
+
+    def _use_statistics_snapshot(self, table, saved, countries, emit, error):
+        self._market_count('statistics_snapshot_uses')
+        log_market('statistics_snapshot', self._active_run_id, country=table.country,
+                   source=saved['source_key'], url=saved['document_url'], period=saved['period'],
+                   error=type(error).__name__)
+        # Keep the exact document when its address still identifies this source.
+        profile = statistics_profile(saved['document_url'])
+        target = replace(table, url=saved['document_url']) if type(profile) is type(table) else table
+        self._save_statistical_source(target, saved['facts'], countries, True, emit,
+                                      provenance=self._snapshot_provenance(saved))
+
+    def _store_statistics_snapshot(self, table, document, facts, provenance):
+        kind, period = statistics_kind(table), statistics_snapshot_period(table, facts)
+        if not kind or not period or not document:
+            return
+        self.store.save_statistics_snapshot(
+            source_key=table.url, country=table.country, kind=kind, document_url=document,
+            title=table.title, period=period, facts=facts, provenance=provenance)
+
     def _market_retail_input(self, url, country, countries, emit):
         table = statistics_profile(url)
         if not table or table.country != country or country not in countries:
@@ -3879,27 +3930,40 @@ class ResearchService:
         key = _key('retail-table:v1:', [url, as_of.date() if isinstance(table, TradeWorkbookRegister) else as_of.year])
         facts = None if self._force_refresh else self._cache(key)
         cached = facts is not None
-        if not cached and isinstance(table, TradeWorkbookRegister):
-            facts = trade_workbook_facts(self._trade_workbook_download, table, as_of.date(), self._check_cancelled)
-            self._put_cache(key, facts, ttl=21600)
-        elif not cached:
-            self._checkpoint()
-            self._take_request()
-            started = time.monotonic()
-            try:
-                raw = (self.fetcher.fetch_document(url) if isinstance(table, AnnualIndicator)
-                       else self.fetcher.fetch_spreadsheet(url))
-            finally:
-                self._market_timed('document_download', started)
-            if not raw.url.startswith('https://') or domain_of(raw.url) != domain_of(url):
-                raise FetchError('Статистическая таблица перенаправлена на другой сайт.')
-            started = time.monotonic()
-            try:
-                content = raw.text.encode('utf-8') if isinstance(table, (AnnualIndicator, PublishedSalesReport)) else raw.content
-                facts = statistics_facts(content, table, as_of.date(), checkpoint=self._check_cancelled)
-            finally:
-                self._market_timed('extraction', started)
-            self._put_cache(key, facts, ttl=86400)
+        document = ''
+        try:
+            if not cached and isinstance(table, TradeWorkbookRegister):
+                facts = trade_workbook_facts(self._trade_workbook_download, table, as_of.date(), self._check_cancelled)
+                document = table.download_url
+                self._put_cache(key, facts, ttl=21600)
+            elif not cached:
+                self._checkpoint()
+                self._take_request()
+                started = time.monotonic()
+                try:
+                    raw = (self.fetcher.fetch_document(url) if isinstance(table, AnnualIndicator)
+                           else self.fetcher.fetch_spreadsheet(url))
+                finally:
+                    self._market_timed('document_download', started)
+                if not raw.url.startswith('https://') or domain_of(raw.url) != domain_of(url):
+                    raise FetchError('Статистическая таблица перенаправлена на другой сайт.')
+                started = time.monotonic()
+                try:
+                    content = raw.text.encode('utf-8') if isinstance(table, (AnnualIndicator, PublishedSalesReport)) else raw.content
+                    facts = statistics_facts(content, table, as_of.date(), checkpoint=self._check_cancelled)
+                finally:
+                    self._market_timed('extraction', started)
+                document = raw.url
+                self._put_cache(key, facts, ttl=86400)
+        except TransientFetchError as exc:
+            saved = self._statistics_snapshot(table, as_of.date())
+            if saved is None:
+                raise
+            self._use_statistics_snapshot(table, saved, countries, emit, exc)
+            return
+        if document:
+            self._store_statistics_snapshot(table, document, facts,
+                                            f'Документ статистики · {document}')
         self._save_statistical_source(table, facts, countries, cached, emit)
 
     def _market_periodic_statistics(self, table, as_of, countries, emit):
@@ -3911,21 +3975,16 @@ class ResearchService:
         try:
             document, facts = self._discover_statistical_report(table, as_of)
         except TransientFetchError as exc:
-            historical = _TAJ_RETAIL_REPORT
-            facts = retail_index_snapshot_facts(historical, as_of) if isinstance(table, RetailIndexReport) else {}
-            if not facts:
+            saved = self._statistics_snapshot(table, as_of)
+            if saved is None:
                 raise
-            snapshot = historical.snapshot
-            self._market_count('statistics_snapshot_uses')
-            log_market('statistics_snapshot', self._active_run_id, country=table.country, url=historical.url,
-                       year=snapshot.year, sha256=snapshot.sha256, error=type(exc).__name__)
-            provenance = f'Встроенный исторический снимок · {snapshot.year} · SHA-256 {snapshot.sha256}'
-            self._save_statistical_source(historical, facts, countries, True, emit, provenance=provenance)
+            self._use_statistics_snapshot(table, saved, countries, emit, exc)
             return
         provenance = f'Документ статистики · {document}'
         if isinstance(table, PublishedSalesReport):
             fact = next(iter(facts.values()))[0]
             provenance += '\nДата отбора · ' + fact['period'].split('/')[1]
+        self._store_statistics_snapshot(table, document, facts, provenance)
         self._put_cache(key, {'url': document, 'facts': facts, 'provenance': provenance}, ttl=21600)
         self._save_statistical_source(replace(table, url=document), facts, countries, False, emit,
                                       provenance=provenance)
@@ -4010,9 +4069,16 @@ class ResearchService:
         key = _key('exchange-sessions:v2:', [run_id, source.url])
         snapshot = self._cache(key)
         if snapshot is None:
-            calendar_key = _key('exchange-calendar:v1:', source.url)
-            calendar, cached = self._exchange_document(source.sessions_url, calendar_key)
-            sessions = exchange_sessions(calendar, source, exchange_market_date(datetime.now(timezone.utc)))
+            try:
+                calendar_key = _key('exchange-calendar:v1:', source.url)
+                calendar, cached = self._exchange_document(source.sessions_url, calendar_key)
+                sessions = exchange_sessions(calendar, source, exchange_market_date(datetime.now(timezone.utc)))
+            except TransientFetchError as exc:
+                saved = self._statistics_snapshot(source, exchange_market_date(datetime.now(timezone.utc)))
+                if saved is None:
+                    raise
+                self._use_statistics_snapshot(source, saved, countries, emit, exc)
+                return False
             if not cached:
                 self._put_cache(calendar_key, calendar, ttl=1800)
             snapshot = {'sessions': [(day.isoformat(), identity) for day, identity in sessions],
@@ -4053,7 +4119,10 @@ class ResearchService:
         completed = [date.fromisoformat(day) for day in snapshot['completed'].values()]
         facts = exchange_facts(source, completed, trades)
         if facts:
-            self._save_statistical_source(source, facts, countries, not snapshot['live'], emit)
+            provenance = f'Документ статистики · {source.reports_url}'
+            self._store_statistics_snapshot(source, source.reports_url, facts, provenance)
+            self._save_statistical_source(source, facts, countries, not snapshot['live'], emit,
+                                          provenance=provenance)
         else:
             self._source_responded('rss', cached=not snapshot['live'])
         self._market_count('exchange_sessions', len(completed))
@@ -4070,7 +4139,7 @@ class ResearchService:
         if provenance:
             text = provenance + '\n' + text
         title = ('Исторический снимок — ' + table.title
-                 if provenance.startswith('Встроенный исторический снимок') else table.title)
+                 if provenance.startswith(STATISTICS_SNAPSHOT_PREFIXES) else table.title)
         self._market_evidence(SearchResult(table.url, title, text, table.country, metadata={
             'official_statistics': True, 'selected_countries': countries, 'provider': provider,
         }), emit, prepared_facts=facts)

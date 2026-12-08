@@ -17,7 +17,7 @@ foreach($sourceFile in Get-ChildItem -LiteralPath $sourceRoot -Filter '*.py' -Fi
     $relative=$sourceFile.FullName.Substring($sourceRoot.Length+1).Replace('\','/')
     $manifestFiles+=,[pscustomobject]@{path=('sales_manager/'+$relative);sha256=(Get-FileHash -LiteralPath $sourceFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
 }
-foreach($asset in @('assets\app.ico','ui\check.svg','ui\arrow-down.svg','ui\arrow-up.svg','ai\certs\russian_trusted_root_ca.pem')){
+foreach($asset in @('assets\app.ico','ui\check.svg','ui\arrow-down.svg','ui\arrow-up.svg','ai\certs\russian_trusted_root_ca.pem','research\statistics_seed.json')){
     $assetPath=Join-Path $sourceRoot $asset
     $relative=$asset.Replace('\','/')
     $manifestFiles+=,[pscustomobject]@{path=('sales_manager/'+$relative);sha256=(Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()}
@@ -64,6 +64,8 @@ try {
             throw 'The packaged application process is still running after shutdown.'
         }
         if(-not $report.ok -or -not $report.frozen -or -not $report.application_icon -or -not $report.credential_storage){throw 'Standalone diagnostic failed.'}
+        if(-not $report.window_icon){throw 'The main window has no icon.'}
+        if($report.taskbar_identity -ne $true){throw 'The process has no stable taskbar identity.'}
         if($report.application_version -ne $expectedVersion){throw 'EXE is older than the source application version.'}
         if($report.source_manifest_sha256 -ne $expectedManifestHash){throw 'EXE packaged source does not match the current source tree. Rebuild the application.'}
         if($launch -eq 1 -and $report.previous_launch_persistence){throw 'Diagnostics did not start with isolated fresh data.'}

@@ -351,6 +351,30 @@ def test_rate_limit_not_quota_and_retry_after_respected(service):
     assert 'gdelt' not in service.available_sources()
 
 
+def test_saved_gdelt_pause_is_visible_in_status_and_manual_check(service):
+    service.store.set_setting('search.gdelt_pause', {
+        'retry_until': time.time() + 4800, 'failures': 1, 'rate_limited': True})
+    state = service.provider_status('gdelt')
+    assert state['status'] == RateLimitError.status
+    assert state['retry_until'] > time.time() + 4700
+    assert 'ограничил' in state['message']
+    result = service.test_provider('gdelt', cancel=__import__('threading').Event())
+    assert result['failed'] is True
+    assert 'ограничение' in result['message'].casefold() or 'отложен' in result['message'].casefold()
+    saved = result['settings']['search.gdelt_status']
+    assert saved['status'] == RateLimitError.status
+    assert saved['retry_until'] > time.time() + 4700
+    assert 'следующая проверка' not in state  # the time is formatted by the interface
+
+
+def test_expired_gdelt_pause_is_not_reported_as_a_cooldown(service):
+    service.store.set_setting('search.gdelt_pause', {
+        'retry_until': time.time() - 1, 'failures': 1, 'rate_limited': True})
+    state = service.provider_status('gdelt')
+    assert state.get('retry_until', 0) == 0
+    assert state['status'] == 'Не проверен'
+
+
 def test_gdelt_compacts_full_geography_without_extra_requests():
     from sales_manager.research.geography import COUNTRY_ENGLISH
 

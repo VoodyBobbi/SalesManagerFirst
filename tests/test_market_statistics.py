@@ -11,8 +11,8 @@ from sales_manager.research.safe_http import DnsFetchError, FetchError, FetchRes
 from sales_manager.research.service import ResearchService
 from sales_manager.research.statistics import (
     RETAIL_TABLES, STATISTICS_SOURCES, ContractRegister, ExchangeRegister, RetailIndexReport, PublishedSalesReport,
-    _retail_index_rows, exchange_trades, retail_index_snapshot_facts, retail_table_facts,
-    statistics_candidates, statistics_facts,
+    _retail_index_rows, exchange_trades, retail_table_facts,
+    statistics_candidates, statistics_facts, statistics_seed, statistics_snapshot_current,
     TradeWorkbookRegister, trade_workbook_facts, validate_retail_excerpt,
 )
 from sales_manager.storage import Store
@@ -83,8 +83,42 @@ def test_retail_table_stores_comparable_verified_rows(tmp_path, monkeypatch):
         assert not validate_retail_excerpt({**stored, 'value': 90000})
         assert not validate_retail_excerpt({**stored, 'text': ''})
         assert responses == [table.url]
+        snapshot = store.one('SELECT * FROM statistics_snapshots WHERE country=?', (table.country,))
+        assert (snapshot['kind'], snapshot['period']) == ('retail_table', str(year))
+        assert snapshot['document_url'] == table.url
+        assert store.one('SELECT COUNT(*) AS n FROM statistics_snapshots WHERE country=?',
+                         (table.country,))['n'] == 1
     finally:
         store.close()
+
+
+def test_current_statistics_snapshot_is_reused_without_duplicate_confirmations(tmp_path, monkeypatch):
+    table = next(table for table in RETAIL_TABLES.values() if table.currency == 'AZN')
+    as_of = datetime.now(timezone.utc).date()
+    year = as_of.year - 1
+    with closing(Store(tmp_path / 'market.sqlite3')) as store:
+        service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+        monkeypatch.setattr(service.fetcher, 'fetch_spreadsheet',
+                            lambda url: FetchResult(url, 200, _workbook(year)))
+        countries = [table.country]
+        provider = service._providers()['rss']
+        task = service._market_feed_task(table.url, 'retail_table', table.country, countries)
+        service._run('market', None, countries, [task], {'rss': provider}, lambda _message: None, None)
+        assert store.one('SELECT COUNT(*) AS n FROM market_observations')['n'] == 2
+
+        store.execute("DELETE FROM cache WHERE key LIKE 'retail-table:v1:%'")
+
+        def fail(url):
+            raise DnsFetchError('Временная ошибка DNS')
+
+        monkeypatch.setattr(service.fetcher, 'fetch_spreadsheet', fail)
+        task = service._market_feed_task(table.url, 'retail_table', table.country, countries)
+        service._run('market', None, countries, [task], {'rss': provider}, lambda _message: None, None)
+        # The same verified rows are reused, so confirmations are not inflated.
+        assert store.one('SELECT COUNT(*) AS n FROM market_observations')['n'] == 2
+        assert store.one("SELECT COUNT(*) AS n FROM sources WHERE title LIKE 'Исторический снимок%'")['n'] == 1
+        # A fallback stays out of the cache and is retried from the publisher.
+        assert store.one("SELECT COUNT(*) AS n FROM cache WHERE key LIKE 'retail-table:v1:%'")['n'] == 0
 
 
 @pytest.mark.parametrize('heading,units', [
@@ -123,6 +157,7 @@ def test_statistical_dns_failure_uses_candidate_then_labels_current_snapshot(tmp
 
     report = next(source for source in STATISTICS_SOURCES.values() if isinstance(source, RetailIndexReport))
     document = 'https://www.stat.tj/wp-content/uploads/2026/10/retail-2026.pdf'
+    seed = statistics_seed()[0]
     monkeypatch.setattr(orchestration, 'datetime', Clock)
     with closing(Store(tmp_path / 'research.sqlite3')) as store:
         service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
@@ -140,12 +175,18 @@ def test_statistical_dns_failure_uses_candidate_then_labels_current_snapshot(tmp
         task = service._market_feed_task(report.url, 'retail_table', report.country, countries)
         service._run('market', None, countries, [task], {'rss': provider}, lambda _message: None, None)
         assert urls == [document]
-        assert store.one('SELECT COUNT(*) AS n FROM market_observations')['n'] == len(report.snapshot.rows)
+        stored = store.one('SELECT * FROM statistics_snapshots')
+        assert stored['period'] == '2025' and stored['document_url'] == seed['document_url']
+        assert store.one('SELECT COUNT(*) AS n FROM market_observations')['n'] == len(seed['facts'])
         source = store.one('SELECT url,title,text FROM sources')
         assert source['url'] != report.url and 'Исторический снимок' in source['title']
-        assert f'Встроенный исторический снимок · 2025 · SHA-256 {report.snapshot.sha256}' in source['text']
+        assert f'Проверенный снимок из хранилища · 2025 · SHA-256 {seed["sha256"]}' in source['text']
         assert store.one('SELECT status FROM job_queue')['status'] == 'done'
-        assert not retail_index_snapshot_facts(report, date(2027, 1, 1))
+        assert service._statistics_snapshot(report, date(2026, 11, 29)) is not None
+        assert service._statistics_snapshot(report, date(2027, 1, 1)) is None
+        assert not statistics_snapshot_current('retail_index', '2025', date(2027, 1, 1))
+        # A fallback must be retried from the publisher, not frozen in the cache.
+        assert store.one("SELECT COUNT(*) AS n FROM cache WHERE key LIKE 'periodic-statistics:%'")['n'] == 0
 
 
 def test_exchange_stores_reconciled_domestic_turnover_over_complete_sessions(tmp_path, monkeypatch):

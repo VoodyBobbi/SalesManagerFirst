@@ -173,7 +173,14 @@ def test_long_limit_publishes_verified_results_and_retains_source_tasks(market_c
         FROM job_queue WHERE run_id=? AND status='deferred'""", (result['run_id'],))
     assert min(task['ready_at'] for task in delayed) >= earliest
     assert len(limited.calls) == 1
-    assert market_summary(store, result['run_id'], ['Россия'], count=2)['message'].startswith('Поиск завершён.')
+    summary = market_summary(store, result['run_id'], ['Россия'], count=2)
+    assert summary['message'].startswith('Поиск завершён.')
+    # A pause limits coverage; the summary must not call such a run exhaustive.
+    assert 'Доступные источники исчерпаны' not in summary['message']
+    assert 'Охват ограничен' in summary['message']
+    assert 'Следующая проверка после' in summary['message']
+    assert summary['next_check_at'] >= earliest
+    assert summary['deferred'] == len(delayed)
 
     clock = type('Clock', (), {'time': staticmethod(lambda: time.time() + delay + 5),
                                'monotonic': staticmethod(time.monotonic)})
@@ -182,6 +189,17 @@ def test_long_limit_publishes_verified_results_and_retains_source_tasks(market_c
     assert resumed['run_id'] == result['run_id'] and resumed['status'] == 'complete'
     assert resumed['count'] == 2 and resumed['deferred'] == 0
     assert len(limited.calls) > 1 and feed.calls == 1
+
+
+def test_exhausted_research_without_pauses_keeps_exhaustive_wording(market_case):
+    store, _ = market_case
+    run_id = store.execute(
+        'INSERT INTO job_runs(kind,product_id,status,countries,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+        ('market', None, 'complete', '["Россия"]', now(), now()))
+    summary = market_summary(store, run_id, ['Россия'], count=0, rows=[])
+    assert 'Доступные источники исчерпаны' in summary['message']
+    assert 'Охват ограничен' not in summary['message']
+    assert summary['next_check_at'] == 0
 
 
 def test_full_visible_ranking_is_available_after_source_cooldown_ends_pass(market_case, monkeypatch):

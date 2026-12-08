@@ -1,6 +1,7 @@
 """Desktop workflow tests; network services and secrets are isolated here only."""
 import json
 import sqlite3
+import sys
 import threading
 from contextlib import closing
 from unittest.mock import Mock
@@ -61,6 +62,23 @@ def window(qtbot, tmp_path, monkeypatch):
     view.show()
     wait_for_workers(view)
     return view
+
+
+def test_window_keeps_application_icon_and_stable_windows_identity(window):
+    assert not window.windowIcon().isNull()
+    assert not window.windowIcon().pixmap(16, 16).isNull()
+    assert not window.windowIcon().pixmap(32, 32).isNull()
+    if sys.platform == 'win32':
+        import ctypes
+        shell32 = ctypes.windll.shell32
+        shell32.GetCurrentProcessExplicitAppUserModelID.argtypes = [ctypes.POINTER(ctypes.c_wchar_p)]
+        shell32.GetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+        value = ctypes.c_wchar_p()
+        assert shell32.GetCurrentProcessExplicitAppUserModelID(ctypes.byref(value)) == 0
+        assert value.value == app.APP_USER_MODEL_ID
+        ole32 = ctypes.windll.ole32
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree(ctypes.cast(value, ctypes.c_void_p))
 
 
 def company(store, product_id, name='Компания', email='info@buyer.ru', phone='+79991234567', manual=0):
@@ -769,6 +787,39 @@ def test_each_source_test_calls_selected_provider_outside_ui(window, qtbot, monk
     assert window.ai_status.text() == 'Работает' and window.mail_status.text() == 'Работает'
     assert window.ai_test.isEnabled() and window.mail_test.isEnabled()
     assert not window.action_notice.text()
+
+
+def test_rate_limited_source_shows_reason_and_next_check_time(window):
+    import time
+    from datetime import datetime
+    retry_until = time.time() + 4800
+    state = {'status': 'Временное ограничение', 'retry_until': retry_until}
+    text = window._source_action('gdelt', state, '')
+    assert 'Временное ограничение запросов' in text
+    assert 'следующая проверка' in text
+    assert datetime.fromtimestamp(retry_until).strftime('%d.%m в %H:%M') in text
+    assert 'следующая проверка' not in window._source_action('gdelt', {'status': 'Не проверен'}, '')
+
+
+def test_refused_probe_during_pause_keeps_reason_and_next_check_time(window):
+    import time
+    from datetime import datetime
+    retry_until = time.time() + 4800
+
+    class PausedService:
+        def provider_statuses(self, names, *, keys=None):
+            return {name: {'status': 'Временное ограничение', 'retry_until': retry_until} for name in names}
+
+        def search_mode(self, keys=None):
+            return 'Режим поиска: базовый — без API-ключей'
+
+    window.research = PausedService()
+    window._source_probe_errors.add('gdelt')
+    window.update_search_usage()
+    text = window.source_status['gdelt'].text()
+    assert 'Временное ограничение запросов' in text
+    assert 'следующая проверка' in text
+    assert datetime.fromtimestamp(retry_until).strftime('%d.%m в %H:%M') in text
 
 
 def test_unavailable_keyed_source_does_not_offer_a_checkbox_activation(window):

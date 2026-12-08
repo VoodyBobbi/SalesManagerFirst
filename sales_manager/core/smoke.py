@@ -16,7 +16,7 @@ def smoke(directory):
     from sales_manager.storage.migrations import MIGRATIONS
     from sales_manager.storage.secrets import _protect
     from sales_manager.storage.store import app_data_directory
-    from sales_manager.ui.app import Window
+    from sales_manager.ui.app import APP_USER_MODEL_ID, Window
 
     destination = Path(directory).resolve()
     destination.mkdir(parents=True, exist_ok=True)
@@ -62,6 +62,16 @@ def smoke(directory):
     result['ui_icons'] = all(not QIcon(str(ui_root / name)).pixmap(16, 16).isNull()
                              for name in ('check.svg', 'arrow-down.svg', 'arrow-up.svg'))
     window.setWindowIcon(icon)
+    result['window_icon'] = not window.windowIcon().isNull() and not window.windowIcon().pixmap(16, 16).isNull()
+    try:
+        import ctypes
+        value = ctypes.c_wchar_p()
+        result['taskbar_identity'] = (
+            ctypes.windll.shell32.GetCurrentProcessExplicitAppUserModelID(ctypes.byref(value)) == 0
+            and value.value == APP_USER_MODEL_ID)
+        ctypes.windll.ole32.CoTaskMemFree(value)
+    except (AttributeError, OSError):
+        result['taskbar_identity'] = None
     # Exercise certificate resource loading inside the actual frozen bundle, offline.
     import ssl
     tls = window.ai._tls()
