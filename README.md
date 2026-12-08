@@ -14,7 +14,22 @@
 
 База `sales.sqlite3` и журнал `logs\app.log` находятся в `%LOCALAPPDATA%\Argon\SalesManagerFirst`. [Результаты проверки сборки](TEST_REPORT.md).
 
-Для сборки из исходников нужны Python 3.12 x64 и зависимости из [requirements.txt](requirements.txt). Скрипты в PowerShell — [сборка](packaging/build.ps1) и [проверка EXE](packaging/verify-exe.ps1).
+## Сборка из исходников
+
+Установите Python 3.12 x64. В PowerShell из папки проекта выполните команды по порядку. К сборке переходите после успешного `pytest`.
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pytest -q
+if ($LASTEXITCODE -ne 0) { throw 'pytest failed' }
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\packaging\build.ps1
+if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\packaging\verify-exe.ps1
+Get-FileHash .\dist\SalesManagerFirst.exe -Algorithm SHA256
+```
+
+Сверьте полученный SHA-256 со строкой для EXE в `dist/SHA256SUMS.txt`. [Финальное ТЗ и критерии приёмки](FINAL_SPEC.md).
 
 ## Резерв статистики
 
