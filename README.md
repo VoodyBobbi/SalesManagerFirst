@@ -16,4 +16,6 @@
 
 Для сборки из исходников нужны Python 3.12 x64 и зависимости из [requirements.txt](requirements.txt). Скрипты в PowerShell — [сборка](packaging/build.ps1) и [проверка EXE](packaging/verify-exe.ps1).
 
-Источник резервных данных по Таджикистану — [Агентство по статистике при Президенте Республики Таджикистан](https://www.stat.tj/ru/elektronnye-versii-publikaczij-arhiv/). [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+## Резерв статистики
+
+Для любого рынка при временном сбое источника программа может использовать ранее загруженную статистику, если её период ещё подходит. В сборку также включён стартовый снимок за 2025 год с данными по Таджикистану. [Источник снимка](https://www.stat.tj/ru/elektronnye-versii-publikaczij-arhiv/), [лицензия CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
