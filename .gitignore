@@ -21,8 +21,6 @@ __pycache__/
 build/
 /dist/*
 !/dist/SalesManagerFirst.exe
-!/dist/SHA256SUMS.txt
-!/dist/release-info.json
 *.build/
 *.dist/
 *.onefile-build/
