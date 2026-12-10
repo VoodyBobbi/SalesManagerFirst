@@ -4,11 +4,12 @@ import re
 from .extraction import domain_of
 from .geography import COUNTRY_NAMES, recognized_countries
 from .localized_market import localized_product_kind
-from .normalization import (CATEGORIES, CONSUMER_ELECTRONICS, COUNTRY_CODES, IT_EQUIPMENT,
-                            PRODUCTS, clean_text, market_product_kind, mentions_product, normalize_product,
-                            osm_filters, product_phrase)
+from .normalization import (APPAREL, BAKING_INGREDIENTS, BEEKEEPING, CONSTRUCTION, CONSUMER_ELECTRONICS,
+                            COUNTRY_CODES, HOT_BEVERAGES, IT_EQUIPMENT, OFFICE_FURNITURE, PREPARED_FOOD,
+                            buyer_sector, clean_text, market_product_kind, mentions_product,
+                            normalize_product, osm_filters, product_phrase)
 
-RULE_VERSION = 'activity-fit-v27'
+RULE_VERSION = 'activity-fit-v28'
 
 # A label is recorded only with a matching saved passage or a structured OSM tag.
 ACTIVITIES = (
@@ -69,9 +70,12 @@ OSM_LABELS = {'honey_trade': 'торговля мёдом', 'apparel': 'прод
               'furniture_maker': 'столярное производство мебели'}
 
 OWN_PURCHASE = (r'\b(?:закупаем|покупаем|we (?:buy|purchase|source)|wir (?:kaufen|beziehen)|'
-                r'nous achetons|compramos|achizi[țţt]ion[ăa]m|cump[ăa]r[ăa]m)\b')
+                r'nous achetons|compramos|achizi[țţt]ion[ăa]m|cump[ăa]r[ăa]m|набываем|'
+                r'сатып\s+ал(?:амыз|абыз)|գնում\s+ենք|alırıq|мехарем|satyn\s+alýarys|sotib\s+olamiz)\b')
 OWN_USE = (r'\b(?:используем|эксплуатируем|развёртываем|развертываем|оснащаем|we (?:use|operate|install)|'
-           r'nous utilisons|wir (?:verwenden|betreiben)|utilizamos|folosim|utiliz[ăa]m)\b')
+           r'nous utilisons|wir (?:verwenden|betreiben)|utilizamos|folosim|utiliz[ăa]m|выкарыстоўваем|'
+           r'қолданамыз|колдонобуз|օգտագործում\s+ենք|istifadə\s+edirik|'
+           r'истифода\s+мебарем|ulanýarys|foydalanamiz|ishlatamiz)\b')
 _RO_SALE_VERBS = r'(?:vindem|comercializ[ăa]m|distribuim)'
 _RO_COLLECTIONS = r'colec[țţt]iile'
 _RO_COLLECTION_VERBS = r'(?:cuprind|includ|reunesc)'
@@ -80,12 +84,15 @@ _RO_CURRENT_COLLECTION = re.compile(rf'\b{_RO_COLLECTIONS} actuale\s+{_RO_COLLEC
 _RO_CATALOG_TITLE = re.compile(r'\b(?:cump[ăa]r[ăa]|magazin online|catalog de produse)\b', re.I)
 _OWN_RETAIL_OFFER = r'\bу\s+нас\s+можно\s+купить\b'
 OWN_SALE = (r'\b(?:прода[её]м|поставля[её]м|предлагаем|реализуем|we (?:sell|supply|stock|import|offer))\b|'
-            + _OWN_RETAIL_OFFER + '|' + _RO_OWN_ASSORTMENT)
+            + _OWN_RETAIL_OFFER + '|' + _RO_OWN_ASSORTMENT + '|'
+            r'\b(?:прадаём|сатамыз|сатабыз|վաճառում\s+ենք|satırıq|мефурӯшем|satýarys|sotamiz)\b')
 ASSORTMENT = (r'магазин|каталог|прода[её]м|продаж|поставля[её]м|ассортимент|дистрибьют|'
               r'\bоптом\b|\bоптов\w*\s+(?:поставк|торговл)\w*|'
               r'\b(?:wholesal\w*|distribut\w*|supplier|we (?:sell|supply|stock|import)|shop|catalogue?|'
               r'großhandel|fachhandel|lieferant|sortiment|vente|grossiste|fournisseur|'
-              r'distribuidor\w*|proveedor\w*|mayorista\w*|tienda)\b|' + _OWN_RETAIL_OFFER + '|' + _RO_OWN_ASSORTMENT)
+              r'distribuidor\w*|proveedor\w*|mayorista\w*|tienda)\b|' + OWN_SALE)
+_NEGATED_OWN_COMMERCE = re.compile(
+    rf'\b(?:не|not|nu|nicht|pas|no|не\s+можам)\s+(?:{OWN_PURCHASE}|{OWN_USE}|{OWN_SALE})', re.I)
 SALE_HEADING = re.compile(r'^\s*(?:wholesale\s+)?sales?\s+of\s+', re.I)
 SALE_ITEM_SEPARATOR = re.compile(r'\s*,\s*(?:and\s+)?|\s+(?:and|&)\s+', re.I)
 TECHNICAL_SALE_CONTEXT = re.compile(
@@ -233,7 +240,7 @@ def _landmark_activity(before, matched, after):
 def _denied_assortment(sentence):
     """A denial is evidence to review, not an affirmative assortment claim."""
     value = clean_text(sentence)
-    return bool(re.search(
+    return bool(_NEGATED_OWN_COMMERCE.search(value) or re.search(
         rf'\bnu\s+{_RO_SALE_VERBS}\b|'
         r'\bне\s+(?:продаем|продает|продают|поставляем|поставляет|реализу\w*|предлага\w*|'
         r'занима\w*\s+(?:оптов\w*\s+|розничн\w*\s+)?(?:продаж\w*|торговл\w*))|'
@@ -277,6 +284,9 @@ def _own_activity(text, start, end, code=''):
     if re.search(r'\b(?:our clients?|our customers?|customer story|case study|'
                  r'unser(?:e|er) kund\w*|not (?:a|an|in|selling)|do not (?:sell|use|buy|stock))\b|'
                  r'\b(?:clien[țţt]ii|partenerii) no[șşs]tri\b|'
+                 r'\b(?:mijozlarimiz|hamkorlarimiz|müştərilərimiz|tərəfdaşlarımız|müşderilerimiz|'
+                 r'клиенттеріміз|серіктестеріміз|кардарларыбыз|өнөктөштөрүбүз|'
+                 r'муштариёни\s+мо|шарикони\s+мо|մեր\s+(?:հաճախորդները|գործընկերները))\b|'
                  r'\bнаш\w*\s+(?:клиент|партнер)\w*|'
                  r'\b(?:клиент|партнер)\w*\s*[:—–-]|'
                  r'\b(?:клиент|партнер)\w*\s+(?:(?:компани|организаци)\w*\s*[:—–-]|'
@@ -437,6 +447,38 @@ def _commerce_fit(profile, product_name, page, quote, code, label, relationship)
                       f'Гипотеза: возможно новое предложение товара «{product_name}».'}
 
 
+_FOOD_TRADE = (('food_service', 'food_retail', 'hospitality'), (),
+               'товар соответствует приготовлению и продаже продуктов питания')
+_SECTOR_FIT = {
+    OFFICE_FURNITURE: (('office_furniture', 'office_outfit'), ('furniture', 'manufacturer'),
+                       'товар дополняет офисную мебель и оснащение рабочих мест'),
+    'автотовары': (('autoparts', 'car_service', 'fleet'), (),
+                  'товар соответствует ассортименту автозапчастей или обслуживанию транспорта'),
+    'клининг и гигиена': (('cleaning', 'hospitality', 'food_service'), (),
+                         'расходные материалы используются для уборки и гигиены помещений'),
+    'упаковка': (('packaging', 'shipping'), ('manufacturer',),
+                 'упаковка может использоваться для комплектации и отгрузки продукции'),
+    HOT_BEVERAGES: (('food_service', 'food_retail', 'hospitality', 'office_beverages'), (),
+                    'напиток связан с общественным питанием, продажей или обеспечением сотрудников'),
+    BAKING_INGREDIENTS: (('bakery', 'confectionery'), (),
+                         'пищевое сырьё может использоваться при изготовлении выпечки и кондитерских изделий'),
+    'продукты питания': _FOOD_TRADE,
+    PREPARED_FOOD: _FOOD_TRADE,
+    CONSUMER_ELECTRONICS: (('electronics',), (), 'товар дополняет ассортимент потребительской электроники'),
+    IT_EQUIPMENT: (('it_supply', 'server_ops'), (),
+                   'товар связан с поставкой или эксплуатацией IT-оборудования'),
+    CONSTRUCTION: (('construction',), (), 'товар используется в строительстве, ремонте или соответствующем ассортименте'),
+    'мебель': (('furniture', 'office_furniture'), ('hospitality', 'office_outfit'),
+               'мебель соответствует ассортименту или оснащению помещений'),
+    BEEKEEPING: (('honey_trade',), (), 'организация торгует продукцией пчеловодства'),
+    APPAREL: (('apparel',), (), 'организация торгует одеждой'),
+    'сельское хозяйство': (('agriculture',), (), 'товар относится к снабжению сельского хозяйства'),
+    'зоотовары': (('pet_retail',), (), 'товар дополняет ассортимент зоомагазина'),
+    'промышленное оборудование': ((), ('manufacturer',),
+                                  'оборудование может использоваться на производстве; назначение требуется уточнить'),
+}
+
+
 def evaluate_fit(product_name, pages, metadata, country):
     product = normalize_product(product_name)
     # Event programs describe exhibitors and visitors. They do not establish
@@ -457,59 +499,8 @@ def evaluate_fit(product_name, pages, metadata, country):
             return {'status': 'NOT_FIT', 'potential': False, 'profile': profile,
                     'reason': 'Не подходит: на сайте указано «' + _sentence_quote(text, start, end) + '».'}
 
-    strong, weak, relationship = set(), set(), ''
-    if product == 'офисное кресло':
-        strong = {'office_furniture', 'office_outfit'}
-        weak = {'furniture', 'manufacturer'}
-        relationship = 'кресла дополняют офисную мебель и оснащение рабочих мест'
-    elif product in CATEGORIES['автотовары']:
-        strong = {'autoparts', 'car_service', 'fleet'}
-        relationship = 'товар соответствует ассортименту автозапчастей или обслуживанию транспорта'
-    elif product in CATEGORIES['клининг и гигиена']:
-        strong = {'cleaning', 'hospitality', 'food_service'}
-        relationship = 'расходные материалы используются для уборки и гигиены помещений'
-    elif product in CATEGORIES['упаковка']:
-        strong = {'packaging', 'shipping'}
-        weak = {'manufacturer'}
-        relationship = 'упаковка может использоваться для комплектации и отгрузки продукции'
-    elif product in ('кофе', 'чай'):
-        # Coffee/tea rules stay product-specific: menu, purchase, staff drinks or food service.
-        strong = {'food_service', 'food_retail', 'hospitality', 'office_beverages'}
-        relationship = 'напиток подтверждён меню, закупкой или обеспечением сотрудников'
-    elif product in ('мука', 'сахар', 'дрожжи'):
-        strong = ('bakery', 'confectionery')
-        relationship = 'пищевое сырьё может использоваться при изготовлении выпечки и кондитерских изделий'
-    elif product in CATEGORIES['продукты питания'] or product in CATEGORIES['общественное питание']:
-        strong = {'food_service', 'food_retail', 'hospitality'}
-        relationship = 'товар соответствует приготовлению и продаже продуктов питания'
-    elif product in CATEGORIES[CONSUMER_ELECTRONICS]:
-        strong = {'electronics'}
-        relationship = 'товар дополняет ассортимент потребительской электроники'
-    elif product in CATEGORIES[IT_EQUIPMENT]:
-        strong = {'it_supply', 'server_ops'}
-        relationship = 'товар связан с закупкой, развёртыванием или эксплуатацией серверного оборудования'
-    elif any(product in CATEGORIES[c] for c in ('строительные материалы', 'отделка и ремонт', 'сантехника', 'инструменты', 'электрика и освещение')):
-        strong = {'construction'}
-        relationship = 'товар используется в строительстве, ремонте или соответствующем ассортименте'
-    elif product in CATEGORIES['мебель'] or product in ('мебель', 'офисная мебель', 'furniture', 'möbel', 'meubles', 'muebles'):
-        strong = {'furniture', 'office_furniture'}
-        weak = {'hospitality', 'office_outfit'}
-        relationship = 'мебель соответствует ассортименту или оснащению помещений'
-    elif product in ('мёд', 'мед', 'honey', 'honig', 'miel'):
-        strong = {'honey_trade'}
-        relationship = 'организация торгует мёдом'
-    elif product in ('одежда', 'clothing', 'bekleidung', 'vêtements', 'ropa'):
-        strong = {'apparel'}
-        relationship = 'организация торгует одеждой'
-    elif product in CATEGORIES['сельское хозяйство']:
-        strong = {'agriculture'}
-        relationship = 'товар относится к снабжению сельского хозяйства'
-    elif product in CATEGORIES['зоотовары']:
-        strong = {'pet_retail'}
-        relationship = 'товар дополняет ассортимент зоомагазина'
-    elif product in CATEGORIES['промышленное оборудование'] or product in CATEGORIES['металлоизделия']:
-        weak = {'manufacturer'}
-        relationship = 'оборудование может использоваться на производстве; назначение требуется уточнить'
+    sector = buyer_sector(product)
+    strong, weak, relationship = _SECTOR_FIT.get(sector, ((), (), ''))
 
     # Explicit purchases and use take precedence over a related activity or
     # an earlier page that lists the product for sale.
@@ -534,12 +525,12 @@ def evaluate_fit(product_name, pages, metadata, country):
                              'использование организацией', 'организация использует товар')
 
     relevant_facts = facts
-    if product in CATEGORIES[CONSUMER_ELECTRONICS] and metadata.get('provider') == 'overpass':
+    if sector == CONSUMER_ELECTRONICS and metadata.get('provider') == 'overpass':
         specialized = set(osm_filters(product)) - {('shop', 'electronics')}
         if not specialized.intersection(metadata.get('tags', {}).items()):
             mapped_url = metadata.get('source_url')
             relevant_facts = [fact for fact in facts if fact['source_url'] != mapped_url]
-    if product in ('мука', 'сахар', 'дрожжи'):
+    if sector == BAKING_INGREDIENTS:
         priority = {code: order for order, code in enumerate(strong)}
         matching = min((fact for fact in relevant_facts if fact['code'] in strong),
                        key=lambda fact: priority[fact['code']], default=None)

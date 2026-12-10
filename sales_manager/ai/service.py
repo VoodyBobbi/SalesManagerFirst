@@ -1058,7 +1058,8 @@ class AIService:
             finally:
                 self._review_request = (), False
 
-    def _review_evidence(self, operation, payload, system, properties, validate, *, validate_cached=None):
+    def _review_evidence(self, operation, payload, system, properties, validate, *, validate_cached=None,
+                         prompt_payload=None):
         if not self.secrets.get('gigachat_key'):
             return []
         prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
@@ -1078,6 +1079,8 @@ class AIService:
             if getattr(self._market_transport, 'cached_only', False):
                 return []
             try:
+                if prompt_payload is not None:
+                    prompt = json.dumps(prompt_payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
                 response = self._review_completion([key], model, system, prompt, _list_schema(properties), operation)
                 rows = _completion_data(response)['results']
                 if not isinstance(rows, list):
@@ -1218,7 +1221,19 @@ class AIService:
         properties = {'product_id': {'type': 'integer'}, 'direction': {'type': 'string', 'enum': list(MARKET_DIRECTIONS)},
                       'reason': {'type': 'string'}, 'source_ids': {'type': 'array', 'items': {'type': 'integer'}},
                       'evidence_quote': {'type': 'string'}}
-        return self._review_evidence('market_review', evidence, system, properties, validate)
+        # Source IDs refer to the full records. The review only needs the
+        # publisher host, not the article path or its tracking parameters.
+        prompt_evidence = {}
+        for product_id, group in evidence.items():
+            facts = []
+            for fact in group['facts']:
+                compact = {key: value for key, value in fact.items() if key != 'url'}
+                if host := urlsplit(fact.get('url', '')).hostname:
+                    compact['publisher'] = host
+                facts.append(compact)
+            prompt_evidence[product_id] = {**group, 'facts': facts}
+        return self._review_evidence('market_review', evidence, system, properties, validate,
+                                     prompt_payload=prompt_evidence)
 
     def review_product_names(self, candidates):
         """Classify ambiguous names after technical demand validation, in packets."""

@@ -1,4 +1,5 @@
 """Reproducible index of observed demand on the selected markets."""
+import re
 from collections import defaultdict
 from math import exp, floor, isfinite, log, log10
 from statistics import median
@@ -6,7 +7,7 @@ from statistics import median
 from .geography import canonical_countries
 
 
-INDEX_VERSION = 'demand-index-v7'
+INDEX_VERSION = 'demand-index-v8'
 WEIGHTS = {'level': .65, 'change': .25, 'trade': .10}
 LEVEL_METRICS = frozenset({'sales', 'purchases', 'orders', 'searches'})
 CHANGE_SCALE = 25
@@ -14,6 +15,14 @@ HALF_LIFE_DAYS = 180
 # Keep the direction of a published estimate while shrinking its signal
 # toward neutral. This is a fixed scoring choice, not a statistical error bar.
 APPROXIMATE_WEIGHT = .75
+_SELLER_ROLE = r'(?i:\b(?:продавец|ритейлер|ретейлер|магазин|торговая сеть|компания|производитель|seller|retailer|manufacturer)\s+)'
+_SELLER_NAME = r'(?P<name>«[^»\n]{2,60}»|"[^"\n]{2,60}"|[A-ZА-ЯЁ][\w-]*(?:\s+[A-ZА-ЯЁ][\w-]*){0,2})'
+_SELLER_MEASUREMENT = re.compile(_SELLER_ROLE + _SELLER_NAME +
+                                 r'(?i:\s+(?:продал[аи]?|реализовал[аи]?|отгрузил[аи]?|закупил[аи]?|купил[аи]?|'
+                                 r'заказал[аи]?|sold|shipped|bought|ordered)\b)')
+_SELLER_REPORT = re.compile(_SELLER_ROLE + _SELLER_NAME +
+                             r'(?i:\s+(?:сообщил[аи]?|представил[аи]?|опубликовал[аи]?)'
+                             r'\s+(?:свои\s+)?(?:результаты|итоги|отч[её]т)\s*[.!?])')
 
 
 def _freshness(day, as_of):
@@ -50,6 +59,21 @@ def _value_cluster(value):
 def _evidence_key(item):
     return (item['metric'], item['unit'], _value_cluster(item.get('value')),
             item['period'] or '')
+
+
+def _named_seller(item):
+    if item.get('scope') != 'выборка отдельной компании':
+        return ''
+    excerpt = item.get('excerpt') or ''
+    match = _SELLER_MEASUREMENT.search(excerpt)
+    if not match:
+        text = item.get('text') or ''
+        position = text.find(excerpt) if excerpt else -1
+        if position > 0:
+            previous = text[max(0, position - 160):position].rstrip(' \t')
+            match = next((candidate for candidate in _SELLER_REPORT.finditer(previous)
+                          if candidate.end() == len(previous)), None)
+    return ' '.join(match['name'].strip('«»"').casefold().split()) if match else ''
 
 
 def _evidence_quality(publishers, events):
@@ -174,18 +198,29 @@ def market_index(facts, countries, as_of):
         clusters = defaultdict(set)
         exact_clusters = defaultdict(set)
         originals, exact_originals = {}, {}
+        measurements, sellers = [], defaultdict(set)
         for item in observed:
             if item['measured'] and type(item['value']) in (int, float) and isfinite(item['value']):
-                key = _evidence_key(item)
-                clusters[key].add(item['publisher'])
+                key, seller = _evidence_key(item), _named_seller(item)
+                measurements.append((item, key, seller))
+                if seller:
+                    sellers[key].add(seller)
+        for item, key, seller in measurements:
+            # A matching volume is insufficient to merge two expressly named
+            # sellers. An unattributed mention adds no independent event here.
+            if len(sellers[key]) > 1:
+                if not seller:
+                    continue
+                key = (*key, seller)
+            clusters[key].add(item['publisher'])
+            if item['publisher']:
+                origin = (item.get('published_at') or item['fact_date'].isoformat(),
+                          item['source_id'], item['publisher'])
+                originals[key] = min(originals.get(key, origin), origin)
+            if not item.get('approximate'):
+                exact_clusters[key].add(item['publisher'])
                 if item['publisher']:
-                    origin = (item.get('published_at') or item['fact_date'].isoformat(),
-                              item['source_id'], item['publisher'])
-                    originals[key] = min(originals.get(key, origin), origin)
-                if not item.get('approximate'):
-                    exact_clusters[key].add(item['publisher'])
-                    if item['publisher']:
-                        exact_originals[key] = min(exact_originals.get(key, origin), origin)
+                    exact_originals[key] = min(exact_originals.get(key, origin), origin)
         measured_publishers = sorted({publisher for group in clusters.values() for publisher in group if publisher})
         exact_publishers = sorted({publisher for group in exact_clusters.values() for publisher in group if publisher})
         independent_events = len(clusters)

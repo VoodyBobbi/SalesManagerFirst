@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from sales_manager.research.access import verify_free_access
-from sales_manager.research.providers import GDELTProvider, SearchResult
+from sales_manager.research.providers import ExaProvider, GDELTProvider, MediaWikiProvider, SearchResult
 from sales_manager.research.service import ResearchService, MARKET_INDEX_LIMIT
 from sales_manager.storage import Store, now
 
@@ -149,9 +149,17 @@ def test_company_plan_uses_local_terms_without_replacing_original_product(tmp_pa
     try:
         service = ResearchService(store, SimpleNamespace(get=lambda _: ''))
         countries = canonical_countries(['KZ'])
-        tasks = service._company_tasks('мука', countries, {'mediawiki': object()})
-        assert any(task.get('provider') == 'mediawiki' and task['query'] == 'мука' for task in tasks)
-        assert any(task.get('provider') == 'mediawiki' and 'көтерме сауда' in task['query']
-                   and task['query'].endswith('Қазақстан') for task in tasks)
+        mediawiki = MediaWikiProvider(Mock(return_value={}))
+        entity_tasks = service._company_tasks('мука', countries, {'mediawiki': mediawiki})
+        assert {task['query'] for task in entity_tasks if task.get('provider') == 'mediawiki'} == {'мука', 'ұн'}
+
+        request = Mock(return_value={'result': {'content': []}})
+        exa = ExaProvider('', request)
+        tasks = service._company_tasks('мука', countries, {'mediawiki': mediawiki, 'exa': exa})
+        regional, = [task for task in tasks if task.get('provider') == 'exa' and 'көтерме сауда' in task['query']]
+        assert regional['query'] == 'ұн көтерме сауда Қазақстан'
+        service._search('exa', exa, regional['query'], regional['country'])
+        request.assert_called_once()
+        assert request.call_args.kwargs['json']['params']['arguments']['query'] == regional['query']
     finally:
         store.close()

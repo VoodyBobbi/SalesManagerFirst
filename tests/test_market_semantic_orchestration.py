@@ -71,6 +71,62 @@ def test_application_evidence_generates_targeted_buyer_queries(tmp_path, monkeyp
         store.close()
 
 
+@pytest.mark.parametrize('application_path', ['application', 'catalog'])
+def test_buyer_lookup_keeps_useful_result_after_generic_hit_from_same_site(tmp_path, monkeypatch, application_path):
+    from sales_manager.research.extraction import parse_page
+
+    store = Store(tmp_path / 'buyers.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name: ''))
+    product = store.ensure_product('Детандер')
+    provider = Mock()
+    application = 'Детандер применяется на криогенных заводах.'
+    companies = {
+        'https://cryo.example/': ('ООО Криозавод', 'Мы закупаем детандер для нашего криогенного завода в России.'),
+        'https://another.example/': ('ООО Другой завод', 'Наш криогенный завод в России продаёт только компрессоры.'),
+    }
+
+    def search(query, *_args, **_kwargs):
+        if 'назначение отрасли применение' in query:
+            return [SearchResult('https://technical.example/catalog', 'Детандер', 'Детандер и его паспорт.'),
+                    SearchResult(f'https://technical.example/{application_path}', 'Детандер', application)]
+        if 'криогенный завод закупки' in query:
+            return [SearchResult(url, title, text, 'Россия') for url, (title, text) in companies.items()]
+        return []
+
+    def fetch(url, country):
+        title, text = companies.get(url, ('Назначение', application))
+        page = parse_page(f'<title>{title}</title><p>{text}</p>', url, country)
+        page['source_id'] = store.put_source(url, page['title'], page['text'])
+        return page
+
+    provider.search.side_effect = search
+    monkeypatch.setattr(service, '_providers', lambda: {'firecrawl': provider})
+    monkeypatch.setattr(service, '_page', fetch)
+    try:
+        service.find_companies(product['id'], ['Россия'])
+        confirmed = store.query("""SELECT c.url FROM companies c JOIN company_fit f ON f.company_id=c.id
+            WHERE f.product_id=? AND f.status='FIT'""", (product['id'],))
+        assert [row['url'] for row in confirmed] == ['https://cryo.example/'], (
+            [call.args[0] for call in provider.search.call_args_list],
+            store.query('SELECT c.url,f.status,f.reason FROM companies c JOIN company_fit f ON f.company_id=c.id'))
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(('product', 'regional'), [
+    ('iPhone 15', 'iPhone 15'), ('мука', 'un'), ('неизвестный материал', 'неизвестный материал'),
+])
+def test_buyer_plan_uses_local_terms_without_replacing_product_specificity(tmp_path, product, regional):
+    store = Store(tmp_path / 'buyer-plan.sqlite3')
+    service = ResearchService(store, SimpleNamespace(get=lambda name: ''))
+    try:
+        plans = service._company_tasks(product, ['Узбекистан'], {'exa': object()})
+        query, = [task['query'] for task in plans if 'sotib olish' in task.get('query', '')]
+        assert query.startswith(f'{regional} sotib olish ')
+    finally:
+        store.close()
+
+
 def test_recovery_uses_deterministic_pipeline_and_gdelt_topics(tmp_path):
     store = Store(tmp_path / 'resume.sqlite3')
     service = ResearchService(store, SimpleNamespace(get=lambda name: 'test-key'))

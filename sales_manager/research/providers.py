@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from dataclasses import asdict, dataclass, field
+from itertools import zip_longest
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import httpx
@@ -1113,22 +1114,23 @@ class RSSProvider:
 
     def market_inputs(self, countries):
         if self._use_regional_discovery:
+            regional = {country: [] for country in countries}
             for source in STATISTICS_SOURCES.values():
-                if source.country in countries:
-                    yield source.url, 'retail_table', source.country, ''
-            for country in countries:
+                if source.country in regional:
+                    regional[source.country].append((source.url, 'retail_table', source.country, ''))
+            for country, inputs in regional.items():
                 for url in self.MARKET_REFERENCES.get(country, ()):
-                    yield url, 'reference', country, ''
+                    inputs.append((url, 'reference', country, ''))
                 for url in self.MARKET_FEEDS.get(country, ()):
-                    yield url, 'feed', country, ''
+                    inputs.append((url, 'feed', country, ''))
                 for url, prefix in self.MARKET_INDEXES.get(country, ()):
-                    yield url, 'index', country, prefix
+                    inputs.append((url, 'index', country, prefix))
                 for url in self.REGIONAL_DISCOVERY.get(country, ()):
-                    yield url, 'seed', country, ''
-            if 'Россия' not in countries:
-                return
-            for url in dict.fromkeys(self.urls):
-                yield url, 'feed', 'Россия', ''
+                    inputs.append((url, 'seed', country, ''))
+                if country == 'Россия':
+                    inputs.extend((url, 'feed', country, '') for url in dict.fromkeys(self.urls))
+            for batch in zip_longest(*regional.values()):
+                yield from (task for task in batch if task is not None)
             return
         for url in dict.fromkeys(self.urls):
             yield url, 'feed', '', ''

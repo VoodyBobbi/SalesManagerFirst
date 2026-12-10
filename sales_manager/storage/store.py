@@ -378,17 +378,13 @@ class Store:
             (source_key, country, kind, document_url, title, period, published_at, sha256,
              json.dumps(facts, ensure_ascii=False, sort_keys=True), provenance, now()))
 
-    def keep_statistics_snapshot(self, **snapshot):
-        """Keep packaged verified data, but never replace a fresher extraction."""
-        existing = self.one('SELECT id FROM statistics_snapshots '
-                            'WHERE source_key=? AND document_url=? AND period=?',
-                            (snapshot['source_key'], snapshot['document_url'], snapshot['period']))
-        if existing is None:
-            self.save_statistics_snapshot(**snapshot)
-
-    def latest_statistics_snapshot(self, country, kind):
-        row = self.one('SELECT * FROM statistics_snapshots WHERE country=? AND kind=? '
-                       'ORDER BY fetched_at DESC,id DESC LIMIT 1', (country, kind))
+    def latest_statistics_snapshot(self, country, kind, source_key):
+        # A previous installation may still contain packaged facts. Preserve
+        # its history, but only reuse documents the application has fetched.
+        row = self.one('''SELECT * FROM statistics_snapshots
+                       WHERE country=? AND kind=? AND (source_key=? OR document_url=?)
+                       AND provenance LIKE 'Документ статистики · %'
+                       ORDER BY fetched_at DESC,id DESC LIMIT 1''', (country, kind, source_key, source_key))
         if row is None:
             return None
         try:

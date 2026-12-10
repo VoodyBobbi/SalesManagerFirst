@@ -39,6 +39,9 @@ def test_distinct_sellers_and_verbatim_reprints(service_for_market):
             {'official_statistics': True}), lambda _: None)
     assert len(service.store.query('SELECT * FROM market_observations')) == 2
     assert len(service.store.query('SELECT * FROM market_observation_sources')) == 3
+    group, = service.market_ranking(['Россия'])['unscored_groups']
+    market, = group['index_inputs']
+    assert market['exact_events'] == 2 and market['exact_corroborated']
 
 
 def test_old_model_workspace_remains_and_market_uses_generic_kind(service_for_market):
@@ -87,7 +90,11 @@ def test_sellers_in_preceding_article_context_are_distinct_but_reprints_merge(se
             {'official_statistics': True}), lambda _: None)
     assert len(service.store.query('SELECT * FROM market_observations')) == 2
     assert len(service.store.query('SELECT * FROM market_observation_sources')) == 3
-    assert not service.market_ranking(['Россия'])['rows']
+    ranking = service.market_ranking(['Россия'])
+    assert not ranking['rows']
+    group, = ranking['unscored_groups']
+    market, = group['index_inputs']
+    assert market['exact_events'] == 2 and market['exact_corroborated']
 
 
 import pytest

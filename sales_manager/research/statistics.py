@@ -1,14 +1,12 @@
 """Read attributable product measurements from public reports and registers."""
 from collections import defaultdict
 from contextlib import contextmanager
-import json
 import math
 import re
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
-from pathlib import Path
 from unicodedata import combining, normalize
 from urllib.parse import urlencode, urljoin, urlsplit
 from xml.etree.ElementTree import ParseError
@@ -238,23 +236,6 @@ def statistics_snapshot_current(kind, period, as_of):
         window = 10 if kind == 'trade_workbook' else 7
         return first <= last and as_of - timedelta(days=window) <= last <= as_of
     return False
-
-
-def statistics_seed():
-    """Verified historical extractions shipped as data, not as source constants."""
-    try:
-        payload = json.loads(Path(__file__).with_name('statistics_seed.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError, UnicodeDecodeError):
-        return ()
-    snapshots = payload.get('snapshots') if isinstance(payload, dict) else None
-    if not isinstance(snapshots, list):
-        return ()
-    required = ('source_key', 'country', 'kind', 'document_url', 'title', 'period', 'provenance')
-    return tuple(item for item in snapshots
-                 if isinstance(item, dict) and all(isinstance(item.get(key), str) and item.get(key)
-                                                   for key in required)
-                 and isinstance(item.get('facts'), dict) and item['facts'])
-
 
 
 def _statistical_document(source, url):

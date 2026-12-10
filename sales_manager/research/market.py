@@ -730,6 +730,14 @@ _ACCESSORY_HEADS = re.compile(
     r'adapters?|mounts?|straps?|skins?|bumpers?|pouches?|bags?)\b', re.I)
 
 
+@lru_cache(maxsize=256)
+def _named_category_spans(text):
+    return tuple((category, match.start(), match.end())
+                 for category in ALIASES.keys() | MARKET_ALIASES.keys()
+                 for pattern in _product_patterns(category)[1:]
+                 for match in pattern.finditer(text))
+
+
 def _direct_product_spans(product, text):
     for pattern in _product_patterns(product):
         for match in pattern.finditer(text):
@@ -741,9 +749,10 @@ def _direct_product_spans(product, text):
             # "smartphone cases" is an accessory market, not the phone market.
             if _ACCESSORY_HEADS.match(text[match.end():].lstrip()):
                 continue
-            if product == 'автомобиль' and (
-                    re.search(r'\bгрузов\w*\s*$', text[:match.start()], re.I) or
-                    re.match(r'\s+с\s+пробег\w*', text[match.end():], re.I)):
+            # The type with the longer classified name owns the measurement.
+            if any(category != product and start <= match.start() and match.end() <= end
+                   and (start < match.start() or match.end() < end)
+                   for category, start, end in _named_category_spans(text)):
                 continue
             yield match.span()
 

@@ -12,7 +12,7 @@ from sales_manager.research.service import ResearchService
 from sales_manager.research.statistics import (
     RETAIL_TABLES, STATISTICS_SOURCES, ContractRegister, ExchangeRegister, RetailIndexReport, PublishedSalesReport,
     _retail_index_rows, exchange_trades, retail_table_facts,
-    statistics_candidates, statistics_facts, statistics_seed, statistics_snapshot_current,
+    statistics_candidates, statistics_facts, statistics_snapshot_current,
     TradeWorkbookRegister, trade_workbook_facts, validate_retail_excerpt,
 )
 from sales_manager.storage import Store
@@ -147,7 +147,7 @@ def test_retail_pdf_uses_previous_year_index_with_unchanged_scope():
                                       page, date(2026, 11, 28)))
 
 
-def test_statistical_dns_failure_uses_candidate_then_labels_current_snapshot(tmp_path, monkeypatch):
+def test_periodic_statistics_uses_downloaded_snapshot_after_dns_failure(tmp_path, monkeypatch):
     import sales_manager.research.service as orchestration
 
     class Clock(datetime):
@@ -157,36 +157,59 @@ def test_statistical_dns_failure_uses_candidate_then_labels_current_snapshot(tmp
 
     report = next(source for source in STATISTICS_SOURCES.values() if isinstance(source, RetailIndexReport))
     document = 'https://www.stat.tj/wp-content/uploads/2026/10/retail-2026.pdf'
-    seed = statistics_seed()[0]
+    context = f'{report.heading}\n{report.scope}\nв сопоставимых ценах; год к году'
+    page = '2023    2024    2025\nСахар    101,2    110    122,4'
+    extracted = {name: [fact] for name, fact in
+                 _retail_index_rows(report, report.pages[0], context, page, date(2026, 11, 29))}
     monkeypatch.setattr(orchestration, 'datetime', Clock)
     with closing(Store(tmp_path / 'research.sqlite3')) as store:
         service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+        assert store.one('SELECT * FROM statistics_snapshots') is None
+        store.save_statistics_snapshot(source_key=report.url, country=report.country, kind='retail_index',
+                                       document_url=document, title=report.title, period='2025',
+                                       facts=extracted, provenance='Проверенный снимок из хранилища · 2025')
+        assert service._statistics_snapshot(report, date(2026, 11, 29)) is None
         urls = []
 
-        def fetch(url):
+        def fail(url):
             urls.append(url)
             raise DnsFetchError('Временная ошибка DNS')
 
-        monkeypatch.setattr(service.fetcher, 'fetch_statistics_pdf', fetch)
         monkeypatch.setattr(service.fetcher, 'fetch_document', lambda url: FetchResult(
             url, 200, f'<a href="{document}">Основные показатели торговли и услуг 2026</a>'.encode()))
         countries = [report.country]
         provider = service._providers()['rss']
         task = service._market_feed_task(report.url, 'retail_table', report.country, countries)
+        monkeypatch.setattr(service.fetcher, 'fetch_statistics_pdf', lambda url: FetchResult(url, 200, b'%PDF'))
+        monkeypatch.setattr(orchestration, 'statistics_facts', lambda *args, **kwargs: extracted)
+        service._run('market', None, countries, [task], {'rss': provider}, lambda _message: None, None)
+
+        store.execute("DELETE FROM cache WHERE key LIKE 'periodic-statistics:%'")
+        monkeypatch.setattr(service.fetcher, 'fetch_statistics_pdf', fail)
         service._run('market', None, countries, [task], {'rss': provider}, lambda _message: None, None)
         assert urls == [document]
         stored = store.one('SELECT * FROM statistics_snapshots')
-        assert stored['period'] == '2025' and stored['document_url'] == seed['document_url']
-        assert store.one('SELECT COUNT(*) AS n FROM market_observations')['n'] == len(seed['facts'])
-        source = store.one('SELECT url,title,text FROM sources')
-        assert source['url'] != report.url and 'Исторический снимок' in source['title']
-        assert f'Проверенный снимок из хранилища · 2025 · SHA-256 {seed["sha256"]}' in source['text']
-        assert store.one('SELECT status FROM job_queue')['status'] == 'done'
+        assert stored['period'] == '2025' and stored['document_url'] == document
+        assert store.one('SELECT COUNT(*) AS n FROM market_observations')['n'] == len(extracted)
+        source = store.one("SELECT url,title,text FROM sources WHERE title LIKE 'Исторический снимок%'")
+        assert source['url'] == document
+        assert 'Проверенный снимок из хранилища · 2025' in source['text']
         assert service._statistics_snapshot(report, date(2026, 11, 29)) is not None
         assert service._statistics_snapshot(report, date(2027, 1, 1)) is None
         assert not statistics_snapshot_current('retail_index', '2025', date(2027, 1, 1))
         # A fallback must be retried from the publisher, not frozen in the cache.
         assert store.one("SELECT COUNT(*) AS n FROM cache WHERE key LIKE 'periodic-statistics:%'")['n'] == 0
+
+
+def test_statistics_reserve_does_not_substitute_another_source_of_same_kind(tmp_path):
+    first = 'https://siat.stat.uz/data/2683/?lang=ru'
+    second = 'https://siat.stat.uz/data/3729/?lang=ru'
+    with closing(Store(tmp_path / 'statistics.sqlite3')) as store:
+        store.save_statistics_snapshot(source_key=first, country='Узбекистан', kind='annual_indicator',
+                                       document_url=first, title='Показатель', period='2025', facts={},
+                                       provenance=f'Документ статистики · {first}')
+        assert store.latest_statistics_snapshot('Узбекистан', 'annual_indicator', first) is not None
+        assert store.latest_statistics_snapshot('Узбекистан', 'annual_indicator', second) is None
 
 
 def test_exchange_stores_reconciled_domestic_turnover_over_complete_sessions(tmp_path, monkeypatch):

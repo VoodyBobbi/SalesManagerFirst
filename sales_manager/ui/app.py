@@ -29,7 +29,7 @@ from sales_manager.research.market import MARKET_PERIOD_LABEL, import_statistics
 from sales_manager.research.providers import (
     ANONYMOUS_KEYED_PROVIDERS, InvalidKeyError, QuotaError, RateLimitError, close_provider_http,
 )
-from sales_manager.research.reporting import MARKET_COOLDOWN_REASONS, coverage_message, market_summary
+from sales_manager.research.reporting import MARKET_COOLDOWN_REASONS, coverage_message, market_recovery_at, market_summary
 from sales_manager.research.service import SOURCE_PAUSE_RECOVERY_HOURS
 from sales_manager.storage import Secrets, Store
 from sales_manager.storage.settings_save import apply_settings
@@ -932,8 +932,11 @@ class Window(QMainWindow):
         if not countries:
             self.statusBar().showMessage('Выберите страны исследования.', 8000)
             return
-        market_resume = kind == 'market' and bool(self.store.one(
-            "SELECT id FROM job_runs WHERE kind='market' AND product_id IS NULL AND countries=? AND status IN ('paused','failed','running','interrupted','complete_partial') LIMIT 1",
+        market_resume = kind == 'market' and bool(self.store.one("""SELECT id FROM job_runs WHERE kind='market'
+            AND product_id IS NULL AND countries=? AND reason!='user' AND (
+                status IN ('paused','failed','running','interrupted','complete_partial') OR
+                (status='complete' AND EXISTS (SELECT 1 FROM job_queue q
+                    WHERE q.run_id=job_runs.id AND q.status='deferred'))) LIMIT 1""",
             (json.dumps(self.countries, ensure_ascii=False),)))
         keys = {name: self._saved_credential_fields[name + '_key'] for name in self.source_keys}
         sources = None
@@ -977,6 +980,7 @@ class Window(QMainWindow):
         token = self.research_cancel
         token.run_id = None
         generation = self._scope_generation
+        previous_progress = self._market_queue_progress(run_id) if recovery and kind == 'market' else None
         def current_scope():
             return (not hidden_recovery and generation == self._scope_generation and countries == self.countries
                     and (kind == 'market' or product_id == self.product_id))
@@ -1008,6 +1012,10 @@ class Window(QMainWindow):
                 self._market_run_id = assigned_id
         def succeeded(result):
             remember_run(result)
+            if previous_progress is not None and not any(
+                    after > before for after, before in zip(self._market_queue_progress(run_id), previous_progress)):
+                # Waiting for the same unchanged work again spends requests without advancing this run.
+                self._recovery_attempted.add(run_id)
             if current_scope():
                 self.research_done(result)
         def progress(message):
@@ -1080,7 +1088,8 @@ class Window(QMainWindow):
         if not run or not run['queued'] or run['reason'] == 'user':
             self.busy_overlay.stop()
             return
-        if run['kind'] == 'market' and run['reason'] in MARKET_COOLDOWN_REASONS:
+        market_recovery = self._recovery_run(run['id']) if run['kind'] == 'market' else None
+        if run['kind'] == 'market' and run['reason'] in MARKET_COOLDOWN_REASONS and not market_recovery:
             self.busy_overlay.stop()
             return
         if run['kind'] == 'companies' and (run['status'] == 'complete' or (
@@ -1089,16 +1098,20 @@ class Window(QMainWindow):
             self.busy_overlay.stop()
             return
         if run['status'] == 'complete_partial' and run['reason'] not in (
-                'ai_pending', 'source_cooldown', 'discovery_limited', 'cooldown'):
+                'ai_pending', 'discovery_limited', *MARKET_COOLDOWN_REASONS):
             self.busy_overlay.stop()
             return
         if run['status'] == 'complete' and not self.store.one(
                 "SELECT 1 FROM job_queue WHERE run_id=? AND status='deferred' LIMIT 1", (run['id'],)):
             self.busy_overlay.stop()
             return
-        automatic = self._can_auto_continue(run)
+        automatic = bool(market_recovery) if run['kind'] == 'market' else self._can_auto_continue(run)
         message = ('Поиск приостановлен. Ожидается автоматическое продолжение.' if automatic else
                    'Поиск приостановлен. Ожидается возобновление пользователем.')
+        if market_recovery and run['reason'] in MARKET_COOLDOWN_REASONS:
+            ready_at = market_recovery[0]['ready_at']
+            if ready_at > time.time():
+                message = f'Поиск продолжится после {datetime.fromtimestamp(ready_at):%d.%m в %H:%M}.'
         def cancel_saved():
             self.store.execute("""UPDATE job_runs SET status='interrupted',reason='user',
                 message='Поиск отменён. Найденные результаты сохранены.',updated_at=CURRENT_TIMESTAMP
@@ -1138,9 +1151,10 @@ class Window(QMainWindow):
                     self._market_request += 1
                     self._market_loaded_countries = tuple(self.countries)
                     self._show_market(ranking)
-                elif result.get('run_id'):
+                if result.get('run_id'):
                     message = market_summary(self.store, result['run_id'], self.countries,
-                                             count=result.get('count', len(self.market_rows)))['message']
+                                             count=result.get('count', len(self.market_rows)), rows=self.market_rows,
+                                             provider_status=getattr(self.research, 'provider_status', None))['message']
                 self.market_research_notice.setText(message or 'Исследование закончено. Результаты сохранены.')
                 self.market_research_notice.show()
                 return
@@ -1229,7 +1243,8 @@ class Window(QMainWindow):
                         (self._market_progress_message or 'Идёт исследование рынка…') if kind == 'market' else
                         'Поиск идёт. Ищем компании, которым может подойти товар.')
             elif kind == 'market' and self._market_run_id is not None:
-                text = market_summary(self.store, self._market_run_id, self.countries, rows=self.market_rows)['message']
+                text = market_summary(self.store, self._market_run_id, self.countries, rows=self.market_rows,
+                                      provider_status=getattr(self.research, 'provider_status', None))['message']
             elif kind == 'market':
                 text = widget.text()
             else:
@@ -1281,10 +1296,20 @@ class Window(QMainWindow):
             self.store.get_setting('ai.auto_assess', True)
             and self._ai_research_allowed())
 
-    def _recovery_run(self):
-        if not self._session_research_runs:
+    def _market_queue_progress(self, run_id):
+        row = self.store.one("""SELECT COALESCE(SUM(status IN ('done','skipped','failed')),0) AS finished,
+            COALESCE(SUM(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.cursor') END),0) AS read,
+            COALESCE(SUM(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.failures') END),0) AS retries
+            FROM job_queue WHERE run_id=?""", (run_id,))
+        return row['finished'], row['read'], row['retries']
+
+    def _recovery_run(self, run_id=None):
+        if run_id is not None and run_id not in self._session_research_runs:
             return None
-        placeholders = ','.join('?' for _ in self._session_research_runs)
+        run_ids = (run_id,) if run_id is not None else tuple(self._session_research_runs)
+        if not run_ids:
+            return None
+        placeholders = ','.join('?' for _ in run_ids)
         runs = self.store.query(f"""SELECT r.id,r.kind,r.product_id,r.countries,r.reason,
             (julianday(r.created_at)<julianday('now', ?)) AS old,
             MAX(COALESCE(json_extract(q.payload,'$.phase'),'')!='search') AS local_work,
@@ -1298,22 +1323,21 @@ class Window(QMainWindow):
                 AND json_extract(q.payload,'$.provider')='gdelt'
             WHERE r.id IN ({placeholders}) AND r.reason!='user' AND (
                 r.status IN ('paused','interrupted','failed','running') OR
-                (r.status='complete_partial' AND r.reason IN ('ai_pending','source_cooldown','discovery_limited')) OR
+                (r.status='complete_partial' AND r.reason IN (
+                    'ai_pending','source_cooldown','source_cooldown_exhausted','discovery_limited','cooldown')) OR
                 (r.status='complete' AND r.kind='market' AND q.status='deferred'))
             GROUP BY r.id""",
-                                (f'-{SOURCE_PAUSE_RECOVERY_HOURS} hours', *self._session_research_runs))
+                                 (f'-{SOURCE_PAUSE_RECOVERY_HOURS} hours', *run_ids))
         eligible = []
         for run in runs:
             if not self._can_auto_continue(run):
-                continue
-            if run['kind'] == 'market' and run['reason'] in MARKET_COOLDOWN_REASONS:
                 continue
             if run['kind'] == 'market' and run['reason'] == 'error' and run['id'] != self._market_run_id:
                 continue
             countries = saved_research_countries(run['countries'])
             if not countries:
                 continue
-            if run['reason'] in ('cooldown', 'source_cooldown') and not run['local_work']:
+            if run['kind'] != 'market' and run['reason'] in ('cooldown', 'source_cooldown') and not run['local_work']:
                 scope = ('companies', tuple(self.countries), self.product_id)
                 active = run['id'] == self._visible_research_run_id(scope)
                 if not active and (run['old'] or countries != self.countries):
@@ -1321,6 +1345,13 @@ class Window(QMainWindow):
             if run['kind'] == 'companies' and run['reason'] in ('cooldown', 'source_cooldown'):
                 ready_at = self.research.company_recovery_at(run['id'])
                 if ready_at is None:
+                    continue
+                run['ready_at'] = ready_at
+            if run['kind'] == 'market':
+                ready_at = market_recovery_at(
+                    self.store, run['id'], provider_status=getattr(self.research, 'provider_status', None))
+                if ready_at is None or (run['reason'] in MARKET_COOLDOWN_REASONS
+                                       and ready_at > time.time() + SOURCE_PAUSE_RECOVERY_HOURS * 3600):
                     continue
                 run['ready_at'] = ready_at
             eligible.append((run, countries))

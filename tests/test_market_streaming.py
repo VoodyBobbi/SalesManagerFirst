@@ -121,7 +121,8 @@ def test_full_market_rating_is_available_while_discovery_queue_is_saved(market, 
     result = research.research_market(['Молдова'])
     assert result['status'] == 'complete_partial' and result['reason'] == 'discovery_limited'
     assert result['deferred'] == 1 and len(result['ranking']['rows']) == 10
-    assert 'продолжатся в фоне' in result['message']
+    assert result['message'].startswith('Результаты доступны. Найдено товаров: 10.')
+    assert 'продолжатся в фоне' not in result['message']
     assert store.one('SELECT status FROM job_queue')['status'] == 'deferred'
 
 

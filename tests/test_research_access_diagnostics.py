@@ -47,8 +47,12 @@ def test_refresh_failure_explains_why_no_source_can_run(research, monkeypatch, k
 
     assert result['count'] == 0
     assert reason in research.provider_status('tavily')['message']
-    if kind == 'market':
-        assert reason not in result['message']
+    assert reason not in result['message']
+    stored = research.store.one('SELECT message FROM job_runs WHERE id=?', (result['run_id'],))
+    assert reason not in stored['message']
+    diagnostics = research.store.query('SELECT message FROM job_diagnostics WHERE run_id=? AND provider=?',
+                                       (result['run_id'], 'tavily'))
+    assert any(reason in row['message'] for row in diagnostics)
     expected = ({'market': 'source_cooldown_exhausted', 'companies': 'company_sources_limited'}
                 if error_class is RateLimitError else
                 {'market': 'sources_exhausted', 'companies': 'sources_unavailable'})

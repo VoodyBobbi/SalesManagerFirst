@@ -133,7 +133,8 @@ def test_connection_error_is_not_source_success_and_job_finishes(market_case, mo
     assert result['status'] == 'complete'
     assert result['pending'] == 0 and result['sources_used'] == 0
     assert store.one('SELECT COUNT(*) n FROM job_source_responses')['n'] == 0
-    assert 'Доступные источники исчерпаны' in result['message']
+    assert 'Источники недоступны' in result['message']
+    assert 'Доступные источники исчерпаны' not in result['message']
     assert store.query('SELECT message FROM job_diagnostics')
     assert_short_summary(result)
 
@@ -174,7 +175,7 @@ def test_long_limit_publishes_verified_results_and_retains_source_tasks(market_c
     assert min(task['ready_at'] for task in delayed) >= earliest
     assert len(limited.calls) == 1
     summary = market_summary(store, result['run_id'], ['Россия'], count=2)
-    assert summary['message'].startswith('Поиск завершён.')
+    assert summary['message'].startswith('Охват ограничен.')
     # A pause limits coverage; the summary must not call such a run exhaustive.
     assert 'Доступные источники исчерпаны' not in summary['message']
     assert 'Охват ограничен' in summary['message']
@@ -189,6 +190,35 @@ def test_long_limit_publishes_verified_results_and_retains_source_tasks(market_c
     assert resumed['run_id'] == result['run_id'] and resumed['status'] == 'complete'
     assert resumed['count'] == 2 and resumed['deferred'] == 0
     assert len(limited.calls) > 1 and feed.calls == 1
+
+
+def test_next_market_check_uses_each_adapter_and_site_deadline(market_case):
+    store, _ = market_case
+    run_id = store.execute("INSERT INTO job_runs(kind,status,reason,countries,created_at,updated_at) "
+                           "VALUES('market','complete','source_cooldown_exhausted','[]',?,?)", (now(), now()))
+    current = int(time.time())
+    store.set_setting('search.gdelt_pause', {'retry_until': current + 3600})
+    store.set_setting('search.exa_status', {'retry_until': current + 900})
+    jobs = (
+        ('gdelt', {'phase': 'search', 'provider': 'gdelt', 'ready_at': current + 30}, 'deferred'),
+        ('exa', {'phase': 'search', 'provider': 'exa', 'ready_at': current + 120}, 'deferred'),
+        ('first-site', {'phase': 'search', 'provider': 'rss', 'rss_input': 'index',
+                        'query': 'https://national.test/first', 'lane_ready_at': current + 600}, 'failed'),
+        ('second-site', {'phase': 'search', 'provider': 'rss', 'rss_input': 'index',
+                         'query': 'https://national.test/second', 'ready_at': current + 60}, 'deferred'),
+    )
+    for key, task, status in jobs:
+        store.execute('INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,?)',
+                      (run_id, key, json.dumps(task), status))
+
+    def next_check():
+        return market_summary(store, run_id, [], rows=[])['next_check_at']
+
+    assert next_check() == current + 600
+    store.execute("UPDATE job_queue SET status='done' WHERE task_key='second-site'")
+    assert next_check() == current + 900
+    store.execute("UPDATE job_queue SET status='done' WHERE task_key='exa'")
+    assert next_check() == current + 3600
 
 
 def test_exhausted_research_without_pauses_keeps_exhaustive_wording(market_case):

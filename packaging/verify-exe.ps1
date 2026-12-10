@@ -17,7 +17,7 @@ foreach($sourceFile in Get-ChildItem -LiteralPath $sourceRoot -Filter '*.py' -Fi
     $relative=$sourceFile.FullName.Substring($sourceRoot.Length+1).Replace('\','/')
     $manifestFiles+=,[pscustomobject]@{path=('sales_manager/'+$relative);sha256=(Get-FileHash -LiteralPath $sourceFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
 }
-foreach($asset in @('assets\app.ico','ui\check.svg','ui\arrow-down.svg','ui\arrow-up.svg','ai\certs\russian_trusted_root_ca.pem','research\statistics_seed.json')){
+foreach($asset in @('assets\app.ico','ui\check.svg','ui\arrow-down.svg','ui\arrow-up.svg','ai\certs\russian_trusted_root_ca.pem')){
     $assetPath=Join-Path $sourceRoot $asset
     $relative=$asset.Replace('\','/')
     $manifestFiles+=,[pscustomobject]@{path=('sales_manager/'+$relative);sha256=(Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()}

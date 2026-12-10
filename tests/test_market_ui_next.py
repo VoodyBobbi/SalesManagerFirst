@@ -1,6 +1,7 @@
 """Market controls expose durable business results, not provider diagnostics."""
 import json
 import threading
+import time
 
 import pytest
 from PySide6.QtWidgets import QLabel, QPushButton
@@ -157,10 +158,63 @@ def test_long_source_cooldown_preserves_ranking_without_waiting(window, monkeypa
     window.start_market()
     qtbot.waitUntil(lambda: not window.workers)
     assert window.market_table.rowCount() == 4
-    assert window.market_research_notice.text().startswith('Поиск завершён.')
+    assert window.market_research_notice.text().startswith('Охват ограничен.')
     assert window._recovery_run() is None
     assert window.busy_overlay.isHidden()
     assert window.country_button.isEnabled()
+
+
+def test_market_cooldown_resumes_only_in_explicitly_started_session(window, monkeypatch, qtbot):
+    run_id = saved_market(window, monkeypatch, 'complete', 4)
+    window.store.execute("UPDATE job_runs SET reason='source_cooldown_exhausted' WHERE id=?", (run_id,))
+    when = time.time() + 60
+    window.store.set_setting('search.gdelt_pause', {'retry_until': when + 3600})
+    for key, task in (
+            ('gdelt', {'phase': 'search', 'provider': 'gdelt'}),
+            ('national', {'phase': 'search', 'provider': 'rss', 'rss_input': 'index',
+                          'query': 'https://national.test/market', 'ready_at': when})):
+        window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,'deferred')",
+                             (run_id, key, json.dumps(task)))
+    window.store.set_setting('research.countries', window.countries)
+    reopened = app.Window(store=Store(window.store.path), secrets=MemorySecrets())
+    reopened.timer.stop()
+    reopened.startup_mail_timer.stop()
+    qtbot.addWidget(reopened)
+    calls = []
+
+    def resume(saved_id, *_):
+        calls.append(saved_id)
+        if len(calls) == 1:
+            reopened.store.execute("""UPDATE job_queue SET payload=json_set(payload,'$.ready_at',?,'$.failures',1)
+                WHERE task_key='national'""", (when + 7200,))
+        return {'run_id': saved_id, 'status': 'complete'}
+
+    monkeypatch.setattr(reopened.research, 'resume_market', resume, raising=False)
+    reopened.recover_research()
+    assert reopened._recovery_run() is None and not calls
+    assert not reopened.recovery_timer.isActive()
+
+    monkeypatch.setattr(reopened.research, 'research_market',
+                        lambda *_: {'run_id': run_id, 'status': 'complete'}, raising=False)
+    reopened.start_market()
+    qtbot.waitUntil(lambda: not reopened.workers)
+    assert reopened._recovery_run()[0]['ready_at'] == when
+    assert reopened.recovery_timer.isActive()
+    assert not calls
+
+    reopened.store.execute("UPDATE job_queue SET payload=json_set(payload,'$.ready_at',0) WHERE task_key='national'")
+    reopened.recover_research()
+    qtbot.waitUntil(lambda: not reopened.workers)
+    assert calls == [run_id]
+    assert reopened._recovery_run()[0]['ready_at'] == when + 3600
+
+    reopened.store.set_setting('search.gdelt_pause', {})
+    reopened.recover_research()
+    qtbot.waitUntil(lambda: not reopened.workers)
+    assert calls == [run_id, run_id]
+    assert reopened._recovery_run() is None and not reopened.recovery_timer.isActive()
+    reopened.recover_research()
+    assert calls == [run_id, run_id]
 
 
 def test_paused_manual_url_does_not_intercept_regular_company_search(window, monkeypatch):

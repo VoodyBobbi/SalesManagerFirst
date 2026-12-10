@@ -16,7 +16,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .extraction import (discover_feed_links, domain_of, emails_in, is_directory, is_marketplace, legal_id_roles,
                          marketplace_seller_hint, mentioned_organizations, parse_market_page, parse_page,
                          phone_normalize, external_links, sitemap_links)
-from .normalization import (CATEGORIES, COUNTRIES, PRODUCTS, buyer_application_key, buyer_segments, clean_text,
+from .normalization import (CATEGORIES, COUNTRIES, PRODUCTS, buyer_application_key, buyer_application_query,
+                            buyer_segments, clean_text,
                             company_identity, company_identity_key, documented_buyer_applications,
                             matches_product, normalize_product,
                             market_product_candidates, market_product_kind, organization_key,
@@ -34,7 +35,7 @@ from .statistics import (STATISTICS_SOURCES, AnnualIndicator, ContractRegister, 
                          RetailIndexReport, STATISTICS_SNAPSHOT_PREFIXES, TradeWorkbookRegister, exchange_facts,
                          exchange_market_date, exchange_sessions, exchange_trades,
                          statistics_candidates, statistics_facts, statistics_kind, statistics_profile,
-                         statistics_seed, statistics_snapshot_current, statistics_snapshot_period,
+                         statistics_snapshot_current, statistics_snapshot_period,
                          trade_workbook_facts)
 from .registry import ADAPTERS, market_source_names
 from .demand_index import _evidence_key
@@ -44,7 +45,7 @@ from .public_sources import (industry_catalogs, source_urls, public_source_host,
                              published_company_sites, select_navigation, company_directory_documents,
                              company_sites_from_directory_pdf, research_page_address)
 from .reporting import (MARKET_COOLDOWN_EXHAUSTED, MARKET_COOLDOWN_REASONS,
-                        coverage_message, market_summary, source_coverage)
+                        coverage_message, market_source_lane, market_summary, source_coverage)
 from .access import (PROOF_TTL, PROOF_VERSION, TAVILY_SEARCH_COST, credential_hash, free_access_allowed,
                      provider_access, reconcile_tavily_allowance, tavily_balance, verify_free_access)
 from .geography import COUNTRY_CODES, COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, canonical_countries, saved_research_countries
@@ -182,8 +183,6 @@ class ResearchService:
         self._market_abort = False
         self.fetcher.cancel_check = self._check_cancelled
         self.fetcher.on_request = self._market_http_attempt
-        for snapshot in statistics_seed():
-            self.store.keep_statistics_snapshot(**snapshot)
 
     def _market_http_attempt(self, url):
         metrics = getattr(self, '_market_metrics', None)
@@ -1296,7 +1295,7 @@ class ResearchService:
                           'en' if product_name.isascii() else '')
         for country in countries:
             language = COUNTRY_LANGUAGES.get(country, 'en')
-            localized = local_product_name(kind, language) or product_name
+            localized = local_product_name(product_name, language, fallback=True)
             for provider in ('overpass', 'wikidata', 'mediawiki', 'rss', 'catalog', 'procurement'):
                 if provider in providers:
                     if provider in ('catalog', 'procurement'):
@@ -1321,12 +1320,15 @@ class ResearchService:
                                       'query': self._buyer_query(product_name, segment, country), 'country': country})
             if language != 'ru':
                 roles = _BUYER_ROLE_QUERIES.get(language, _BUYER_ROLE_QUERIES['en'])
-                regional = route or [p for p in ('wikidata', 'mediawiki') if p in providers]
-                for index, role in enumerate(roles):
-                    for provider in regional:
+                for provider in route:
+                    for index, role in enumerate(roles):
                         tasks.append({'phase': 'search', 'provider': provider, 'query':
                                       f'{localized} {role} {COUNTRY_NAMES[country][-1]}',
                                       'country': country, 'priority': 1 + index})
+                if not route and clean_text(localized) != clean_text(product_name):
+                    tasks.extend({'phase': 'search', 'provider': provider, 'query': localized,
+                                  'country': country, 'priority': 1}
+                                 for provider in ('wikidata', 'mediawiki') if provider in providers)
                 if language not in ('en', 'ro') and localized == product_name and re.search(r'[A-Za-z]', product_name):
                     for provider in route:
                         tasks.append({'phase': 'search', 'provider': provider, 'query':
@@ -1387,19 +1389,20 @@ class ResearchService:
             if len(first_party) >= 8:
                 break
         evidence = first_party + evidence
-        application_sources = route + [name for name in ('rss', 'wikidata') if available(name)]
+        application_sources = route + (['rss'] if available('rss') else [])
         if application_sources and normalize_product(product) not in PRODUCTS and not buyer_segments(
                 product, evidence=[row['excerpt'] for row in evidence], technical_only=True):
             language = COUNTRY_LANGUAGES.get(countries[0], 'en')
-            if re.search(r'[А-Яа-яЁё]', product):
-                terms = 'назначение отрасли применение'
-            elif language == 'ro':
-                terms = 'utilizare domenii aplicații'
-            else:
-                terms = 'intended use commercial applications'
+            regional_query = buyer_application_query(product, language)
+            hint_domains = set()
+            application_domains = set()
             for name in application_sources:
                 try:
-                    results = self._search(name, providers[name], f'{product} {terms}', countries[0], limit=4)
+                    query = product if name == 'rss' else regional_query
+                    # RSS already scans the same regional feed for the bare
+                    # product. Use the same cache entry as initial discovery.
+                    limit = 10 if name == 'rss' else 4
+                    results = self._search(name, providers[name], query, countries[0], limit=limit)
                 except ProviderError:
                     continue
                 for result in results:
@@ -1410,13 +1413,20 @@ class ResearchService:
                         url = validate_url(result.url)
                     except FetchError:
                         continue
-                    if domain_of(url) in seen_domains:
+                    domain = domain_of(url)
+                    if domain in application_domains:
                         continue
-                    seen_domains.add(domain_of(url))
+                    application = next(documented_buyer_applications(product, snippet), None)
+                    if not application and (domain in seen_domains or domain in hint_domains):
+                        continue
                     sid = self.store.put_source(url, result.title, snippet)
-                    if any(documented_buyer_applications(product, snippet)):
+                    if application:
+                        application_domains.add(domain)
                         self._enqueue(run_id, {'phase': 'discovery', 'url': url, 'country': countries[0],
                                                'result': result.to_dict(), 'query': product})
+                        evidence = [row for row in evidence if row['source_id'] != sid]
+                    else:
+                        hint_domains.add(domain)
                     if not any(row['source_id'] == sid for row in evidence):
                         evidence.insert(0, {'source_id': sid, 'excerpt': snippet})
                 if any(next(documented_buyer_applications(product, row['excerpt']), None) for row in evidence):
@@ -1490,8 +1500,12 @@ class ResearchService:
                         self._enqueue(run_id, {'phase': 'search', 'provider': name,
                             'query': segment, 'country': country, 'priority': 3})
                 # The initial plan already covers product + established segments.
-                query = (self._buyer_query(product, segment, country) if segment in directions
-                         else f'{segment} {country} официальный сайт')
+                if segment in directions:
+                    query = self._buyer_query(product, segment, country)
+                elif COUNTRY_LANGUAGES[country] == 'ru':
+                    query = f'{segment} {country} официальный сайт'
+                else:
+                    query = f'{segment} {COUNTRY_NAMES[country][-1]}'
                 for name in route:
                     self._enqueue(run_id, {'phase': 'search', 'provider': name,
                         'query': query, 'country': country, 'priority': 3})
@@ -1822,10 +1836,17 @@ class ResearchService:
                 alternatives.append(name)
         if not web and not alternatives:
             return False
-        attempted = self.store.query("""SELECT json_extract(payload,'$.country') country,
+        attempted = self.store.query("""SELECT status,json_extract(payload,'$.country') country,
             json_extract(payload,'$.provider') provider, json_extract(payload,'$.query') query,
             json_extract(payload,'$.confirmation_product') product
             FROM job_queue WHERE run_id=? AND json_extract(payload,'$.followup')='confirm_signal'""", (run_id,))
+        active = {(row['country'], row['product']) for row in attempted if row['status'] in ('pending', 'running')}
+        active.update((row['country'], row['product']) for row in self.store.query("""SELECT
+            json_extract(payload,'$.result.metadata.signal_confirmation_country') country,
+            json_extract(payload,'$.result.metadata.signal_confirmation') product
+            FROM job_queue WHERE run_id=? AND status IN ('pending','running')
+            AND json_extract(payload,'$.phase')='market_page'
+            AND json_extract(payload,'$.result.metadata.signal_confirmation') IS NOT NULL""", (run_id,)))
         # A query earns more work only when a distinct publication supplies a
         # new exact observation for the queried product and market. A reprint,
         # another product in the same article, and a cached hit earn nothing.
@@ -1876,6 +1897,10 @@ class ResearchService:
             choices = sorted(prospects[country], key=lambda item: (
                 tried[country, item[1]] != 1 if depth else tried[country, item[1]], item[0]))
             for unscored_sources, product, publishers in choices:
+                # Let the current verification publish its evidence before
+                # deciding whether this target needs a second external search.
+                if (country, product) in active:
+                    continue
                 localized = local_product_name(product, language)
                 terms = _MARKET_DEMAND_TERMS.get(language) if localized else None
                 sales = (f'"{localized}" {terms} {COUNTRY_NAMES[country][-1]}' if terms else
@@ -2040,19 +2065,7 @@ class ResearchService:
                     'product': item['kind'], 'selected_countries': countries}),
                 emit, prepared_source=source['id'])
 
-    @staticmethod
-    def _market_source_lane(task):
-        if task['phase'] == 'market_page':
-            return ('site', domain_of(task['result']['url']))
-        if task['phase'] != 'search':
-            return None
-        if task.get('rss_input') or task.get('public_page'):
-            try:
-                return ('site', domain_of(task['query']))
-            except ValueError:
-                return None
-        name = task['provider']
-        return ('adapter', name)
+    _market_source_lane = staticmethod(market_source_lane)
 
     @staticmethod
     def _company_source_lane(task):
@@ -3000,18 +3013,13 @@ class ResearchService:
             message = (f'Поиск завершён. {"Доступные источники исчерпаны. " if reason == "sources_exhausted" else ""}Найдено {noun}: {count}.' + coverage_message(coverage)
                        if status in ('complete', 'complete_partial') else 'Работа прервана. Незавершённое исследование сохранено для восстановления.')
             if reason == 'sources_unavailable':
-                message += ' Часть источников не ответила. Причины сохранены в диагностике.'
+                message += ' Часть источников не ответила.'
             if reason == 'company_sources_limited':
                 message += ' Часть источников временно недоступна. Доступные направления проверены.'
             if status == 'paused':
                 message = f'Исследование продолжится автоматически. Найдено {noun}: {count}.'
             elif reason == 'user':
                 message = f'Поиск отменён. Найденные результаты сохранены. Найдено {noun}: {count}.'
-            if kind == 'companies' and not count and reason in ('sources_unavailable', 'company_sources_limited'):
-                failures = self.store.query("""SELECT DISTINCT message FROM job_diagnostics
-                    WHERE run_id=? AND provider='tavily'""", (run_id,))
-                if failures:
-                    message += ' ' + failures[-1]['message']
             if kind != 'market':
                 funnel = self._buyer_funnel(run_id, product_id) if product_id else {}
                 log_market('buyers_finished', run_id, countries=countries, status=status, reason=reason,
@@ -3031,8 +3039,9 @@ class ResearchService:
                         'billing_blocked_sources': self.billing_blocked_sources()}
             if kind == 'market':
                 diagnostic = self._market_pass_diagnostics(run_id, market_rows, started, reason, countries, discovery_limit)
-                response.update(market_summary(self.store, run_id, countries, status, count=count,
-                                               reason=reason, outcome=diagnostic['outcome'], rows=market_rows))
+                response.update(market_summary(self.store, run_id, countries, status, count=count, reason=reason,
+                                               outcome=diagnostic['outcome'], rows=market_rows,
+                                               provider_status=self.provider_status))
                 response['diagnostic'] = diagnostic
                 response['ranking'] = ranking
                 if feed_plan:
@@ -3887,7 +3896,7 @@ class ResearchService:
         kind = statistics_kind(table)
         if not kind:
             return None
-        saved = self.store.latest_statistics_snapshot(table.country, kind)
+        saved = self.store.latest_statistics_snapshot(table.country, kind, table.url)
         if saved is None or not statistics_snapshot_current(kind, saved.get('period', ''), as_of):
             return None
         return saved

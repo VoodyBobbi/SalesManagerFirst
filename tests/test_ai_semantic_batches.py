@@ -165,7 +165,9 @@ def test_market_review_only_accepts_product_evidence_and_caches(ai, monkeypatch)
     evidence = 'Продажи осушителей воздуха выросли на 20% в октябре.'
     other = 'В ноябре число заказов датчиков протечки снизилось.'
     facts = [
-        {'product_id': 1, 'product': 'осушители воздуха', 'source_id': 10, 'excerpt': evidence, 'metric': 'sales_growth'},
+        {'product_id': 1, 'product': 'осушители воздуха', 'source_id': 10, 'excerpt': evidence, 'metric': 'sales_growth',
+         'url': 'https://market.example/press/archive/2026/10/detailed-sales-release', 'country': 'Россия',
+         'period': '2026-10', 'scope': 'розничные магазины издателя'},
         {'product_id': 2, 'product': 'датчики протечки', 'source_id': 11, 'excerpt': other, 'metric': 'demand_decline'},
     ]
     valid = {'product_id': 1, 'direction': 'rising', 'reason': 'Продажи выросли на 20%.',
@@ -179,7 +181,13 @@ def test_market_review_only_accepts_product_evidence_and_caches(ai, monkeypatch)
 
     def complete(model, system, prompt, schema, operation):
         calls.append(operation)
-        assert set(json.loads(prompt)) == {'1', '2'}
+        payload = json.loads(prompt)
+        assert set(payload) == {'1', '2'}
+        first, = payload['1']['facts']
+        assert first['publisher'] == 'market.example'
+        assert 'url' not in first
+        assert (first['source_id'], first['excerpt'], first['period'], first['scope']) == (
+            10, evidence, '2026-10', 'розничные магазины издателя')
         return answer([wrong_source, wrong_number, wrong_direction, valid, decline])
 
     monkeypatch.setattr(ai, '_completion', complete)

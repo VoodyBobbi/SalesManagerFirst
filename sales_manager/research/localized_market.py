@@ -70,15 +70,15 @@ _LOCAL_PRODUCT_FORMS = {
 }
 
 
-def local_product_name(product, language):
-    """Return an exact known query term, or no translation."""
+def local_product_name(product, language, *, fallback=False):
+    """Return a known translation or, for query use, preserve the original name."""
     key = _key(product)
     if local := _LOCAL_PRODUCT_FORMS.get(language, {}).get(key):
         return local[0]
     names = _QUERY_NAMES.get(key)
     if names and language in _QUERY_LANGUAGES:
         return names[_QUERY_LANGUAGES.index(language)]
-    return ''
+    return ' '.join(unicodedata.normalize('NFKC', product).split()) if fallback else ''
 
 
 def _key(value):

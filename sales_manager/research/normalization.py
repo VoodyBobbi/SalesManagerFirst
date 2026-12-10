@@ -176,6 +176,10 @@ _MEASUREMENT_HEAD = re.compile(
     r'цвет|размер|стоимость|оборот|доля|сегмент|вариант|сертификат|абонемент|купон|скидка|код|аккаунт)')
 _PAYMENT_INSTRUMENT = re.compile(r'\b(?:подарочн|дисконтн|бонусн|банковск|кредитн|платежн)\w*\s+карт\w*')
 _MODEL_VARIANT_HEADS = {'смартфон', 'планшет', 'ноутбук', 'телевизор', 'монитор', 'принтер', 'наушник'}
+_ELECTRONICS_MODEL_NAME = re.compile(
+    r'\b(?:iphone|айфон\w*|ipad|айпад\w*|airpods\w*|macbook\w*|макбук\w*|redmi\s*book|'
+    r'(?:samsung\s+)?galaxy|(?:xiaomi\s+)?(?:redmi|pocophone|poco)|'
+    r'[a-z][a-z0-9-]*\s+(?:watch|buds|pad|tab))\b')
 
 # Explicit inflections for short stems and words with irregular stem changes.
 SHORT_PRODUCT_FORMS = {
@@ -226,6 +230,9 @@ SHORT_PRODUCT_FORMS = {
     'краски': r'(?:красок|краск(?:а|и|е|у|ой|ою|ам|ами|ах))',
     'семена': r'(?:семя|семян|семен(?:а|и|ем|ам|ами|ах))',
 }
+
+_WORD_APOSTROPHES = str.maketrans('ʻʼ‘’', "''''")
+
 
 def clean_text(value):
     return ' '.join(unicodedata.normalize('NFKC', str(value)).casefold().replace('ё', 'е').split())
@@ -331,20 +338,18 @@ def _exact_kind(text):
 @lru_cache(maxsize=2048)
 def _broad_kind(text):
     """Previous canonical keys remain discoverable for existing workspaces."""
-    # Specific aliases (e.g. бумажные полотенца) precede broad nouns.
+    # Explicit product names take precedence over a neighbouring model brand.
     for canonical, expressions in ALIASES.items():
-        if canonical != 'смартфон' and any(re.search(r'(?<!\w)' + p + r'(?!\w)', text) for p in expressions):
-            return canonical
-    # A phone brand is weaker evidence than an explicitly named product type.
+        for expression in expressions:
+            match = re.search(r'(?<!\w)' + expression + r'(?!\w)', text)
+            if match and not _ELECTRONICS_MODEL_NAME.search(match[0]):
+                return canonical
     for product in sorted(PRODUCTS, key=len, reverse=True):
-        if product != 'смартфон' and matches_product(product, text):
+        if matches_product(product, text):
             return product
     for canonical, expressions in ALIASES.items():
         if any(re.search(r'(?<!\w)' + p + r'(?!\w)', text) for p in expressions):
             return canonical
-    for product in sorted(PRODUCTS, key=len, reverse=True):
-        if matches_product(product, text):
-            return product
     return ''
 
 
@@ -375,11 +380,9 @@ def branch_identity(name):
     kind = normalize_product(name)
     text = clean_text(name).strip(' .,;:!?')
     if electronics_group(kind):
-        model_marker = re.search(r'\b(?:iphone|айфон\w*|ipad|айпад\w*|airpods|macbook|макбук\w*|'
-                                 r'redmi\s*book|[a-z][a-z0-9-]*\s+(?:watch|buds|pad|tab|galaxy))\b', text)
-        brand_phone = kind == 'смартфон' and re.search(r'\b(?:samsung|xiaomi|redmi|poco)\b', text)
         model_number = re.search(r'\b[a-z]*\d+[a-z0-9-]*\b', text)
-        if model_marker or brand_phone or model_number:
+        vendor_name = re.search(r'\b(?:samsung|xiaomi)\b', text)
+        if _ELECTRONICS_MODEL_NAME.search(text) or model_number or vendor_name:
             return 'branch:' + text
     return kind
 
@@ -390,9 +393,9 @@ def electronics_group(kind):
 
 @lru_cache(maxsize=4096)
 def product_phrase(product):
-    tokens = ''.join(char if char.isalnum() or char == '-' or unicodedata.category(char).startswith('M')
-                     else ' ' for char in product)
-    words = [word.strip('-') for word in tokens.split() if word.strip('-')]
+    tokens = ''.join(char if char.isalnum() or char in "-'" or unicodedata.category(char).startswith('M')
+                     else ' ' for char in product.translate(_WORD_APOSTROPHES))
+    words = [word.strip("-'") for word in tokens.split() if word.strip("-'")]
     if not words:
         return re.compile(r'(?!)')
     # Strip only a possible inflection, never a final consonant:
@@ -409,7 +412,7 @@ def product_phrase(product):
         parsed = next((p for p in forms if p.tag.POS in ('NOUN', 'ADJF') and
                        (case is None or p.tag.case == case)), None)
         if not parsed:
-            return re.escape(word)
+            return re.escape(word).replace("'", "['’ʻʼ‘]")
         options = {clean_text(p.word) for p in parsed.lexeme if case is None or p.tag.case == case}
         return '(?:' + '|'.join(map(re.escape, sorted(options | {word}, key=lambda item: (-len(item), item)))) + ')'
     if product in PRODUCTS:
@@ -429,7 +432,7 @@ def product_phrase(product):
 
 
 def matches_product(product, text):
-    return bool(product_phrase(clean_text(product)).search(clean_text(text)))
+    return bool(product_phrase(clean_text(product)).search(clean_text(text).translate(_WORD_APOSTROPHES)))
 
 def _discovered_products(value, *, demand_only=False):
     for match in _PRODUCT_LEAD.finditer(value[:100000]):
@@ -643,57 +646,94 @@ def company_identity_key(name, *, domain='', url='', address='', branch_name='',
     marker = '|'.join(part for part in (org, place, site, market, entity) if part)
     return ('id:' + marker) if marker else ''
 
-def _catalog_buyer_segments(p):
-    if p == 'офисное кресло':
-        return ['магазин офисной мебели', 'оптовый поставщик офисной мебели',
-                'компания оснащение офисов', 'поставщик оборудования рабочих мест']
-    if p in CATEGORIES[IT_EQUIPMENT]:
-        return ['поставщик IT-оборудования', 'системный интегратор', 'закупка IT-оборудования',
-                'дата-центр серверное оборудование']
-    if p in CATEGORIES[CONSUMER_ELECTRONICS]:
-        specialists = {
-            'умные часы': 'магазин носимой электроники спортивных гаджетов',
-            'наушники': 'магазин аудиотехники беспроводных аксессуаров',
-            'планшет': 'магазин планшетов компьютерной техники',
-            'смартфон': 'магазин мобильной техники',
-        }
-        return [specialists.get(p, 'магазин электроники'), 'дистрибьютор электроники',
-                'оптовая закупка для розничной сети']
-    for category in ('строительные материалы', 'отделка и ремонт', 'сантехника', 'инструменты', 'электрика и освещение'):
-        if p in CATEGORIES[category]:
-            return ['магазин стройматериалов', 'оптовый поставщик строительных материалов',
-                    'строительная компания', 'подрядчик ремонт']
-    if p in ('кофе', 'чай'):
-        return ['кафе кофейня', 'ресторан гостиница', 'дистрибьютор напитков',
-                'закупка снабжение офиса напитками']
-    if p == 'готовая еда':
-        return ['продуктовая торговая сеть закупки', 'дистрибьютор готовых блюд',
-                'магазин готовой еды', 'организация корпоративного питания', 'гостиница питание', 'кафе']
-    if p in CATEGORIES['продукты питания'] or p in CATEGORIES['общественное питание']:
-        return ['ресторан', 'кафе', 'гостиница', 'продуктовый магазин']
-    if p in CATEGORIES['клининг и гигиена']:
-        return ['поставщик профессиональной гигиены', 'клининговая компания',
-                'гостиница', 'управляющая компания']
-    if p in CATEGORIES['автотовары']:
-        return ['магазин автозапчастей', 'оптовый дистрибьютор автозапчастей',
-                'автосервис', 'транспортная компания']
-    if p in CATEGORIES['сельское хозяйство']:
-        return ['фермерское хозяйство', 'садовый центр', 'агропредприятие']
-    if p in CATEGORIES['упаковка']:
-        return ['поставщик упаковочных материалов', 'оптовый дистрибьютор упаковки',
-                'производитель продукции', 'интернет магазин отправка заказов', 'складской комплекс']
-    if p in CATEGORIES['мебель']:
-        return ['магазин мебели', 'оптовый поставщик мебели', 'компания оснащение помещений', 'гостиница']
-    if p in CATEGORIES['промышленное оборудование'] or p in CATEGORIES['металлоизделия']:
-        return ['дистрибьютор промышленного оборудования', 'производственное предприятие',
-                'сервис промышленного оборудования']
-    return []
+OFFICE_FURNITURE = 'офисная мебель'
+BAKING_INGREDIENTS = 'сырьё для выпечки'
+HOT_BEVERAGES = 'горячие напитки'
+PREPARED_FOOD = 'готовые блюда'
+BEEKEEPING = 'пчеловодство'
+APPAREL = 'торговля одеждой'
+CONSTRUCTION = 'строительство и ремонт'
+
+# Industry classifications shared by query planning, map tags and fit rules.
+_BUYER_SECTOR_PHRASES = {
+    OFFICE_FURNITURE: r'офисн\w* (?:мебел\w*|кресл\w*|стул\w*|стол\w*)|office (?:furniture|chairs?|desks?)',
+    BAKING_INGREDIENTS: (r'(?:(?:пшеничн|ржан|хлебопекарн)\w* )?мук[аиуе]|сахар(?:а|у|ом|е)?|дрожж\w*|'
+                         r'сырье для выпечки|(?:wheat |rye |baking )?flour|sugar|yeast'),
+    HOT_BEVERAGES: r'горяч\w* напит\w*|кофе|чай|coffee|tea',
+    PREPARED_FOOD: r'готов\w* (?:еда|блюд\w*)|(?:prepared|ready[- ]to[- ]eat) meals?',
+    BEEKEEPING: r'мед|honey|honig|miel|продукци\w* пчеловодств\w*',
+    'мебель': r'мебель|furniture|möbel|meubles|muebles',
+    APPAREL: r'одежда|clothing|bekleidung|vêtements|ropa',
+}
+_BUYER_SECTOR_BY_CATEGORY = {
+    **dict.fromkeys(('строительные материалы', 'отделка и ремонт', 'сантехника',
+                     'инструменты', 'электрика и освещение'), CONSTRUCTION),
+    'общественное питание': 'продукты питания',
+    'металлоизделия': 'промышленное оборудование',
+}
+_CATEGORY_BY_PRODUCT = {product: category for category, products in CATEGORIES.items() for product in products}
+
+
+def buyer_sector(kind):
+    """Classify a normalized product by its commercial sector, where supported."""
+    for sector, phrase in _BUYER_SECTOR_PHRASES.items():
+        if re.fullmatch(phrase, kind):
+            return sector
+    category = _CATEGORY_BY_PRODUCT.get(kind, '')
+    return _BUYER_SECTOR_BY_CATEGORY.get(category, category)
+
+
+_FOOD_BUYERS = ('ресторан', 'кафе', 'гостиница', 'продуктовый магазин')
+_SECTOR_BUYER_SEGMENTS = {
+    OFFICE_FURNITURE: ('магазин офисной мебели', 'оптовый поставщик офисной мебели',
+                       'компания оснащение офисов', 'поставщик оборудования рабочих мест'),
+    IT_EQUIPMENT: ('поставщик IT-оборудования', 'системный интегратор', 'закупка IT-оборудования',
+                   'дата-центр серверное оборудование'),
+    CONSUMER_ELECTRONICS: ('магазин электроники', 'дистрибьютор электроники', 'оптовая закупка для розничной сети'),
+    CONSTRUCTION: ('магазин стройматериалов', 'оптовый поставщик строительных материалов',
+                   'строительная компания', 'подрядчик ремонт'),
+    HOT_BEVERAGES: ('кафе кофейня', 'ресторан гостиница', 'дистрибьютор напитков',
+                    'закупка снабжение офиса напитками'),
+    BAKING_INGREDIENTS: _FOOD_BUYERS,
+    PREPARED_FOOD: ('продуктовая торговая сеть закупки', 'дистрибьютор готовых блюд',
+                    'магазин готовой еды', 'организация корпоративного питания', 'гостиница питание', 'кафе'),
+    'продукты питания': _FOOD_BUYERS,
+    'клининг и гигиена': ('поставщик профессиональной гигиены', 'клининговая компания',
+                         'гостиница', 'управляющая компания'),
+    'автотовары': ('магазин автозапчастей', 'оптовый дистрибьютор автозапчастей',
+                  'автосервис', 'транспортная компания'),
+    'сельское хозяйство': ('фермерское хозяйство', 'садовый центр', 'агропредприятие'),
+    'упаковка': ('поставщик упаковочных материалов', 'оптовый дистрибьютор упаковки',
+                 'производитель продукции', 'интернет магазин отправка заказов', 'складской комплекс'),
+    'мебель': ('магазин мебели', 'оптовый поставщик мебели', 'компания оснащение помещений', 'гостиница'),
+    'промышленное оборудование': ('дистрибьютор промышленного оборудования', 'производственное предприятие',
+                                 'сервис промышленного оборудования'),
+}
+
+# Sales channels and OSM tags are classifications within consumer electronics.
+_ELECTRONICS_CHANNELS = (
+    (r'умные часы|smartwatches?|носим\w* электроник\w*', 'магазин носимой электроники спортивных гаджетов', ()),
+    (r'наушники?|headphones?|аудиотехник\w*', 'магазин аудиотехники беспроводных аксессуаров', ()),
+    (r'планшеты?|tablets?', 'магазин планшетов компьютерной техники', ('mobile_phone', 'computer')),
+    (r'смартфоны?|smartphones?|мобильн\w* телефон\w*', 'магазин мобильной техники', ('mobile_phone',)),
+    (r'ноутбук\w*|компьютер\w*|монитор\w*|принтер\w*|laptops?|computers?', '', ('computer',)),
+)
+
+
+def _electronics_channel(kind):
+    return next(((segment, tags) for phrase, segment, tags in _ELECTRONICS_CHANNELS
+                 if re.fullmatch(phrase, kind)), ('', ()))
+
+
+def _catalog_buyer_segments(kind):
+    sector = buyer_sector(kind)
+    segments = _SECTOR_BUYER_SEGMENTS.get(sector, ())
+    if sector == CONSUMER_ELECTRONICS and (specialist := _electronics_channel(kind)[0]):
+        return (specialist, *segments[1:])
+    return segments
 
 
 _APPLICATIONS = (
-    (r'\b(?:мук[аиуе]|сахар\w*|дрожж\w*|flour|sugar|yeast)\b',
-     ('хлебозавод пекарня', 'кондитерское производство', 'производитель пищевых продуктов',
-      'оптовый дистрибьютор продуктов')),
     (r'солнечн\w*\s+(?:панел|электростанц)\w*|фотоэлектр\w*',
      ('оператор солнечной электростанции', 'обслуживание солнечных панелей', 'установщик солнечных электростанций')),
     (r'(?:протеч\w*|утеч\w*)\s+вод\w*|систем\w*\s+водоснабжен\w*',
@@ -707,6 +747,30 @@ _APPLICATIONS = (
     (r'\bдля\s+(?:смартфон|телефон|мобильн)\w*',
      ('магазин аксессуаров для мобильной техники', 'дистрибьютор мобильных аксессуаров', 'магазин мобильной техники')),
 )
+_SECTOR_APPLICATIONS = {
+    BAKING_INGREDIENTS: ('хлебозавод пекарня', 'кондитерское производство',
+                         'производитель пищевых продуктов', 'оптовый дистрибьютор продуктов'),
+}
+_APPLICATION_QUERY_TERMS = {
+    'ru': 'назначение отрасли применение',
+    'be': 'прызначэнне прымяненне',
+    'kk': 'мақсаты қолдану салалары',
+    'hy': 'նշանակություն կիրառման ոլորտներ',
+    'az': 'təyinatı istifadə sahələri',
+    'ky': 'арналышы колдонуу тармактары',
+    'ro': 'utilizare domenii aplicații',
+    'tg': 'таъинот соҳаҳои истифода',
+    'tk': 'niýetlenilişi ulanylyş ugurlary',
+    'uz': 'maqsadi qoʻllanish sohalari',
+    'en': 'intended use commercial applications',
+}
+
+
+def buyer_application_query(product, language):
+    """Combine the original product name with a local query about its purpose."""
+    return f"{' '.join(product.split())} {_APPLICATION_QUERY_TERMS.get(language, _APPLICATION_QUERY_TERMS['en'])}"
+
+
 _DOCUMENTED_APPLICATION = re.compile(
     r'\b(?:применя(?:ют|ется|ются)|использу(?:ют|ется|ются)|предназначен\w*)\s+'
     r'(?:при|для|в процессе|на этапе|в отрасли|в|на)\s+'
@@ -714,12 +778,25 @@ _DOCUMENTED_APPLICATION = re.compile(
     r'|\b(?:wird|werden)\s+(?:eingesetzt|verwendet)\s+(?:in|bei|für|zur|zum)\s+'
     r'|\b(?:est|sont)\s+(?:utilis|employ)[ée]e?s?\s+(?:dans|pour|par)\s+'
     r'|\b(?:se\s+(?:utilizan?|folosește|utilizează)|(?:este|sunt)\s+utiliza(?:t[ăe]?|ți)|'
-    r'(?:es|son)\s+utilizad[oa]s?)\s+(?:en|para|por|în|pentru|la)\s+',
+    r'(?:es|son)\s+utilizad[oa]s?)\s+(?:en|para|por|în|pentru|la)\s+'
+    r'|\b(?:выкарыстоўва(?:ецца|юцца)|прызначан\w*)\s+(?:для|у|ў|пры)\s+'
+    r'|\b(?:օգտագործվում|կիրառվում)\s+է\s+',
+    re.I,
+)
+_POSTPOSED_APPLICATION = re.compile(
+    r'\s+(?P<direction>[^,!?;:\n]{3,110}?)\s+(?:үшін\s+қолданылады|үчүн\s+колдонулат|'
+    r'üçün\s+istifadə\s+olunur|üçin\s+ulanylýar|uchun\s+(?:ishlatiladi|qo[\'ʻʼ‘’]llaniladi))\s*$',
+    re.I,
+)
+_TAJIK_APPLICATION = re.compile(
+    r'\s+барои\s+(?P<direction>[^,!?;:\n]{3,110}?)\s+(?:истифода\s+мешавад|ба\s+кор\s+меравад)\s*$',
     re.I,
 )
 _POSSIBLE_OR_DENIED_APPLICATION = re.compile(
     r'\b(?:не|никогда|not|never|may|might|could|может|возможно|pas|jamais|pourrait|'
-    r'no|nunca|podría|nu|niciodată|poate|nicht|niemals|könnte)\b', re.I)
+    r'no|nunca|podría|nu|niciodată|poate|nicht|niemals|könnte|'
+    r'магчыма|мүмкін|мүмкүн|կարող|հնարավոր|bilər|мумкин|mümkin|mumkin)\b', re.I)
+_APPLICATION_ARTICLE = re.compile(r"^(?:(?:the|un|una|une|les|le|la|der|die|das)\s+|l['’])")
 _GENERAL_BUYER_DIRECTIONS = (
     'магазин каталог', 'закупка тендер заказчик', 'оптовый дистрибьютор ассортимент',
     'предприятие коммерческое применение', 'производитель переработчик',
@@ -728,21 +805,32 @@ _GENERAL_BUYER_DIRECTIONS = (
 
 def documented_buyer_applications(product, text):
     """Extract phrases coupled to the named product in an explicit usage clause."""
-    for clause in re.split(r'[.!?;\n]+', text):
-        if not (match := _DOCUMENTED_APPLICATION.search(clause)):
+    name = product_phrase(clean_text(product))
+    for clause in re.split(r'[.!?;։\n]+', text):
+        statement = ' '.join(unicodedata.normalize('NFKC', clause).casefold().split())
+        if _POSSIBLE_OR_DENIED_APPLICATION.search(statement):
             continue
-        lead = clause[:match.start()].strip()
-        if (len(lead) > 160 or not matches_product(product, lead)
-                or _POSSIBLE_OR_DENIED_APPLICATION.search(clause)):
+        match = name.match(statement.replace('ё', 'е'))
+        if not match:
+            statement = _APPLICATION_ARTICLE.sub('', statement)
+            match = name.match(statement.replace('ё', 'е'))
+        if not match:
+            continue
+        remainder = statement[match.end():]
+        forward = _DOCUMENTED_APPLICATION.match(remainder.lstrip())
+        if forward:
+            use = remainder.lstrip()[forward.end():].removesuffix(' համար')
+        elif postposed := (_POSTPOSED_APPLICATION.fullmatch(remainder) or _TAJIK_APPLICATION.fullmatch(remainder)):
+            use = postposed['direction']
+        else:
             continue
         tail = re.split(r'\b(?:котор\w*|чтобы|поскольку|путём|с помощью|where|when|without|because)\b|[,()]',
-                        clause[match.end():], maxsplit=1, flags=re.I)[0].strip()
+                        use, maxsplit=1, flags=re.I)[0].strip()
         words = re.findall(r'[^\W\d_]+(?:-[^\W\d_]+)*', tail)
         if not 2 <= len(words) <= 7 or re.search(r'\b(?:этого|любых|everything|various)\b', tail, re.I):
             continue
-        phrase = clean_text(tail)
-        if not UNSAFE.search(phrase):
-            yield phrase, clause.strip()
+        if not UNSAFE.search(tail):
+            yield tail, clause.strip()
 
 
 def buyer_application_key(phrase):
@@ -766,9 +854,11 @@ def buyer_segments(product, *, evidence=(), technical_only=False):
     context = product_context(product)
     kind = context['kind']
     catalog = _catalog_buyer_segments(kind) + _catalog_buyer_segments(context['related_kind'])
-    sections = [clean_text(value)[:500] for value in evidence if isinstance(value, str)][:8]
-    combined = ' '.join([context['name'], *sections])
-    specialist = [segment for pattern, segments in _APPLICATIONS if re.search(pattern, combined) for segment in segments]
+    sections = [' '.join(value.split())[:500] for value in evidence if isinstance(value, str)][:8]
+    combined = clean_text(' '.join([context['name'], *sections]))
+    specialist = list(_SECTOR_APPLICATIONS.get(buyer_sector(kind), ()))
+    specialist.extend(segment for pattern, segments in _APPLICATIONS if re.search(pattern, combined)
+                      for segment in segments)
     # Cite technical use sentences as hypotheses for search. The company still
     # has to supply its own evidence to receive FIT.
     reported = []
@@ -787,36 +877,28 @@ def buyer_segments(product, *, evidence=(), technical_only=False):
         return []
     return ([f'организация {purpose}'] if purpose else []) + list(_GENERAL_BUYER_DIRECTIONS)
 
+_FOOD_SERVICE_TAGS = (('amenity', 'restaurant'), ('amenity', 'cafe'), ('tourism', 'hotel'))
+_SECTOR_OSM_TAGS = {
+    OFFICE_FURNITURE: (('shop', 'furniture'), ('tourism', 'hotel'), ('craft', 'cabinet_maker')),
+    'мебель': (('shop', 'furniture'), ('tourism', 'hotel')),
+    BEEKEEPING: (('shop', 'honey'), ('craft', 'beekeeper'), ('shop', 'confectionery')),
+    APPAREL: (('shop', 'clothes'), ('craft', 'tailor')),
+    IT_EQUIPMENT: (('telecom', 'data_center'),),
+    BAKING_INGREDIENTS: (('shop', 'bakery'), ('craft', 'bakery'), ('shop', 'confectionery'),
+                         ('amenity', 'restaurant'), ('shop', 'supermarket')),
+    HOT_BEVERAGES: _FOOD_SERVICE_TAGS,
+    PREPARED_FOOD: _FOOD_SERVICE_TAGS,
+    'продукты питания': _FOOD_SERVICE_TAGS,
+    'клининг и гигиена': (('tourism', 'hotel'), ('office', 'cleaning')),
+    'автотовары': (('shop', 'car_repair'), ('shop', 'car_parts')),
+    CONSTRUCTION: (('shop', 'doityourself'), ('shop', 'hardware'), ('craft', 'builder')),
+    'зоотовары': (('shop', 'pet'),),
+}
+
+
 def osm_filters(product):
-    p = normalize_product(product)
-    if p in ('мебель', 'офисная мебель', 'furniture', 'möbel', 'meubles', 'muebles'):
-        return [('shop', 'furniture'), ('tourism', 'hotel'), ('craft', 'cabinet_maker')]
-    if p in ('мёд', 'мед', 'honey', 'honig', 'miel'):
-        return [('shop', 'honey'), ('craft', 'beekeeper'), ('shop', 'confectionery')]
-    if p in ('одежда', 'clothing', 'bekleidung', 'vêtements', 'ropa'):
-        return [('shop', 'clothes'), ('craft', 'tailor')]
-    if p in CATEGORIES[IT_EQUIPMENT]:
-        return [('telecom', 'data_center')]
-    if p in CATEGORIES[CONSUMER_ELECTRONICS]:
-        filters = [('shop', 'electronics')]
-        if p in ('смартфон', 'планшет'):
-            filters.append(('shop', 'mobile_phone'))
-        if p in ('планшет', 'ноутбук', 'компьютер', 'монитор', 'принтер'):
-            filters.append(('shop', 'computer'))
-        return filters
-    if p in ('мука', 'сахар', 'дрожжи'):
-        return [('shop', 'bakery'), ('craft', 'bakery'), ('shop', 'confectionery'),
-                ('amenity', 'restaurant'), ('shop', 'supermarket')]
-    if p in CATEGORIES['продукты питания'] or p in CATEGORIES['общественное питание']:
-        return [('amenity', 'restaurant'), ('amenity', 'cafe'), ('tourism', 'hotel')]
-    if p in CATEGORIES['клининг и гигиена']:
-        return [('tourism', 'hotel'), ('office', 'cleaning')]
-    if p in CATEGORIES['автотовары']:
-        return [('shop', 'car_repair'), ('shop', 'car_parts')]
-    if any(p in CATEGORIES[c] for c in ('строительные материалы', 'отделка и ремонт', 'сантехника', 'инструменты')):
-        return [('shop', 'doityourself'), ('shop', 'hardware'), ('craft', 'builder')]
-    if p in CATEGORIES['мебель']:
-        return [('shop', 'furniture'), ('tourism', 'hotel')]
-    if p in CATEGORIES['зоотовары']:
-        return [('shop', 'pet')]
-    return []
+    kind = normalize_product(product)
+    sector = buyer_sector(kind)
+    if sector == CONSUMER_ELECTRONICS:
+        return [('shop', value) for value in ('electronics', *_electronics_channel(kind)[1])]
+    return list(_SECTOR_OSM_TAGS.get(sector, ()))

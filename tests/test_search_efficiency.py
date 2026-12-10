@@ -72,6 +72,8 @@ def test_ten_ranked_products_can_still_use_another_confirmation_provider(tmp_pat
         providers = dict(exa=object(), tavily=object())
         for _ in range(3):
             assert service._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+            assert not service._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+            store.execute("UPDATE job_queue SET status='done' WHERE run_id=? AND status='pending'", (run,))
         assert not service._confirm_discovered_market_signals(run, ['Россия'], providers, set())
         tasks = [json.loads(row['payload']) for row in store.query('SELECT payload FROM job_queue')]
         assert {task['provider'] for task in tasks} == set(providers)

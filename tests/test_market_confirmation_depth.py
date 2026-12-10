@@ -52,6 +52,8 @@ def test_reprints_of_one_statistic_are_still_a_thin_market(tmp_path, monkeypatch
         assert research._confirm_discovered_market_signals(run, ['Россия'], {'exa': object()}, set())
         tasks = [json.loads(row['payload']) for row in confirmation_tasks(store)]
         assert [task['confirmation_product'] for task in tasks] == ['Товар']
+        assert not research._confirm_discovered_market_signals(run, ['Россия'], {'exa': object()}, set())
+        store.execute("UPDATE job_queue SET status='done' WHERE run_id=?", (run,))
         assert research._confirm_discovered_market_signals(run, ['Россия'], {'exa': object()}, set())
         first, alternative = [json.loads(row['payload']) for row in confirmation_tasks(store)]
         assert first['query'] != alternative['query']
@@ -86,6 +88,7 @@ def test_confirmation_budget_is_bounded_even_with_many_thin_goods(tmp_path, monk
         providers = {'exa': object(), 'tavily': object()}
         for _ in range(30):
             research._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+            store.execute("UPDATE job_queue SET status='done' WHERE run_id=?", (run,))
         assert len(confirmation_tasks(store)) == module.MARKET_CONFIRMATION_LIMIT
     finally:
         store.close()
@@ -99,6 +102,7 @@ def test_confirmation_earns_more_budget_only_from_new_exact_target_facts(tmp_pat
         providers = {'exa': object(), 'tavily': object()}
         for _ in range(module.MARKET_CONFIRMATION_LIMIT):
             assert research._confirm_discovered_market_signals(run, ['Россия'], providers, set())
+            store.execute("UPDATE job_queue SET status='done' WHERE run_id=?", (run,))
         assert not research._confirm_discovered_market_signals(run, ['Россия'], providers, set())
         task = json.loads(confirmation_tasks(store)[0]['payload'])
         product = store.ensure_product(task['confirmation_product'])
@@ -157,6 +161,50 @@ def test_confirmation_falls_back_when_web_query_already_ran(tmp_path, monkeypatc
         assert task['provider'] == 'gdelt'
         assert task['search_scope'] == ['Узбекистан']
         assert task['selected_countries'] == countries
+    finally:
+        store.close()
+
+
+def test_confirmation_finishes_current_pages_before_a_second_search(tmp_path, monkeypatch):
+    rows = [{'name': 'мука', 'index_inputs': [dict(country='Россия', index=65,
+             independent_publishers=1, independent_events=1, activity_sources=[])]}]
+    store, research, run = make_service(tmp_path, monkeypatch, rows)
+    stamp = datetime.now(timezone.utc).isoformat()
+    providers = {'exa': object(), 'gdelt': SimpleNamespace(search=lambda: None)}
+    requested = []
+
+    def search(provider, *_args, **_kwargs):
+        requested.append(provider)
+        return [SearchResult('https://independent.example/statistics',
+                             'Продажи муки в России', published_at=stamp)]
+
+    monkeypatch.setattr(research, '_search', search)
+    country = ['Россия']
+    try:
+        assert research._confirm_discovered_market_signals(run, country, providers, set())
+        task, = [json.loads(row['payload']) for row in confirmation_tasks(store)]
+        research._handle(run, None, task, providers, lambda _: None)
+        store.execute("UPDATE job_queue SET status='done' WHERE run_id=? AND task_key LIKE 'search:%'", (run,))
+
+        # A concurrent discovery batch must not spend a confirmation request
+        # while the first search already has a suitable page waiting to be read.
+        research._confirm_discovered_market_signals(run, country, providers, set())
+        queued = store.query("SELECT id,payload FROM job_queue WHERE run_id=? AND status='pending' ORDER BY id", (run,))
+        for row in queued:
+            payload = json.loads(row['payload'])
+            if payload['phase'] == 'market_page':
+                result = SearchResult(**payload['result'])
+                result.snippet = f'В России за {stamp[:7]} продажи муки выросли на 15%.'
+                result.metadata['official_statistics'] = True
+                research._market_evidence(result, lambda _: None, screened=True)
+                rows[0]['index_inputs'][0]['exact_corroborated'] = True
+            else:
+                research._handle(run, None, payload, providers, lambda _: None)
+            store.execute("UPDATE job_queue SET status='done' WHERE id=?", (row['id'],))
+
+        measured = store.one("SELECT COUNT(*) AS n FROM market_observations WHERE measured=1")['n']
+        assert (requested, measured) == (['exa'], 1)
+        assert not research._confirm_discovered_market_signals(run, country, providers, set())
     finally:
         store.close()
 
