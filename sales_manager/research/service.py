@@ -34,7 +34,8 @@ from .safe_http import FetchError, SafeFetcher, TransientFetchError, _bounded_ca
 from .statistics import (STATISTICS_SOURCES, AnnualIndicator, ContractRegister, ExchangeRegister, PublishedSalesReport,
                          RetailIndexReport, STATISTICS_SNAPSHOT_PREFIXES, TradeWorkbookRegister, exchange_facts,
                          exchange_market_date, exchange_sessions, exchange_trades,
-                         statistics_candidates, statistics_facts, statistics_kind, statistics_profile,
+                         DiscoveredTable, discovered_table_facts, statistics_candidates, statistics_facts,
+                         statistics_kind, statistics_profile,
                          statistics_snapshot_current, statistics_snapshot_period,
                          trade_workbook_facts)
 from .registry import ADAPTERS, market_source_names
@@ -43,7 +44,8 @@ from .localized_market import (localized_claims, local_product_name, localized_p
                                multilingual_market_hint)
 from .public_sources import (industry_catalogs, source_urls, public_source_host, navigation_links,
                              published_company_sites, select_navigation, company_directory_documents,
-                             company_sites_from_directory_pdf, research_page_address)
+                             company_sites_from_directory_pdf, research_page_address, statistics_links,
+                             statistics_pdf_text, statistics_publisher_url)
 from .reporting import (MARKET_COOLDOWN_EXHAUSTED, MARKET_COOLDOWN_REASONS,
                         coverage_message, market_source_lane, market_summary, source_coverage)
 from .access import (PROOF_TTL, PROOF_VERSION, TAVILY_SEARCH_COST, credential_hash, free_access_allowed,
@@ -1263,8 +1265,11 @@ class ResearchService:
 
     @staticmethod
     def _market_feed_task(url, input_kind, country, countries, prefix=''):
-        return {'phase': 'search', 'provider': 'rss', 'query': url, 'country': country, 'market': True,
+        task = {'phase': 'search', 'provider': 'rss', 'query': url, 'country': country, 'market': True,
                 'rss_input': input_kind, 'article_prefix': prefix, 'selected_countries': countries}
+        if input_kind == 'statistics_portal':
+            task['channel'] = input_kind
+        return task
 
     def find_companies(self, product_id, countries, emit=lambda message: None, cancel=None, manual_url=None):
         countries = self._countries(countries)
@@ -3671,6 +3676,24 @@ class ResearchService:
     def _market_input(self, run_id, provider, task, emit):
         url, kind, country = task['query'], task['rss_input'], task['country']
         countries = task['selected_countries']
+        if kind == 'statistics_directory':
+            for directory in RSSProvider.STATISTICS_DIRECTORIES:
+                key = _key('statistics-directory:v1:', directory)
+                offices = self._cache(key)
+                if not offices:
+                    try:
+                        document = provider.fetch(directory)
+                    except FetchError:
+                        continue
+                    offices = RSSProvider.statistical_offices(directory, document['text'])
+                    if offices:
+                        self._put_cache(key, offices, ttl=7 * 86400)
+                if country in offices:
+                    self._enqueue(run_id, self._market_feed_task(offices[country], 'statistics_portal', country, countries))
+                    break
+            return False
+        if kind == 'statistics_portal':
+            return self._market_statistics_portal(run_id, task, emit)
         if kind == 'retail_table':
             if isinstance(source := STATISTICS_SOURCES.get(url), ExchangeRegister):
                 return self._market_exchange_input(run_id, source, task, emit)
@@ -3731,6 +3754,75 @@ class ResearchService:
             task['cursor'] = offset
             return True
         task.pop('cursor', None)
+        return False
+
+    def _read_portal_resource(self, url, portal, country, as_of):
+        self._checkpoint()
+        self._take_request()
+        raw = self.fetcher.fetch_statistics_resource(url, portal)
+        if not statistics_publisher_url(raw.url, portal):
+            raise FetchError('Адрес документа вне сайта издателя статистики.')
+        mime, content = raw.media_type, raw.content
+        document = {'url': raw.url, 'title': '', 'text': '', 'published_at': '', 'links': [], 'facts': {}}
+        if content.startswith(b'%PDF-'):
+            document['text'] = statistics_pdf_text(content, self._check_cancelled)
+            return document
+        html = (mime in ('text/html', 'application/xhtml+xml') or
+                (mime in ('', 'application/octet-stream', 'text/plain') and content.lstrip().startswith(b'<')))
+        if html:
+            page = parse_market_page(raw.text, raw.url)
+            document.update(title=page['title'], text=page['market_text'], published_at=page['published_at'],
+                            links=statistics_links(raw.text, raw.url, portal, 60))
+            if '<table' not in raw.text.lower():
+                return document
+            mime, content = 'text/html', raw.text.encode('utf-8')
+        elif mime in ('text/csv', 'application/csv') or urlsplit(raw.url).path.casefold().endswith('.csv'):
+            if raw.charset:
+                content = raw.text.encode('utf-8')
+            mime = 'text/csv'
+        elif not content.startswith((b'PK\x03\x04', b'\xd0\xcf\x11\xe0')):
+            raise FetchError('Формат опубликованного статистического документа не поддерживается.')
+        document['facts'] = discovered_table_facts(content, raw.url, country, as_of, media_type=mime)
+        return document
+
+    def _market_statistics_portal(self, run_id, task, emit):
+        country, countries = task['country'], task['selected_countries']
+        url = validate_url(task['query'])
+        portal = task.get('statistics_portal') or url
+        if country not in countries or not statistics_publisher_url(url, portal):
+            raise FetchError('Статистический источник не соответствует выбранному рынку.')
+        as_of = datetime.now(timezone.utc).date()
+        key = _key('statistics-portal:v1:', [url, portal, country, as_of.isoformat()])
+        document = None if self._force_refresh else self._cache(key)
+        cached = document is not None
+        if not cached:
+            document = self._read_portal_resource(url, portal, country, as_of)
+            self._put_cache(key, document, ttl=86400)
+        final_url = document['url']
+        title = document['title'] or task.get('statistics_title') or final_url
+        if document['facts']:
+            source = DiscoveredTable(final_url, country, title)
+            provenance = f'Документ статистики · {final_url}\nПортал статистики · {portal}'
+            self._save_statistical_source(source, document['facts'], countries, cached, emit, provenance=provenance)
+        else:
+            self._source_responded('rss', cached=cached)
+            if document['text']:
+                self._market_evidence(SearchResult(final_url, title, document['text'], country,
+                    published_at=document['published_at'], metadata={'official_statistics': True,
+                    'provider': 'rss', 'selected_countries': countries}), emit)
+        depth = task.get('statistics_depth', 0)
+        budgets = (4, 2, 1, 1)
+        if depth < len(budgets):
+            remaining = budgets[depth]
+            for link in document['links']:
+                if link['url'] in (url, portal, final_url) or link['url'] in STATISTICS_SOURCES:
+                    continue
+                child = self._market_feed_task(link['url'], 'statistics_portal', country, countries)
+                child.update(statistics_portal=portal, statistics_depth=depth + 1, statistics_title=link['title'])
+                if self._enqueue(run_id, child):
+                    remaining -= 1
+                    if not remaining:
+                        break
         return False
 
     def _document(self, url, source='rss'):

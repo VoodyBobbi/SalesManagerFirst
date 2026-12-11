@@ -1,12 +1,14 @@
 """Read attributable product measurements from public reports and registers."""
 from collections import defaultdict
 from contextlib import contextmanager
+import csv
 import math
 import re
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from io import BytesIO
+from io import BytesIO, StringIO
+from itertools import islice
 from unicodedata import combining, normalize
 from urllib.parse import urlencode, urljoin, urlsplit
 from xml.etree.ElementTree import ParseError
@@ -19,7 +21,16 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from .normalization import clean_text, market_product_kind
+from .geography import recognized_countries
+from .market_numbers import parse_number
 from .safe_http import FetchError
+
+
+@dataclass(frozen=True)
+class DiscoveredTable:
+    url: str
+    country: str
+    title: str
 
 
 @dataclass(frozen=True)
@@ -292,7 +303,13 @@ def statistics_profile(url):
 def is_statistics_url(url, text=''):
     return (url in STATISTICS_SOURCES or url in _LEGACY_STATISTICS
             or bool(text and f'Документ статистики · {url}' in text.splitlines()
-                    and statistics_profile(url)))
+                    and (statistics_profile(url) or _discovered_publisher(url, text))))
+
+
+def _discovered_publisher(url, text):
+    from .public_sources import statistics_publisher_url
+    return any(statistics_publisher_url(url, line.removeprefix('Портал статистики · '))
+               for line in text.splitlines() if line.startswith('Портал статистики · '))
 
 # Keep whole groups with a clearly identifiable product. A joint total for
 # dissimilar goods, services or parent/child categories is not allocated.
@@ -487,6 +504,156 @@ def _annual_columns(row):
     if len(years) >= 2 and all(year < following for (year, _), (following, _) in zip(years, years[1:])):
         return years
     return []
+
+
+_PRODUCT_HEADING = re.compile(r'products?|commodity|goods|product name|товар(?:ы)?|наименование(?: товара| продукции)?|товарная группа')
+_YEAR_HEADING = re.compile(r'year|год|period|период')
+_PLACE_HEADING = re.compile(r'country|market|страна|рынок')
+_UNIT_HEADING = re.compile(r'unit(?: of measure)?|единица измерения|ед\.? изм\.?')
+_SALES_HEADING = r'(?:retail (?:sales|trade turnover)|sales(?: volume)?|объем (?:розничных )?продаж|(?:розничные )?продажи|оборот розничной торговли)'
+_DISCOVERED_ROW = re.compile(r'Таблица продаж · ([^·\n]+) · (20\d\d) · ([^·\n]+) · ([\d., \u00a0\u202f]+) · ([^·\n]+)')
+
+
+def _discovered_sales_row(excerpt):
+    from .localized_market import localized_product_kind
+    from .geography import COUNTRY_LANGUAGES
+    from .market import CURRENCY_PATTERNS, LOCAL_CURRENCY_PATTERNS, _scale_multiplier
+    fields = _DISCOVERED_ROW.fullmatch(excerpt)
+    if not fields:
+        return None
+    country, year, label, amount, unit = fields.groups()
+    if re.search(r'(?:[,;/&+]|\b(?:и|and|other|total|прочие|итого|всего)\b)', label, re.I):
+        return None
+    product = (market_product_kind(label) or localized_product_kind(label, COUNTRY_LANGUAGES.get(country))
+               or localized_product_kind(label, 'en'))
+    scale = re.fullmatch(r'(?:(тыс\.?|млн\.?|млрд\.?|thousand|million|billion)\s+)?(.+)', unit, re.I)
+    numeric = parse_number(amount)
+    if not product or not scale or numeric is None or numeric <= 0:
+        return None
+    value = numeric * _scale_multiplier(scale[1])
+    units = {'units': r'шт\.?|штук[аи]?|units?|pieces', 'kg': r'kg|кг'}
+    patterns = [*units.items(), *CURRENCY_PATTERNS.items(), *LOCAL_CURRENCY_PATTERNS.get(country, {}).items()]
+    code = next((name for name, pattern in patterns if re.fullmatch(pattern, scale[2], re.I)), '')
+    if not code or not math.isfinite(value):
+        return None
+    return product, dict(metric='sales', value=value, unit=code, period=year,
+                         country=country, published_at='', excerpt=excerpt, measured=True)
+
+
+def _document_tables(content, media_type, url):
+    if content.startswith((b'PK\x03\x04', _OLE_SIGNATURE)):
+        yield from _cells(content)
+        return
+    if 'html' in media_type or content.lstrip().startswith(b'<'):
+        soup = BeautifulSoup(content, 'html.parser')
+        for table in soup.find_all('table', limit=_MAX_SHEETS):
+            rows = []
+            if caption := table.find('caption', recursive=False):
+                rows.append([caption.get_text(' ', strip=True)])
+            for row in table.find_all('tr', limit=_MAX_ROWS):
+                cells = row.find_all(['td', 'th'], recursive=False)
+                if (len(cells) > _MAX_COLUMNS or any(cell.get(attr, '1') != '1' for cell in cells
+                                                     for attr in ('rowspan', 'colspan'))):
+                    break
+                rows.append([cell.get_text(' ', strip=True) for cell in cells])
+            else:
+                yield rows
+        return
+    if 'csv' in media_type or urlsplit(url).path.lower().endswith(('.csv', '.tsv')) or 'tab-separated' in media_type:
+        text = content.decode('utf-8-sig')
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=',;\t')
+        yield list(islice(csv.reader(StringIO(text), dialect), _MAX_ROWS))
+
+
+def _sales_rows(rows, country, as_of):
+    from .market import FORECAST, country_from
+    preamble = []
+    for index, row in enumerate(rows[:35]):
+        headers = [clean_text(cell) if cell is not None else '' for cell in row]
+        products = [i for i, cell in enumerate(headers) if _PRODUCT_HEADING.fullmatch(cell)]
+        if products:
+            break
+        preamble.extend(cell for cell in headers if cell)
+    else:
+        return
+    if len(products) != 1 or len(headers) > _MAX_COLUMNS:
+        return
+    context = ' '.join(preamble)
+    if FORECAST.search(context) or re.search(r'\b(?:index|growth|change|forecast|индекс\w*|динамик\w*|прирост\w*|прогноз\w*)\b|%', context):
+        return
+    geography = country_from(context)
+    columns = {}
+    years = {}
+    fixed_unit = ''
+    for i, header in enumerate(headers):
+        if i == products[0] or not header:
+            continue
+        for role, pattern in (('year', _YEAR_HEADING), ('country', _PLACE_HEADING), ('unit', _UNIT_HEADING)):
+            if pattern.fullmatch(header):
+                break
+        else:
+            if re.fullmatch(r'(?:19|20)\d{2}', header):
+                if header in years:
+                    return
+                years[header] = i
+                continue
+            sales = re.fullmatch(_SALES_HEADING + r'(?:\s*[,(\[]\s*([^()\[\]]+?)\s*[)\]]?)?', header)
+            if not sales:
+                return  # An extra dimension could describe a subset of the market.
+            role = 'sales'
+            fixed_unit = sales[1] or ''
+        if role in columns:
+            return
+        columns[role] = i
+    if years:
+        if ('year' in columns or 'sales' in columns or
+                not any(re.match(_SALES_HEADING + r'\b', value) for value in preamble)):
+            return
+        fixed_unit = next((cell for cell in reversed(preamble) if not re.search(_SALES_HEADING, cell)), '')
+    elif not {'year', 'sales'} <= columns.keys():
+        return
+    if ('country' not in columns and geography != country) or ('unit' in columns and fixed_unit):
+        return
+    for row in rows[index + 1:]:
+        if len(row) < len(headers):
+            continue
+        if 'country' in columns and recognized_countries([row[columns['country']]]) != [country]:
+            continue
+        latest = str(as_of.year - 1)
+        if years and latest not in years:
+            continue
+        year = latest if years else str(row[columns['year']]).strip()
+        if year not in (latest, str(as_of.year)):
+            continue
+        label = ' '.join(str(row[products[0]] or '').split())
+        amount = row[years[year] if years else columns['sales']]
+        if type(amount) in (float, int) and math.isfinite(amount):
+            amount = format(Decimal(str(amount)), 'f')
+        unit = str(row[columns['unit']] if 'unit' in columns else fixed_unit).strip()
+        if len(label) > 160 or len(unit) > 60:
+            continue
+        yield f'Таблица продаж · {country} · {year} · {label} · {amount} · {unit}'
+
+
+def discovered_table_facts(content, url, country, as_of, *, media_type=''):
+    """Extract dimensioned sales rows without guessing geography, units or missing values."""
+    facts, conflicts = {}, set()
+    try:
+        for rows in _document_tables(content, media_type, url):
+            for excerpt in _sales_rows(rows, country, as_of):
+                if parsed := _discovered_sales_row(excerpt):
+                    product, fact = parsed
+                    key = (product, fact['period'], fact['unit'])
+                    if key in facts and fact != facts[key]:
+                        conflicts.add(key)
+                    facts[key] = fact
+    except (csv.Error, BadZipFile, DefusedXmlException, ParseError, ValueError, KeyError, IndexError, OSError) as exc:
+        raise FetchError('Не удалось прочитать опубликованную таблицу.') from exc
+    output = defaultdict(list)
+    for key, fact in facts.items():
+        if key not in conflicts:
+            output[key[0]].append(fact)
+    return dict(output)
 
 
 def _excerpt_fact(table, excerpt):
@@ -1036,9 +1203,13 @@ def validate_retail_excerpt(item):
     """Check the exact saved row against the known publisher, dimensions and value."""
     source = statistics_profile(item['url'])
     excerpt = item['excerpt']
-    if source is None or excerpt not in (item.get('text') or '').splitlines():
+    if excerpt not in (item.get('text') or '').splitlines():
         return ''
-    if isinstance(source, AnnualIndicator):
+    if excerpt.startswith('Таблица продаж · ') and _discovered_publisher(item['url'], item['text']):
+        parsed = _discovered_sales_row(excerpt)
+    elif source is None:
+        return ''
+    elif isinstance(source, AnnualIndicator):
         parsed = _annual_indicator_fact(source, excerpt)
     elif isinstance(source, RetailIndexReport):
         parsed = _index_excerpt_fact(source, excerpt)

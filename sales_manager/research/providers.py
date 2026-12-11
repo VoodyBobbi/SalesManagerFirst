@@ -989,6 +989,32 @@ class MediaWikiProvider:
 
 
 class RSSProvider:
+    STATISTICS_DIRECTORIES = (
+        'https://www.worldbank.org/en/programs/icp/governance',
+        'https://new.cisstat.org/en/web/eng/statistical-servises-of-the-cis',
+    )
+
+    @classmethod
+    def statistical_offices(cls, directory, html):
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html, 'html.parser')
+        countries = {region.iso.lower(): country for country, region in REGIONS.items()}
+        offices = {}
+        if directory == cls.STATISTICS_DIRECTORIES[0]:
+            links = [row.find('a', href=True) for row in soup.select('table tr')
+                     if len(row.find_all('td', recursive=False)) == 3]
+        elif directory == cls.STATISTICS_DIRECTORIES[1]:
+            links = [link for link in soup.select('a[href]') if link.get_text(strip=True).startswith('http')]
+        else:
+            return offices
+        for link in filter(None, links):
+            address = urlsplit(link['href'].strip())
+            host = address.hostname or ''
+            country = countries.get(host.split('.')[-1])
+            if country and address.scheme in ('https', 'http') and address.netloc == host:
+                offices.setdefault(country, address._replace(scheme='https', fragment='').geturl())
+        return offices
+
     name = 'rss'
     # Feeds explicitly published for aggregation on /rss/ or /info/rss.
     # Source links are retained with every item; no full article is republished.
@@ -1114,7 +1140,8 @@ class RSSProvider:
 
     def market_inputs(self, countries):
         if self._use_regional_discovery:
-            regional = {country: [] for country in countries}
+            regional = {country: [(self.STATISTICS_DIRECTORIES[0], 'statistics_directory', country, '')]
+                        for country in countries}
             for source in STATISTICS_SOURCES.values():
                 if source.country in regional:
                     regional[source.country].append((source.url, 'retail_table', source.country, ''))

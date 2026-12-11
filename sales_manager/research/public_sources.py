@@ -3,12 +3,15 @@
 Only published HTTP(S) links are followed, using the existing SafeFetcher
 (robots, public IP validation and TLS). No authenticated interfaces are used.
 """
+import json
 import re
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from io import BytesIO
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
 from .geography import canonical_countries
+from .safe_http import FetchError, validate_url
 
 # Published portals, not a promise that an individual request succeeds.
 PUBLIC_SEEDS = {
@@ -78,6 +81,122 @@ def research_page_address(url):
         return False
     parts = urlsplit(url)
     return not _DENIED.search(parts.path + '?' + parts.query)
+
+
+_STAT_TOPIC = re.compile(
+    r'рознич|оптов|продаж|торговл|потреблен|товарооборот|закупк|'
+    r'retail|wholesale|sales|trade|consumption|purchases|turnover', re.I)
+_STAT_CATALOG = re.compile(
+    r'публикац|издани|статистик|сборник|открытые данные|таблиц|каталог|бюллетен|'
+    r'publications?|datasets?|statistic|catalog|yearbook|bulletin|tables?|open[- ]?data|'
+    r'news|новости|download|скачать', re.I)
+_STAT_FILE = re.compile(r'\.(?:xlsx?|csv|pdf)$', re.I)
+
+
+def statistics_publisher_url(url, portal_url):
+    """Keep downloads within the HTTPS publisher named by the source directory."""
+    origin, publisher = _origin(url), _origin(portal_url)
+    if not origin or not publisher or origin[0] != 'https' or publisher[0] != 'https':
+        return False
+    root = publisher[1].removeprefix('www.')
+    return (origin[1] == root or origin[1].endswith('.' + root)) and research_page_address(url)
+
+
+def _distribution_links(soup):
+    """Read published DCAT and schema.org distribution links without resolving remote contexts."""
+    for script in soup.find_all('script', type='application/ld+json', limit=32):
+        body = script.string or ''
+        if len(body) > 250_000:
+            continue
+        try:
+            pending = [json.loads(body)]
+        except (ValueError, RecursionError):
+            continue
+        while pending:
+            item = pending.pop()
+            if isinstance(item, list):
+                pending.extend(reversed(item))
+            if not isinstance(item, dict):
+                continue
+            for key, value in item.items():
+                term = re.split(r'[:/#]', key)[-1]
+                if term in ('contentUrl', 'downloadURL', 'accessURL'):
+                    for target in value if isinstance(value, list) else (value,):
+                        href = target.get('@id') if isinstance(target, dict) else target
+                        if isinstance(href, str):
+                            yield href, str(item.get('name') or '')[:240], True, False
+                elif isinstance(value, (list, dict)) and key != '@context':
+                    pending.append(value)
+
+
+def statistics_links(html, page_url, portal_url, limit):
+    """Rank actual catalog links using their descriptions and machine-readable metadata."""
+    soup = BeautifulSoup(html, 'html.parser')
+    candidates = {}
+
+    def advertised_links():
+        yield from _distribution_links(soup)
+        for node in soup.find_all(('a', 'link'), href=True, limit=3000):
+            languages = str(node.get('hreflang', '')).lower().split('-')
+            label = ' '.join((node.get_text(' ', strip=True), str(node.get('title', '')))).strip()
+            if not label and node.name == 'a' and (img := node.find('img', alt=True)):
+                label = str(img.get('alt', ''))
+            language = languages[0] in ('en', 'ru') or label.casefold() in (
+                'english', 'русский', 'en', 'ru', 'eng', 'рус')
+            declared = node.has_attr('download') or bool(re.search(
+                r'pdf|excel|spreadsheet|csv', str(node.get('type', '')), re.I))
+            if not label or declared or _STAT_FILE.search(str(node['href']).split('?', 1)[0]):
+                container = node.find_parent(('li', 'tr'))
+                if container:
+                    label = container.get_text(' ', strip=True)
+            yield node['href'], label[:240], declared, language
+
+    for href, label, declared, language in advertised_links():
+        if not href or href.startswith('#'):
+            continue
+        try:
+            url = validate_url(urljoin(page_url, href.strip().replace(' ', '%20')))
+        except (FetchError, ValueError):
+            continue
+        if url == page_url or not statistics_publisher_url(url, portal_url):
+            continue
+        path = unquote(urlsplit(url).path)
+        document = bool(_STAT_FILE.search(path))
+        if _DOCUMENT.search(path) and not document:
+            continue
+        # Ignore the publisher's name in the host, which occurs on every link.
+        subject = label + ' ' + path
+        topic, catalog = bool(_STAT_TOPIC.search(subject)), bool(_STAT_CATALOG.search(subject))
+        if not (topic or catalog or document or declared or language):
+            continue
+        year = max(re.findall(r'(?<!\d)20\d\d(?!\d)', subject), default='')
+        score = (topic, bool(declared or document), language, catalog, year)
+        if url not in candidates or score > candidates[url][0]:
+            candidates[url] = score, label
+    return [{'url': url, 'title': label} for url, (_, label) in
+            sorted(candidates.items(), key=lambda entry: entry[1][0], reverse=True)[:limit]]
+
+
+def statistics_pdf_text(content, checkpoint):
+    from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
+
+    try:
+        reader = PdfReader(BytesIO(content))
+        if reader.is_encrypted:
+            raise FetchError('Статистический отчёт защищён паролем.')
+        pages = []
+        size = 0
+        for index in range(min(len(reader.pages), 40)):
+            checkpoint()
+            text = (reader.pages[index].extract_text() or '').strip()[:100_000 - size]
+            pages.append(text)
+            size += len(text)
+            if size >= 100_000:
+                break
+        return '\n\n'.join(pages)
+    except (PdfReadError, ValueError, TypeError, KeyError, IndexError, RecursionError) as exc:
+        raise FetchError('Не удалось прочитать опубликованный PDF-отчёт.') from exc
 
 
 def source_urls(name, countries=None, configured=()):

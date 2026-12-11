@@ -12,7 +12,7 @@
 
 ## Данные и проверка
 
-База `sales.sqlite3` и журнал `logs\app.log` находятся в `%LOCALAPPDATA%\Argon\SalesManagerFirst`. [Результаты проверки сборки](TEST_REPORT.md).
+База `sales.sqlite3` и журнал `logs\app.log` находятся в `%LOCALAPPDATA%\Argon\SalesManagerFirst`.
 
 ## Сборка из исходников
 
@@ -29,7 +29,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\packaging\verify
 Get-FileHash .\dist\SalesManagerFirst.exe -Algorithm SHA256
 ```
 
-Сверьте полученный SHA-256 со строкой для EXE в `dist/SHA256SUMS.txt`. [Финальное ТЗ и критерии приёмки](FINAL_SPEC.md).
+Сверьте полученный SHA-256 со строкой для EXE в `dist/SHA256SUMS.txt`.
 
 ## Резерв статистики
 

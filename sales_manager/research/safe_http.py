@@ -496,7 +496,8 @@ class SafeFetcher:
             raise TransientFetchError('Превышено время загрузки.') from error
         raise failure('Сайт недоступен или не прошёл проверку TLS.') from error
 
-    def _raw(self, url, limit, respect_robots=False, truncate=False, *, statistical_document=False):
+    def _raw(self, url, limit, respect_robots=False, truncate=False, *, statistical_document=False,
+             redirect_allowed=None):
         current = validate_url(url)
         task_deadline = getattr(self._task, 'deadline', None)
         deadline = time.monotonic() + self.timeout
@@ -534,6 +535,8 @@ class SafeFetcher:
                         pass
                     location = location.replace(' ', '%20')
                 target = validate_url(urljoin(current, location))
+                if redirect_allowed and not redirect_allowed(target):
+                    raise FetchError('Перенаправление за пределы сайта издателя статистики.')
                 if statistical_document and (urlsplit(target).scheme, urlsplit(target).hostname) != (
                         'https', urlsplit(current).hostname):
                     raise FetchError('Статистическая таблица перенаправлена на другой сайт.')
@@ -653,6 +656,18 @@ class SafeFetcher:
                                      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                                      'application/octet-stream'):
             raise FetchError('Ожидается публичная таблица Excel.')
+        return result
+
+    def fetch_statistics_resource(self, url, portal_url):
+        """A catalog can link to an extensionless download or an HTML landing page."""
+        from .public_sources import statistics_publisher_url
+
+        if not statistics_publisher_url(url, portal_url):
+            raise FetchError('Адрес статистического документа вне сайта издателя.')
+        result = self._raw(url, self.max_bytes, respect_robots=True,
+                           redirect_allowed=lambda target: statistics_publisher_url(target, portal_url))
+        if result.status != 200:
+            self._status_error(result, 'Источник статистики', 'документ не получен')
         return result
 
     def fetch_public_json(self, url):

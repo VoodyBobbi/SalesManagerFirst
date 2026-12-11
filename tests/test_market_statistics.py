@@ -18,6 +18,23 @@ from sales_manager.research.statistics import (
 from sales_manager.storage import Store
 
 
+@pytest.mark.parametrize('iso', ['AM', 'MD', 'BY'])
+def test_discovered_sales_verify_geography_and_publisher(iso):
+    from sales_manager.research.geography import recognized_countries
+    from sales_manager.research.statistics import discovered_table_facts
+    country, = recognized_countries([iso])
+    url = 'https://data.agency.example/exports/annual.csv'
+    source = f'Product;Country;Year;Sales (units)\ncoffee;{iso};2025;193\ncoffee;DE;2025;435'
+    facts = discovered_table_facts(source.encode(), url, country, date(2026, 6, 1), media_type='text/csv')
+    (product, (fact,)), = facts.items()
+    assert fact['country'] == country and fact['value'] == 193
+    text = f"Документ статистики · {url}\nПортал статистики · https://agency.example/\n{fact['excerpt']}"
+    saved = dict(fact, name=product, url=url, text=text)
+    assert validate_retail_excerpt(saved) == fact['excerpt']
+    assert not validate_retail_excerpt(dict(saved, value=435))
+    assert not validate_retail_excerpt(dict(saved, url='https://unrelated.example/table.csv'))
+
+
 def test_annual_indicator_validates_country_unit_period_and_original_cells():
     source = STATISTICS_SOURCES['https://siat.stat.uz/data/2683/?lang=ru']
     text = f'''<h1>{source.title}</h1><dl><dt>Имя индикатора</dt><dd>{source.title}</dd>
