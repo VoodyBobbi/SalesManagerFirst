@@ -511,13 +511,30 @@ _YEAR_HEADING = re.compile(r'year|год|period|период')
 _PLACE_HEADING = re.compile(r'country|market|страна|рынок')
 _UNIT_HEADING = re.compile(r'unit(?: of measure)?|единица измерения|ед\.? изм\.?')
 _SALES_HEADING = r'(?:retail (?:sales|trade turnover)|sales(?: volume)?|объем (?:розничных )?продаж|(?:розничные )?продажи|оборот розничной торговли)'
+_PRODUCT_SALES_TITLE = re.compile(
+    r'(?:[\d.]+\s+)?(?:'
+    r'(?:volume of )?retail (?:sales|trade turnover) by (?:types? of )?(?:goods?|products?|product groups?)'
+    r'|(?:объем )?(?:розничных продаж|розничные продажи|оборот розничной торговли) '
+    r'по (?:видам товаров|товарным группам|отдельным товарным группам))'
+)
 _DISCOVERED_ROW = re.compile(r'Таблица продаж · ([^·\n]+) · (20\d\d) · ([^·\n]+) · ([\d., \u00a0\u202f]+) · ([^·\n]+)')
+
+
+def _sales_unit(unit, country):
+    from .market import CURRENCY_PATTERNS, LOCAL_CURRENCY_PATTERNS, _scale_multiplier
+    scaled = re.fullmatch(r'(?:(тыс\.?|млн\.?|млрд\.?|thousand|million|billion|mln\.)\s*)?(.+)',
+                          clean_text(unit).strip('()[] '), re.I)
+    if not scaled:
+        return None
+    units = {'units': r'шт\.?|штук[аи]?|units?|pieces', 'kg': r'kg|кг'}
+    patterns = [*units.items(), *CURRENCY_PATTERNS.items(), *LOCAL_CURRENCY_PATTERNS.get(country, {}).items()]
+    code = next((name for name, pattern in patterns if re.fullmatch(pattern, scaled[2], re.I)), '')
+    return (code, _scale_multiplier(scaled[1])) if code else None
 
 
 def _discovered_sales_row(excerpt):
     from .localized_market import localized_product_kind
     from .geography import COUNTRY_LANGUAGES
-    from .market import CURRENCY_PATTERNS, LOCAL_CURRENCY_PATTERNS, _scale_multiplier
     fields = _DISCOVERED_ROW.fullmatch(excerpt)
     if not fields:
         return None
@@ -526,15 +543,13 @@ def _discovered_sales_row(excerpt):
         return None
     product = (market_product_kind(label) or localized_product_kind(label, COUNTRY_LANGUAGES.get(country))
                or localized_product_kind(label, 'en'))
-    scale = re.fullmatch(r'(?:(тыс\.?|млн\.?|млрд\.?|thousand|million|billion)\s+)?(.+)', unit, re.I)
-    numeric = parse_number(amount)
-    if not product or not scale or numeric is None or numeric <= 0:
+    measurement = _sales_unit(unit, country)
+    numeric = float(amount) if re.fullmatch(r'\d+(?:\.\d+)?', amount) else parse_number(amount)
+    if not product or not measurement or numeric is None or numeric <= 0:
         return None
-    value = numeric * _scale_multiplier(scale[1])
-    units = {'units': r'шт\.?|штук[аи]?|units?|pieces', 'kg': r'kg|кг'}
-    patterns = [*units.items(), *CURRENCY_PATTERNS.items(), *LOCAL_CURRENCY_PATTERNS.get(country, {}).items()]
-    code = next((name for name, pattern in patterns if re.fullmatch(pattern, scale[2], re.I)), '')
-    if not code or not math.isfinite(value):
+    code, multiplier = measurement
+    value = numeric * multiplier
+    if not math.isfinite(value):
         return None
     return product, dict(metric='sales', value=value, unit=code, period=year,
                          country=country, published_at='', excerpt=excerpt, measured=True)
@@ -563,6 +578,16 @@ def _document_tables(content, media_type, url):
         text = content.decode('utf-8-sig')
         dialect = csv.Sniffer().sniff(text[:4096], delimiters=',;\t')
         yield list(islice(csv.reader(StringIO(text), dialect), _MAX_ROWS))
+
+
+def _sales_excerpt(country, year, label, amount, unit):
+    label = ' '.join(str(label or '').split())
+    unit = ' '.join(str(unit or '').split())
+    numeric = amount if type(amount) in (float, int) else parse_number(amount)
+    if (not label or len(label) > 160 or not unit or len(unit) > 60 or numeric is None
+            or not math.isfinite(numeric) or numeric <= 0):
+        return ''
+    return f'Таблица продаж · {country} · {year} · {label} · {Decimal(str(numeric)):f} · {unit}'
 
 
 def _sales_rows(rows, country, as_of):
@@ -625,22 +650,64 @@ def _sales_rows(rows, country, as_of):
         year = latest if years else str(row[columns['year']]).strip()
         if year not in (latest, str(as_of.year)):
             continue
-        label = ' '.join(str(row[products[0]] or '').split())
+        label = row[products[0]]
         amount = row[years[year] if years else columns['sales']]
-        if type(amount) in (float, int) and math.isfinite(amount):
-            amount = format(Decimal(str(amount)), 'f')
-        unit = str(row[columns['unit']] if 'unit' in columns else fixed_unit).strip()
-        if len(label) > 160 or len(unit) > 60:
-            continue
-        yield f'Таблица продаж · {country} · {year} · {label} · {amount} · {unit}'
+        unit = row[columns['unit']] if 'unit' in columns else fixed_unit
+        yield _sales_excerpt(country, year, label, amount, unit)
 
 
-def discovered_table_facts(content, url, country, as_of, *, media_type=''):
+def _official_annual_sales_rows(rows, country, as_of):
+    from .geography import COUNTRY_PATTERNS
+    for index, row in enumerate(rows[:35]):
+        years = _annual_columns(row)
+        if years:
+            break
+    else:
+        return
+    year_positions = dict(years)
+    first = years[0][1]
+    latest = as_of.year - 1
+    column = year_positions.get(latest)
+    if not first or column is None or any(
+            cell not in (None, '') and i not in year_positions.values() for i, cell in enumerate(row[first:], first)):
+        return
+    labels = [i for i, cell in enumerate(row[:first]) if re.fullmatch(
+        r'наименование показателей|items?|indicators?', clean_text(cell)) or _PRODUCT_HEADING.fullmatch(clean_text(cell))]
+    if not labels:
+        return
+    # Join titles split across rows in parallel language columns.
+    preamble = rows[:index]
+    headings = [' '.join(clean_text(row[i]) for row in preamble[:count] if len(row) > i and row[i])
+                for i in labels for count in (2, 3)]
+    title_cells = [clean_text(cell) for row in preamble[:3] for cell in row if cell]
+    if not any(_PRODUCT_SALES_TITLE.fullmatch(title) for title in [*headings, *title_cells]):
+        return
+    context = ' '.join(clean_text(cell) for row in preamble for cell in row if cell)
+    if any(name != country and re.search(pattern, context, re.I) for name, pattern in COUNTRY_PATTERNS.items()):
+        return
+    units = {}
+    for row in preamble:
+        for cell in row:
+            if isinstance(cell, str) and (measurement := _sales_unit(cell, country)):
+                units.setdefault(measurement, cell)
+    if len(units) != 1:
+        return
+    unit = next(iter(units.values()))
+    label_column = next((i for i in labels if re.search('[а-я]', clean_text(rows[index][i]))), labels[0])
+    for row in rows[index + 1:]:
+        if len(row) > column:
+            yield _sales_excerpt(country, latest, row[label_column], row[column], unit)
+
+
+def discovered_table_facts(content, url, country, as_of, *, media_type='', official_publisher=False):
     """Extract dimensioned sales rows without guessing geography, units or missing values."""
     facts, conflicts = {}, set()
     try:
         for rows in _document_tables(content, media_type, url):
-            for excerpt in _sales_rows(rows, country, as_of):
+            excerpts = list(_sales_rows(rows, country, as_of))
+            if official_publisher and not any(excerpts):
+                excerpts = _official_annual_sales_rows(rows, country, as_of)
+            for excerpt in excerpts:
                 if parsed := _discovered_sales_row(excerpt):
                     product, fact = parsed
                     key = (product, fact['period'], fact['unit'])

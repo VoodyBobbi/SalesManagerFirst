@@ -18,10 +18,11 @@ import httpx
 from sales_manager import __version__
 
 from .normalization import COUNTRY_CODES, COUNTRY_QIDS, osm_filters
-from .geography import COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, REGIONS, canonical_countries
-from .safe_http import USER_AGENT, FetchError
+from .geography import (COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, COUNTRY_PATTERNS,
+                        REGIONS, canonical_countries, recognized_countries)
+from .safe_http import USER_AGENT, FetchError, validate_url
 from .statistics import STATISTICS_SOURCES
-from .public_sources import source_urls
+from .public_sources import research_page_address, source_urls
 from .trade_reference import reporter_codes, commodity_code
 from .localized_market import local_product_name
 
@@ -994,26 +995,75 @@ class RSSProvider:
         'https://new.cisstat.org/en/web/eng/statistical-servises-of-the-cis',
     )
 
+    @staticmethod
+    def _world_bank_offices(soup):
+        codes = {code: name for name, region in REGIONS.items() for code in (region.iso, region.iso3)}
+        for table in soup.find_all('table'):
+            rows = table.find_all('tr')
+            if not rows:
+                continue
+            headers = [cell.get_text(' ', strip=True).casefold() for cell in rows[0].find_all(['th', 'td'])]
+            if (len(headers) != 3 or headers[:2] != ['code', 'name']
+                    or not headers[2].startswith('national implementing agency')):
+                continue
+            for row in rows[1:]:
+                cells = row.find_all('td', recursive=False)
+                if len(cells) != 3:
+                    continue
+                code = cells[0].get_text(strip=True).upper()
+                names = recognized_countries([cells[1].get_text(' ', strip=True).strip(' *')])
+                country = codes.get(code) if code else next(iter(names), '')
+                if country in REGIONS and (not names or names == [country]):
+                    for link in cells[2].find_all('a', href=True):
+                        yield country, link['href']
+
+    @staticmethod
+    def _cis_offices(soup):
+        for row in soup.select('table tr'):
+            cell = row.find('td', recursive=False)
+            paragraph = cell.find('p') if cell else None
+            if not paragraph:
+                continue
+            # The office name may span several bold tags. The postal address
+            # and contact details that follow cannot establish its country.
+            heading = ' '.join(tag.get_text(' ', strip=True) for tag in paragraph.find_all(['b', 'strong']))
+            names = [name for name, pattern in COUNTRY_PATTERNS.items() if re.search(pattern, heading, re.I)]
+            if len(names) != 1 or names[0] not in REGIONS:
+                continue
+            for link in cell.select('a[href]'):
+                display = link.get_text(strip=True)
+                if not display.startswith(('http://', 'https://')):
+                    continue
+                try:
+                    shown = urlsplit(validate_url(display)).hostname
+                    actual = urlsplit(validate_url(link['href'].strip())).hostname
+                except FetchError:
+                    continue
+                if shown.removeprefix('www.') == actual.removeprefix('www.'):
+                    yield names[0], link['href']
+
     @classmethod
     def statistical_offices(cls, directory, html):
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, 'html.parser')
-        countries = {region.iso.lower(): country for country, region in REGIONS.items()}
-        offices = {}
         if directory == cls.STATISTICS_DIRECTORIES[0]:
-            links = [row.find('a', href=True) for row in soup.select('table tr')
-                     if len(row.find_all('td', recursive=False)) == 3]
+            entries = cls._world_bank_offices(soup)
         elif directory == cls.STATISTICS_DIRECTORIES[1]:
-            links = [link for link in soup.select('a[href]') if link.get_text(strip=True).startswith('http')]
+            entries = cls._cis_offices(soup)
         else:
-            return offices
-        for link in filter(None, links):
-            address = urlsplit(link['href'].strip())
-            host = address.hostname or ''
-            country = countries.get(host.split('.')[-1])
-            if country and address.scheme in ('https', 'http') and address.netloc == host:
-                offices.setdefault(country, address._replace(scheme='https', fragment='').geturl())
-        return offices
+            return {}
+        offices = {}
+        for country, href in entries:
+            try:
+                address = urlsplit(validate_url(href.strip()))
+            except FetchError:
+                continue
+            if address.port or not re.search(r'\.[a-z][a-z0-9-]+$', address.hostname):
+                continue
+            url = address._replace(scheme='https').geturl()
+            if research_page_address(url):
+                offices.setdefault(country, set()).add(url)
+        return {country: next(iter(urls)) for country, urls in offices.items() if len(urls) == 1}
 
     name = 'rss'
     # Feeds explicitly published for aggregation on /rss/ or /info/rss.

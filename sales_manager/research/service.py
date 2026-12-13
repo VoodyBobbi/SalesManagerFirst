@@ -3677,21 +3677,29 @@ class ResearchService:
         url, kind, country = task['query'], task['rss_input'], task['country']
         countries = task['selected_countries']
         if kind == 'statistics_directory':
+            unavailable = None
             for directory in RSSProvider.STATISTICS_DIRECTORIES:
-                key = _key('statistics-directory:v1:', directory)
-                offices = self._cache(key)
+                key = _key('statistics-directory:v2:', directory)
+                offices = None if self._force_refresh else self._cache(key)
                 if not offices:
                     try:
                         document = provider.fetch(directory)
+                    except TransientFetchError as exc:
+                        unavailable = exc
+                        continue
                     except FetchError:
+                        continue
+                    if not statistics_publisher_url(document['url'], directory):
                         continue
                     offices = RSSProvider.statistical_offices(directory, document['text'])
                     if offices:
                         self._put_cache(key, offices, ttl=7 * 86400)
                 if country in offices:
                     self._enqueue(run_id, self._market_feed_task(offices[country], 'statistics_portal', country, countries))
-                    break
-            return False
+                    return False
+            if unavailable is not None:
+                raise unavailable
+            raise FetchError(f'В официальных справочниках не удалось подтвердить адрес ведомства для страны {country}.')
         if kind == 'statistics_portal':
             return self._market_statistics_portal(run_id, task, emit)
         if kind == 'retail_table':
@@ -3782,7 +3790,8 @@ class ResearchService:
             mime = 'text/csv'
         elif not content.startswith((b'PK\x03\x04', b'\xd0\xcf\x11\xe0')):
             raise FetchError('Формат опубликованного статистического документа не поддерживается.')
-        document['facts'] = discovered_table_facts(content, raw.url, country, as_of, media_type=mime)
+        document['facts'] = discovered_table_facts(content, raw.url, country, as_of, media_type=mime,
+                                                  official_publisher=True)
         return document
 
     def _market_statistics_portal(self, run_id, task, emit):
@@ -3792,7 +3801,7 @@ class ResearchService:
         if country not in countries or not statistics_publisher_url(url, portal):
             raise FetchError('Статистический источник не соответствует выбранному рынку.')
         as_of = datetime.now(timezone.utc).date()
-        key = _key('statistics-portal:v1:', [url, portal, country, as_of.isoformat()])
+        key = _key('statistics-portal:v2:', [url, portal, country, as_of.isoformat()])
         document = None if self._force_refresh else self._cache(key)
         cached = document is not None
         if not cached:
@@ -3815,7 +3824,7 @@ class ResearchService:
         if depth < len(budgets):
             remaining = budgets[depth]
             for link in document['links']:
-                if link['url'] in (url, portal, final_url) or link['url'] in STATISTICS_SOURCES:
+                if link['url'] in (url, portal, final_url):
                     continue
                 child = self._market_feed_task(link['url'], 'statistics_portal', country, countries)
                 child.update(statistics_portal=portal, statistics_depth=depth + 1, statistics_title=link['title'])

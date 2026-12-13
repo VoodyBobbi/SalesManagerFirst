@@ -1,6 +1,8 @@
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
+from pathlib import Path
+import runpy
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -18,6 +20,58 @@ from sales_manager.research.statistics import (
 from sales_manager.storage import Store
 
 
+def test_public_statistics_probe_requires_stored_evidence_and_checks_every_result(tmp_path, monkeypatch):
+    from sales_manager.research.providers import RSSProvider
+
+    probe = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'packaging/check_public_statistics.py'))
+    directories = RSSProvider.STATISTICS_DIRECTORIES
+    headquarters = 'https://office.am/'
+    publication = headquarters + 'releases/retail-sales.csv'
+    page = ('<table><tr><th>Code</th><th>Name</th><th>National Implementing Agency (NIA)</th></tr>'
+            f'<tr><td>ARM</td><td>Armenia</td><td><a href="{headquarters}">Statistical Office</a></td></tr></table>')
+    html = '<a href="/releases/retail-sales.csv">Dataset of retail sales by product</a>'
+    country = 'Армения'
+    year = datetime.now(timezone.utc).year - 1
+    with closing(Store(tmp_path / 'sources.sqlite3')) as store:
+        service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+        def directory(url):
+            assert url == directories[0]
+            return FetchResult(url, 200, page.encode(), 'text/html')
+
+        def resource(url, portal):
+            assert portal == headquarters
+            if url == headquarters:
+                return FetchResult(url, 200, html.encode(), 'text/html')
+            assert url == publication
+            csv = f'Product;Country;Year;Sales (units)\ncoffee;AM;{year};182\ncoffee;DE;{year};532'
+            return FetchResult(url, 200, csv.encode(), 'text/csv')
+
+        monkeypatch.setattr(service.fetcher, 'fetch_document', directory)
+        monkeypatch.setattr(service.fetcher, 'fetch_statistics_resource', resource)
+        found, = probe['discovery_checks'](service, [country])
+    assert found['status'] == 'pass', found
+    assert found['fetched_links'] == [publication]
+    evidence, = found['documents'].values()
+    assert evidence['products'] == 1 and '182' in evidence['excerpt']
+    for other_status, expected in [('pass', 0), ('unavailable', 2), ('incomplete', 2),
+                                   ('source_or_format_error', 1), ('no_evidence', 1)]:
+        assert probe['exit_code']([found, {'status': other_status}]) == expected
+
+
+def test_public_statistics_probe_reports_empty_discovery(tmp_path, monkeypatch):
+    probe = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'packaging/check_public_statistics.py'))
+    with closing(Store(tmp_path / 'sources.sqlite3')) as store:
+        service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
+        page = ('<table><tr><th>Code</th><th>Name</th><th>National Implementing Agency (NIA)</th></tr>'
+                '<tr><td>ARM</td><td>Armenia</td><td><a href="https://office.am/">Statistical Office</a></td></tr></table>')
+        monkeypatch.setattr(service.fetcher, 'fetch_document', lambda url: FetchResult(url, 200, page.encode(), 'text/html'))
+        monkeypatch.setattr(service.fetcher, 'fetch_statistics_resource',
+                            lambda url, portal: FetchResult(url, 200, b'<p>No publication.</p>', 'text/html'))
+        result, = probe['discovery_checks'](service, ['Армения'])
+    assert result['status'] == 'no_evidence' and result['portals'] == ['https://office.am/']
+    assert not result['documents'] and probe['exit_code']([result]) == 1
+
+
 @pytest.mark.parametrize('iso', ['AM', 'MD', 'BY'])
 def test_discovered_sales_verify_geography_and_publisher(iso):
     from sales_manager.research.geography import recognized_countries
@@ -33,6 +87,38 @@ def test_discovered_sales_verify_geography_and_publisher(iso):
     assert validate_retail_excerpt(saved) == fact['excerpt']
     assert not validate_retail_excerpt(dict(saved, value=435))
     assert not validate_retail_excerpt(dict(saved, url='https://unrelated.example/table.csv'))
+
+
+def test_official_annual_matrix_uses_product_rows_and_unambiguous_scale():
+    from sales_manager.research.statistics import discovered_table_facts
+
+    book = Workbook()
+    sheet = book.active
+    sheet.append(['Retail trade turnover', 'Оборот розничной торговли'])
+    sheet.append(['by types of goods', 'по видам товаров'])
+    sheet.append(['(million AMD)', '(млн. драмов)'])
+    sheet.append(['Items', 'Наименование показателей', 2024, 2025, 2026])
+    sheet.append(['fruits', 'Фрукты', 20, 1.234, 99])
+    sheet.append(['total', 'Всего', 100, 200, 300])
+
+    def facts(official_publisher):
+        stream = BytesIO()
+        book.save(stream)
+        return discovered_table_facts(
+            stream.getvalue(), 'https://office.example/data', 'Армения', date(2026, 12, 12),
+            official_publisher=official_publisher,
+        )
+
+    try:
+        assert not facts(False)
+        result = facts(True)
+        assert set(result) == {'фрукты'}
+        (fact,) = result['фрукты']
+        assert (fact['value'], fact['unit'], fact['period']) == (1_234_000, 'AMD', '2025')
+        sheet.cell(3, 2).value = '(млрд. драмов)'
+        assert not facts(True)
+    finally:
+        book.close()
 
 
 def test_annual_indicator_validates_country_unit_period_and_original_cells():

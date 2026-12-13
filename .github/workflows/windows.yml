@@ -68,11 +68,11 @@ jobs:
       - name: Fetch and verify public market data
         run: |
           python packaging/check_public_statistics.py build/public-statistics.json
-          if ($LASTEXITCODE -eq 2) {
-            Write-Output '::warning::Public statistics temporarily unavailable. Live integration is inconclusive.'
-            exit 0
+          $result = $LASTEXITCODE
+          if ($result -eq 2) {
+            Write-Output '::warning::Public statistics check incomplete or temporarily unavailable. See the report.'
           }
-          exit $LASTEXITCODE
+          exit $result
       - uses: actions/upload-artifact@v4
         if: always()
         with:

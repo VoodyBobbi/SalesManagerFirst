@@ -3,10 +3,43 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from sales_manager.research.access import verify_free_access
 from sales_manager.research.providers import ExaProvider, GDELTProvider, MediaWikiProvider, SearchResult
 from sales_manager.research.service import ResearchService, MARKET_INDEX_LIMIT
 from sales_manager.storage import Store, now
+
+
+def test_statistics_directory_failover_preserves_retry_and_checks_publisher(tmp_path):
+    from sales_manager.research.providers import RSSProvider
+    from sales_manager.research.safe_http import FetchError, TransientFetchError
+
+    country = 'Армения'
+    first, second = RSSProvider.STATISTICS_DIRECTORIES
+    store = Store(tmp_path / 'offices.sqlite3')
+    try:
+        service = ResearchService(store, SimpleNamespace(get=lambda _: ''))
+        task = service._market_feed_task(first, 'statistics_directory', country, [country])
+        run = store.execute('INSERT INTO job_runs(kind,status,created_at,updated_at) VALUES(?,?,?,?)',
+                            ('market', 'running', now(), now()))
+        provider = Mock()
+        timeout = TransientFetchError('upstream timeout', 12)
+        provider.fetch.side_effect = [timeout, {'url': second, 'text': '<html></html>'}]
+        with pytest.raises(TransientFetchError) as failure:
+            service._market_input(run, provider, task, lambda _: None)
+        assert failure.value.retry_after == 12
+
+        provider.fetch.side_effect = [
+            {'url': 'https://other.example/catalog', 'text': '<table><tr><td>ARM</td><td>Armenia</td>'
+                '<td><a href="https://unverified.am/">Agency</a></td></tr></table>'},
+            {'url': second, 'text': '<html></html>'}]
+        with pytest.raises(FetchError) as failure:
+            service._market_input(run, provider, task, lambda _: None)
+        assert not isinstance(failure.value, TransientFetchError)
+        assert not store.query('SELECT id FROM job_queue')
+    finally:
+        store.close()
 
 
 def test_gdelt_company_and_market_queries_are_distinct():

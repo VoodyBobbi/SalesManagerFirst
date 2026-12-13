@@ -91,6 +91,10 @@ _STAT_CATALOG = re.compile(
     r'publications?|datasets?|statistic|catalog|yearbook|bulletin|tables?|open[- ]?data|'
     r'news|новости|download|скачать', re.I)
 _STAT_FILE = re.compile(r'\.(?:xlsx?|csv|pdf)$', re.I)
+_STAT_FEED = re.compile(r'(?:^|/)(?:rss|atom|feeds?)(?:\.xml|\.rss)?(?:/|$)|\.rss$', re.I)
+_STAT_GOODS = re.compile(r'\b(?:товар(?:ы|ов|ам|ами|а|н\w*)?|продукци\w*|products?|goods|commodit(?:y|ies)|merchandise)\b', re.I)
+_STAT_BACKGROUND = re.compile(r'методик|методич|методолог|methodolog|guidelines?|classif(?:ication|ier)|классификатор|(?:^|/)about(?:/|$)', re.I)
+_STAT_INDIRECT = re.compile(r'индекс|indices|index(?:es)?|внешн\w*\s+торговл|external trade|foreign trade', re.I)
 
 
 def statistics_publisher_url(url, portal_url):
@@ -131,18 +135,25 @@ def _distribution_links(soup):
 
 def statistics_links(html, page_url, portal_url, limit):
     """Rank actual catalog links using their descriptions and machine-readable metadata."""
+    if limit <= 0:
+        return []
     soup = BeautifulSoup(html, 'html.parser')
     candidates = {}
+    page_language = urlsplit(page_url).path.strip('/').split('/', 1)[0].lower()
 
     def advertised_links():
         yield from _distribution_links(soup)
         for node in soup.find_all(('a', 'link'), href=True, limit=3000):
+            if re.search(r'(rss|atom)\+xml', str(node.get('type', '')), re.I):
+                continue
             languages = str(node.get('hreflang', '')).lower().split('-')
             label = ' '.join((node.get_text(' ', strip=True), str(node.get('title', '')))).strip()
             if not label and node.name == 'a' and (img := node.find('img', alt=True)):
                 label = str(img.get('alt', ''))
             language = languages[0] in ('en', 'ru') or label.casefold() in (
                 'english', 'русский', 'en', 'ru', 'eng', 'рус')
+            if language and page_language in ('en', 'ru'):
+                continue
             declared = node.has_attr('download') or bool(re.search(
                 r'pdf|excel|spreadsheet|csv', str(node.get('type', '')), re.I))
             if not label or declared or _STAT_FILE.search(str(node['href']).split('?', 1)[0]):
@@ -162,19 +173,32 @@ def statistics_links(html, page_url, portal_url, limit):
             continue
         path = unquote(urlsplit(url).path)
         document = bool(_STAT_FILE.search(path))
-        if _DOCUMENT.search(path) and not document:
+        if _STAT_FEED.search(path) or (_DOCUMENT.search(path) and not document):
             continue
         # Ignore the publisher's name in the host, which occurs on every link.
         subject = label + ' ' + path
         topic, catalog = bool(_STAT_TOPIC.search(subject)), bool(_STAT_CATALOG.search(subject))
         if not (topic or catalog or document or declared or language):
             continue
+        # A product breakdown is evidence; a methodological guide or an
+        # aggregate trade index can have the same words in its title.
+        goods = bool(_STAT_GOODS.search(subject))
+        download = declared or document or bool(re.search(r'/download(?:/|$)', path, re.I))
         year = max(re.findall(r'(?<!\d)20\d\d(?!\d)', subject), default='')
-        score = (topic, bool(declared or document), language, catalog, year)
+        score = (not _STAT_BACKGROUND.search(subject), topic and goods, language, topic,
+                 not _STAT_INDIRECT.search(subject), download and topic, download, catalog, year)
         if url not in candidates or score > candidates[url][0]:
-            candidates[url] = score, label
-    return [{'url': url, 'title': label} for url, (_, label) in
-            sorted(candidates.items(), key=lambda entry: entry[1][0], reverse=True)[:limit]]
+            candidates[url] = score, label, language
+    result = []
+    language_selected = False
+    for url, (_, label, language) in sorted(candidates.items(), key=lambda entry: entry[1][0], reverse=True):
+        if language and language_selected:
+            continue
+        language_selected |= language
+        result.append({'url': url, 'title': label})
+        if len(result) >= limit:
+            break
+    return result
 
 
 def statistics_pdf_text(content, checkpoint):

@@ -87,3 +87,26 @@ def test_configured_portal_is_discoverable_but_not_lookalike():
     assert not public_source_host('https://directory.example.other.example/companies/1', roots)
     assert navigation_links('<a href="/list/1">Unternehmen</a>', roots[0]) == [
         {'url': 'https://directory.example/list/1', 'label': 'Unternehmen'}]
+
+
+def test_statistics_portal_prefers_product_measurements_to_navigation_and_guides():
+    from sales_manager.research.public_sources import statistics_links
+    root = 'https://portal.example.org/'
+    html = '''<html lang="en"><link type="application/atom+xml" href="/export" title="Product sales"/>
+        <a href="/ru/">Русский</a><a href="/rss/">Statistics bulletin</a>
+        <a href="/methods/retail.xlsx">Product sales methodology</a>
+        <a href="/tables">Foreign trade</a>
+        <a href="/indices.csv">Sales index by product</a>
+        <a href="/download/6">Annual retail sales by commodity</a>
+        <a href="/reports/animal-feed-sales.csv">Animal feed sales</a></html>'''
+    links = statistics_links(html, root + 'en/', root, 6)
+    assert links[0]['url'] == root + 'download/6'
+    assert root + 'reports/animal-feed-sales.csv' in {row['url'] for row in links}
+    assert {root + p for p in ('export', 'rss/', 'ru/')}.isdisjoint(row['url'] for row in links)
+
+
+def test_statistics_portal_offers_one_translation_for_an_unrecognized_language():
+    from sales_manager.research.public_sources import statistics_links
+    root = 'https://portal.example.org/'
+    html = '<html lang="sv"><a href="/en/">English</a><a href="/ru/">Русский</a></html>'
+    assert len(statistics_links(html, root, root, 6)) == 1

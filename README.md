@@ -26,6 +26,7 @@ if ($LASTEXITCODE -ne 0) { throw 'pytest failed' }
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\packaging\build.ps1
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\packaging\verify-exe.ps1
+if ($LASTEXITCODE -ne 0) { throw 'EXE verification failed' }
 Get-FileHash .\dist\SalesManagerFirst.exe -Algorithm SHA256
 ```
 

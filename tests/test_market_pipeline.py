@@ -1,5 +1,6 @@
 """Market pass completion and article ingestion with isolated network responses."""
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -8,6 +9,64 @@ from sales_manager.research.providers import ProviderError, QuotaError, RateLimi
 from sales_manager.research.service import Paused, ResearchService
 from sales_manager.research.market import market_assessment_facts, market_evidence
 from sales_manager.storage import Store
+
+
+def test_market_diagnostic_replays_documents_without_network(tmp_path, monkeypatch):
+    import json
+    from sales_manager.core import diagnostics
+    from sales_manager.research.providers import RSSProvider
+    from sales_manager.research.safe_http import SafeFetcher
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'packaging'))
+    from check_market_live import check
+
+    monkeypatch.setattr(diagnostics, 'configure_diagnostics', lambda directory: None)
+    root = 'https://survey.example/'
+    data = {'page': ('text/html', b'notice'), 'feed': ('application/rss+xml', b'<rss/>'),
+            'xls': ('application/vnd.ms-excel', b'workbook'), 'pdf': ('application/pdf', b'%PDF-report'),
+            'api': ('application/json', b'{"value":57}'), 'catalog': ('text/csv', b'year,value')}
+    def request(fetcher, url, limit, **kwargs):
+        fetcher.on_request(url)
+        name = url.removeprefix(root)
+        if name == 'robots.txt':
+            return 404, {}, b''
+        media, body = data[name]
+        return 200, {'content-type': media}, body
+
+    monkeypatch.setattr(SafeFetcher, '_request', request)
+    monkeypatch.setattr(SafeFetcher, '_wait', lambda *_: None)
+    def research(service, countries, emit, cancel):
+        rss = service._providers()['rss']
+        assert [row[0] for row in rss.market_inputs(countries)] == list(dict.fromkeys(RSSProvider.DEFAULT_URLS))
+        assert not list(rss.market_expansion_inputs(countries))
+        fetcher = service.fetcher
+        assert fetcher.fetch(root + 'page').text == 'notice'
+        assert fetcher.fetch_document(root + 'feed').text == '<rss/>'
+        assert fetcher.fetch_spreadsheet(root + 'xls', max_bytes=1024).content == b'workbook'
+        assert fetcher.fetch_statistics_pdf(root + 'pdf').content == b'%PDF-report'
+        assert fetcher.fetch_public_json(root + 'api') == {'value': 57}
+        assert fetcher.fetch_statistics_resource(root + 'catalog', root).content == b'year,value'
+        return {'status': 'complete'}
+
+    monkeypatch.setattr(ResearchService, 'research_market', research)
+    origin = tmp_path / 'record'
+    recorded = check(origin, countries=['Армения'], feeds_only=True)
+    assert recorded['status'] == 'complete' and recorded['network_attempts'] == 7
+    assert len(recorded['transport']) == 6
+    # Older captures use .txt body names and infer the charset from Content-Type.
+    item = recorded['transport'][0]
+    (origin / 'responses' / item['snapshot']).rename(origin / 'responses' / 'old.txt')
+    item['snapshot'] = 'old.txt'
+    item.pop('charset')
+    (origin / 'result.json').write_text(json.dumps(recorded), encoding='utf-8')
+    monkeypatch.setattr(SafeFetcher, '_request', lambda *a, **k: pytest.fail('unexpected network'))
+    replay = check(tmp_path / 'replay', replay_from=origin)
+    assert replay['status'] == 'complete' and replay['countries'] == ['Армения']
+    assert replay['network_attempts'] == replay['replay_missing'] == 0
+    assert all(row['replayed'] for row in replay['transport'])
+    (origin / 'responses' / 'old.txt').unlink()
+    failed = check(tmp_path / 'incomplete', replay_from=origin)
+    assert failed['network_attempts'] == 0 and failed['replay_missing'] == 1
+    assert not failed['positive_control_passed']
 
 
 @pytest.fixture

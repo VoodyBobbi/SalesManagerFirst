@@ -8,6 +8,7 @@ from .country_names import FOREIGN_PLACES
 @dataclass(frozen=True)
 class Region:
     iso: str
+    iso3: str
     wikidata: str
     comtrade: int
     english: str
@@ -18,25 +19,25 @@ class Region:
 
 
 REGIONS = {
-    'Россия': Region('RU', 'Q159', 643, 'Russia', 'Russian', r'росси\w*|рф', 'ru',
+    'Россия': Region('RU', 'RUS', 'Q159', 643, 'Russia', 'Russian', r'росси\w*|рф', 'ru',
                      ('Российская Федерация', 'Russian Federation', 'РФ')),
-    'Беларусь': Region('BY', 'Q184', 112, 'Belarus', 'Belarusian', r'беларус\w*|белорус\w*', 'be',
+    'Беларусь': Region('BY', 'BLR', 'Q184', 112, 'Belarus', 'Belarusian', r'беларус\w*|белорус\w*', 'be',
                        ('Белоруссия', 'Беларусі', 'Беларусь')),
-    'Казахстан': Region('KZ', 'Q232', 398, 'Kazakhstan', 'Kazakh', r'казахстан\w*|қазақстан\w*', 'kk',
+    'Казахстан': Region('KZ', 'KAZ', 'Q232', 398, 'Kazakhstan', 'Kazakh', r'казахстан\w*|қазақстан\w*', 'kk',
                         ('Қазақстан',)),
-    'Армения': Region('AM', 'Q399', 51, 'Armenia', 'Armenian', r'армени\w*|армянск\w*|армяне|հայաստան\w*', 'hy',
+    'Армения': Region('AM', 'ARM', 'Q399', 51, 'Armenia', 'Armenian', r'армени\w*|армянск\w*|армяне|հայաստան\w*', 'hy',
                       ('Հայաստան',)),
-    'Азербайджан': Region('AZ', 'Q227', 31, 'Azerbaijan', 'Azerbaijani', r'азербайджан\w*|azərbaycan\w*', 'az',
+    'Азербайджан': Region('AZ', 'AZE', 'Q227', 31, 'Azerbaijan', 'Azerbaijani', r'азербайджан\w*|azərbaycan\w*', 'az',
                          ('Azərbaycan',)),
-    'Кыргызстан': Region('KG', 'Q813', 417, 'Kyrgyzstan', 'Kyrgyz', r'кыргыз\w*|киргиз\w*', 'ky',
-                         ('Киргизия', 'Кыргызстан')),
-    'Молдова': Region('MD', 'Q217', 498, 'Moldova', 'Moldovan', r'молдов\w*|молдави\w*|молдавск\w*|молдаване', 'ro',
+    'Кыргызстан': Region('KG', 'KGZ', 'Q813', 417, 'Kyrgyzstan', 'Kyrgyz', r'кыргыз\w*|киргиз\w*', 'ky',
+                         ('Киргизия', 'Кыргызстан', 'Kyrgyz Republic')),
+    'Молдова': Region('MD', 'MDA', 'Q217', 498, 'Moldova', 'Moldovan', r'молдов\w*|молдави\w*|молдавск\w*|молдаване', 'ro',
                       ('Молдавия', 'Republica Moldova')),
-    'Таджикистан': Region('TJ', 'Q863', 762, 'Tajikistan', 'Tajik', r'таджик\w*|тоҷикистон\w*', 'tg',
+    'Таджикистан': Region('TJ', 'TJK', 'Q863', 762, 'Tajikistan', 'Tajik', r'таджик\w*|тоҷикистон\w*', 'tg',
                           ('Тоҷикистон',)),
-    'Туркменистан': Region('TM', 'Q874', 795, 'Turkmenistan', 'Turkmen', r'туркмен\w*|türkmenistan\w*', 'tk',
+    'Туркменистан': Region('TM', 'TKM', 'Q874', 795, 'Turkmenistan', 'Turkmen', r'туркмен\w*|türkmenistan\w*', 'tk',
                            ('Türkmenistan',)),
-    'Узбекистан': Region('UZ', 'Q265', 860, 'Uzbekistan', 'Uzbek', r'узбек\w*|ўзбекистон\w*|o[ʻʼ‘’\x27]zbekiston\w*', 'uz',
+    'Узбекистан': Region('UZ', 'UZB', 'Q265', 860, 'Uzbekistan', 'Uzbek', r'узбек\w*|ўзбекистон\w*|o[ʻʼ‘’\x27]zbekiston\w*', 'uz',
                          ('Ўзбекистон', 'Oʻzbekiston')),
 }
 DEFAULT_COUNTRIES = tuple(REGIONS)

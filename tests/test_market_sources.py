@@ -99,6 +99,36 @@ def test_retail_defaults_replace_only_previous_application_default():
     assert RSSProvider.effective_urls([]) == []
 
 
+def test_office_directory_uses_reporter_fields_and_agency_link():
+    directory = RSSProvider.STATISTICS_DIRECTORIES[0]
+    html = '''<a href="https://outside.am">Armenia</a>
+        <table><tr><th>Code</th><th>Name</th><th>National Implementing Agency (NIA)</th></tr>
+        <tr><td>ARM</td><td><a href="https://unrelated.example/">Armenia</a></td>
+            <td><a href="http://office.example.org/arm">Office</a></td></tr>
+        <tr><td></td><td>Russian Federation *</td><td><a href="https://office.example.org/ru">Office</a></td></tr>
+        <tr><td>DEU</td><td>Germany</td><td><a href="https://de-office.kz">Office</a></td></tr>
+        <tr><td>KAZ</td><td>Belarus</td><td><a href="https://ambiguous.kz">Office</a></td></tr>
+        <tr><td>MDA</td><td>Moldova</td><td><a href="https://name:password@office.md/">Office</a></td></tr>
+        <tr><td>KGZ</td><td>Kyrgyz Republic</td><td><a href="https://localhost/">Office</a></td></tr>
+        </table><table><tr><td>KGZ</td><td>Kyrgyz Republic</td>
+        <td><a href="https://other.example/">Unrelated table</a></td></tr></table>'''
+    assert RSSProvider.statistical_offices(directory, html) == {
+        'Армения': 'https://office.example.org/arm', 'Россия': 'https://office.example.org/ru'}
+
+
+def test_cis_office_directory_groups_agency_heading_and_matching_website():
+    directory = RSSProvider.STATISTICS_DIRECTORIES[1]
+    html = '''<table><tr><td><p><strong>National Statistical Committee</strong>
+        <b>of the Kyrgyz Republic</b><br>9 Armenia Street</p>
+        <p><a href="http://portal.example.org/en/">http://www.portal.example.org</a></p></td>
+        <td><a href="https://contact.kg">https://contact.kg</a></td></tr>
+        <tr><td><p><b>Statistical Office of Uzbekistan</b></p>
+        <p><a href="http://unrelated.uz/">https://office.example.org</a></p></td></tr>
+        <tr><td><p><b>Armenia and Georgia</b></p>
+        <p><a href="https://shared.am/">https://shared.am/</a></p></td></tr></table>'''
+    assert RSSProvider.statistical_offices(directory, html) == {'Кыргызстан': 'https://portal.example.org/en/'}
+
+
 def test_default_market_inputs_cover_all_regions_and_scope_domestic_feeds():
     from sales_manager.research.geography import COUNTRIES, DEFAULT_COUNTRIES
 
