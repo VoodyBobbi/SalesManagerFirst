@@ -765,15 +765,16 @@ def test_each_source_test_calls_selected_provider_outside_ui(window, qtbot, monk
     window.mail_password.setText('abcdefghijklmnop')
     try:
         window.source_checks['gdelt'].click()
-        assert not window.source_checks['gdelt'].isEnabled()
+        assert window.source_checks['gdelt'].isEnabled() and window.source_checks['gdelt'].text() == 'Отменить'
         assert window.source_checks['rss'].isEnabled()
         window.source_checks['rss'].click()
         window.ai_test.click()
         window.mail_test.click()
-        qtbot.waitUntil(lambda: len(calls) == 2)
-        assert window.source_status['rss'].text() == window.source_status['gdelt'].text() == 'Проверяется…'
+        qtbot.waitUntil(lambda: len(calls) == 2 and window.source_status['rss'].text()
+                        == window.source_status['gdelt'].text() == 'Проверяется…')
         assert window.source_checks['overpass'].isEnabled() and window.tabs.isEnabled()
-        assert not window.ai_test.isEnabled() and not window.mail_test.isEnabled()
+        qtbot.waitUntil(lambda: window.ai_status.text() == window.mail_status.text() == 'В очереди')
+        assert all(button.isEnabled() and button.text() == 'Отменить' for button in (window.ai_test, window.mail_test))
         assert window.busy_overlay.isHidden()
         window.tabs.setCurrentIndex(1)
         assert window.tabs.currentIndex() == 1
@@ -796,12 +797,12 @@ def test_rate_limited_source_shows_reason_and_next_check_time(window):
     state = {'status': 'Временное ограничение', 'retry_until': retry_until}
     text = window._source_action('gdelt', state, '')
     assert 'Временное ограничение запросов' in text
-    assert 'следующая проверка' in text
+    assert 'повтор после' in text
     assert datetime.fromtimestamp(retry_until).strftime('%d.%m в %H:%M') in text
-    assert 'следующая проверка' not in window._source_action('gdelt', {'status': 'Не проверен'}, '')
+    assert 'повтор после' not in window._source_action('gdelt', {'status': 'Не проверен'}, '')
 
 
-def test_refused_probe_during_pause_keeps_reason_and_next_check_time(window):
+def test_refused_probe_during_pause_keeps_reason_and_next_check_time(window, monkeypatch):
     import time
     from datetime import datetime
     retry_until = time.time() + 4800
@@ -814,11 +815,11 @@ def test_refused_probe_during_pause_keeps_reason_and_next_check_time(window):
             return 'Режим поиска: базовый — без API-ключей'
 
     window.research = PausedService()
-    window._source_probe_errors.add('gdelt')
-    window.update_search_usage()
+    monkeypatch.setattr(window, 'submit', lambda *_args, **_kwargs: None)
+    window.source_checks['gdelt'].click()
     text = window.source_status['gdelt'].text()
     assert 'Временное ограничение запросов' in text
-    assert 'следующая проверка' in text
+    assert 'повтор после' in text
     assert datetime.fromtimestamp(retry_until).strftime('%d.%m в %H:%M') in text
 
 
@@ -851,7 +852,7 @@ def test_cancelled_source_check_discards_late_status(window, monkeypatch, qtbot)
     release.set()
     qtbot.waitUntil(lambda: not window.workers)
     assert window.source_checks['tavily'].isEnabled()
-    assert window.source_status['tavily'].text().startswith('Не работает')
+    assert window.source_status['tavily'].text() == 'Не проверен'
     assert not window.store.get_setting('search.tavily_status')
 
 
@@ -1274,7 +1275,7 @@ def test_async_mail_error_is_visible_and_connect_button_becomes_reusable(window,
     monkeypatch.setattr(window.mail, 'verify_connection', failed_connection, raising=False)
     window.test_mail()
     assert window.mail_busy
-    assert not window.mail_test.isEnabled()
+    assert window.mail_test.isEnabled() and window.mail_test.text() == 'Отменить'
     window.tabs.setCurrentIndex(1)
     assert window.tabs.currentIndex() == 1
     gate.set()

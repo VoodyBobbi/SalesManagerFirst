@@ -33,7 +33,25 @@ _ROBOTS_BACKOFF = 45
 _ROBOTS_TTL = 86400
 _ROBOTS_ORIGINS = 256
 _MAX_CRAWL_DELAY = 60
+# Only verified binary downloads from an official publisher get the same
+# transfer budget as the public registers. HTML, CSV and robots keep theirs.
+STATISTICS_BINARY_BYTES = 5_000_000
+_STATISTICS_SIGNATURES = {
+    b'%PDF-': ('application/pdf',),
+    b'PK\x03\x04': ('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                     'application/vnd.ms-excel'),
+    b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1': ('application/vnd.ms-excel',),
+}
 _XML_ENCODING = re.compile(br"""^<\?xml\s+[^?]*?\bencoding\s*=\s*(['"])([A-Za-z][\w.-]*)\1""")
+
+
+def statistics_body_limit(prefix, content_type, limit, binary_limit):
+    """Grant the larger budget only when the file signature and MIME agree."""
+    mime = content_type.partition(';')[0].strip().lower()
+    if any(prefix.startswith(signature) and (mime in types or mime == 'application/octet-stream')
+           for signature, types in _STATISTICS_SIGNATURES.items()):
+        return binary_limit
+    return limit
 
 class FetchError(RuntimeError):
     cache_ttl = 900
@@ -59,7 +77,7 @@ def _retry_after(value, default):
     except (TypeError, ValueError):
         try:
             delay = parsedate_to_datetime(value).timestamp() - time.time()
-        except (TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError, OSError):
             return default
     return max(1, delay) if math.isfinite(delay) else default
 
@@ -144,7 +162,8 @@ def validate_url(url):
         port = parsed.port
     except (ValueError, UnicodeError) as exc:
         raise FetchError('Некорректный адрес сайта.') from exc
-    if parsed.scheme.lower() not in ('http', 'https') or not host or parsed.username or parsed.password:
+    if (parsed.scheme.lower() not in ('http', 'https') or not host or parsed.username is not None
+            or '%' in host or re.search(r'[\x00-\x20\x7f\\/@?#]', host)):
         raise FetchError('Разрешены только публичные HTTP/HTTPS-сайты без логина в URL.')
     if host == 'localhost' or host.endswith(('.localhost', '.local', '.internal', '.home', '.lan')):
         raise FetchError('Локальные и внутренние адреса запрещены.')
@@ -156,6 +175,23 @@ def validate_url(url):
     path = quote(parsed.path or '/', safe="/%:@!$&'()*+,;=-._~")
     query = quote(parsed.query, safe="%/?@:!$&'()*+,;=-._~")
     return urlunsplit((parsed.scheme.lower(), netloc, path, query, ''))
+
+
+def _redirect_target(current, location, *, document):
+    # http.client decodes the wire header as Latin-1. Some publishers send
+    # UTF-8 filenames and literal spaces. Never repair the authority or controls.
+    if re.search(r'[\x00-\x1f\x7f\\]', location):
+        raise FetchError('Некорректный адрес перенаправления.')
+    if document:
+        try:
+            location = location.encode('latin-1').decode('utf-8')
+        except UnicodeError:
+            pass
+        location = location.replace(' ', '%20')
+    try:
+        return validate_url(urljoin(current, location))
+    except ValueError as exc:
+        raise FetchError('Некорректный адрес перенаправления.') from exc
 
 def public_addresses(host, port):
     try:
@@ -362,22 +398,37 @@ class _CharsetParser(HTMLParser):
             self.charset = value
 
 
+class OriginPolicy:
+    """Share robots, crawl intervals and server pauses, never cancellation tokens."""
+
+    def __init__(self):
+        self.robots = {}
+        self.checked = {}
+        self.retry_at = {}
+        self.last_request = {}
+        self.locks = OrderedDict()
+        self.users = {}
+        self.guard = threading.Lock()
+        self.next_cleanup = 0
+
+
 class SafeFetcher:
-    def __init__(self, timeout=15, max_bytes=2_000_000, max_redirects=4, cancel_check=None):
+    def __init__(self, timeout=15, max_bytes=None, max_redirects=4, cancel_check=None, *, policy=None):
         self.timeout = timeout
         self.on_request = None
         self.market_policy = False
-        self.max_bytes = max_bytes
+        self.max_bytes = 2_000_000 if max_bytes is None else max_bytes
+        self._binary_limit = STATISTICS_BINARY_BYTES if max_bytes is None else min(max_bytes, STATISTICS_BINARY_BYTES)
         self.max_redirects = max_redirects
         self.cancel_check = cancel_check
-        self._robots = {}
-        self._robots_checked_at = {}
-        self._robots_retry_at = {}
-        self._last_request = {}
-        self._robots_locks = OrderedDict()
-        self._robots_users = {}
-        self._robots_registry_lock = threading.Lock()
-        self._next_robots_cleanup = 0
+        self._policy = policy or OriginPolicy()
+        self._robots = self._policy.robots
+        self._robots_checked_at = self._policy.checked
+        self._robots_retry_at = self._policy.retry_at
+        self._last_request = self._policy.last_request
+        self._robots_locks = self._policy.locks
+        self._robots_users = self._policy.users
+        self._robots_registry_lock = self._policy.guard
         self._task = threading.local()
 
     def set_task_deadline(self, deadline):
@@ -411,7 +462,7 @@ class SafeFetcher:
             delay -= step
         self._check_cancel()
 
-    def _request(self, url, limit, timeout=None, truncate=False):
+    def _request(self, url, limit, timeout=None, truncate=False, *, binary_limit=None):
         """One request, with validated and pinned IP; no automatic redirects."""
         self._check_cancel()
         parsed = urlsplit(validate_url(url))
@@ -424,21 +475,22 @@ class SafeFetcher:
             addresses = _bounded_dns(parsed.hostname, port, deadline, self._check_cancel)
             result = _bounded_call(
                 _HTTP_SLOTS, 'market-http',
-                lambda: self._read_response(parsed, port, addresses, request, limit, truncate),
+                lambda: self._read_response(parsed, port, addresses, request, limit, truncate,
+                                            binary_limit=binary_limit),
                 deadline, self._check_cancel,
                 TransientFetchError('Загрузка сайтов временно занята; повторите позже.'),
                 TransientFetchError('Превышено время загрузки.'),
             )
         except RuntimeError as exc:
-            log_transport('public_web', 'GET', started, error=exc, request_id=request_id)
+            log_transport('public_web', 'GET', started, error=exc, request_id=request_id, host=parsed.hostname)
             raise
         finally:
             request.stop()
         log_transport('public_web', 'GET', started, status=result[0], bytes_count=len(result[2]),
-                      request_id=request_id)
+                      request_id=request_id, host=parsed.hostname)
         return result
 
-    def _read_response(self, parsed, port, addresses, request, limit, truncate):
+    def _read_response(self, parsed, port, addresses, request, limit, truncate, *, binary_limit=None):
         error = None
         candidates = addresses[:3]
         for index, address in enumerate(candidates):
@@ -471,22 +523,36 @@ class SafeFetcher:
                     if response.status in (301, 302, 303, 307, 308):
                         return response.status, headers, b''
                     length = headers.get('content-length', '')
-                    if not truncate and length.isdigit() and int(length) > limit:
+                    if length and (not re.fullmatch('[0-9]{1,18}', length)):
+                        raise FetchError('Некорректная длина ответа сайта.')
+                    declared_size = int(length) if length else None
+                    ceiling = binary_limit if binary_limit and response.status == 200 else limit
+                    if not truncate and declared_size is not None and declared_size > ceiling:
                         raise FetchError('Страница превышает допустимый размер.')
                     if connected is not None and connected.fileno() >= 0:
                         connected.settimeout(request.remaining())
                     chunks, total = [], 0
+                    body_limit = limit
+                    if ceiling > limit:
+                        prefix = response.read(8)
+                        chunks.append(prefix)
+                        total = len(prefix)
+                        body_limit = statistics_body_limit(prefix, headers.get('content-type', ''), limit, ceiling)
+                        if declared_size is not None and declared_size > body_limit:
+                            raise FetchError('Страница превышает допустимый размер.')
                     while True:
                         request.remaining()
-                        chunk = response.read(min(65536, limit + 1 - total))
+                        chunk = response.read(min(65536, body_limit + 1 - total))
                         if not chunk:
                             break
                         chunks.append(chunk)
                         total += len(chunk)
                         if total > limit and truncate:
                             return response.status, headers, b''.join(chunks)[:limit]
-                        if total > limit:
+                        if total > body_limit:
                             raise FetchError('Превышен лимит размера загрузки.')
+                    if declared_size is not None and total != declared_size and response.status == 200:
+                        raise TransientFetchError('Загрузка документа прервана.')
                     return response.status, headers, b''.join(chunks)
             except (OSError, http.client.HTTPException, TransientFetchError) as exc:
                 error = exc
@@ -500,7 +566,9 @@ class SafeFetcher:
              redirect_allowed=None):
         current = validate_url(url)
         task_deadline = getattr(self._task, 'deadline', None)
-        deadline = time.monotonic() + self.timeout
+        catalog = redirect_allowed is not None
+        binary_link = catalog and re.search(r'(?:\.(?:xlsx?|pdf)$|/(?:download|file)/)', urlsplit(current).path, re.I)
+        deadline = time.monotonic() + (min(45, 3 * self.timeout) if binary_link else self.timeout)
         if task_deadline is not None:
             deadline = min(deadline, task_deadline)
         max_redirects = max(5, self.max_redirects) if truncate else self.max_redirects
@@ -520,21 +588,16 @@ class SafeFetcher:
                 raise TransientFetchError('Превышено время загрузки.')
             if truncate:
                 status, headers, content = self._request(current, limit, timeout=remaining, truncate=True)
+            elif catalog:
+                status, headers, content = self._request(current, limit, timeout=remaining,
+                                                         binary_limit=self._binary_limit)
             else:
                 status, headers, content = self._request(current, limit, timeout=remaining)
             if status in (301, 302, 303, 307, 308):
                 location = headers.get('location')
                 if not location or hop == max_redirects:
                     raise FetchError('Слишком много перенаправлений сайта.')
-                if statistical_document:
-                    # Official download endpoints may send UTF-8 filenames with
-                    # literal spaces in Location. Encode before URL validation.
-                    try:
-                        location = location.encode('latin-1').decode('utf-8')
-                    except UnicodeError:
-                        pass
-                    location = location.replace(' ', '%20')
-                target = validate_url(urljoin(current, location))
+                target = _redirect_target(current, location, document=statistical_document or catalog)
                 if redirect_allowed and not redirect_allowed(target):
                     raise FetchError('Перенаправление за пределы сайта издателя статистики.')
                 if statistical_document and (urlsplit(target).scheme, urlsplit(target).hostname) != (
@@ -546,7 +609,8 @@ class SafeFetcher:
             header = Message()
             header['Content-Type'] = ctype
             charset = header.get_content_charset() or ''
-            retry = _retry_after(headers.get('retry-after'), 60) if status == 429 else 0
+            retry = (_retry_after(headers.get('retry-after'), 60)
+                     if status == 429 or (status >= 500 and headers.get('retry-after')) else 0)
             return FetchResult(current, status, content, ctype, charset, retry)
         raise FetchError('Не удалось загрузить страницу.')
 
@@ -579,10 +643,10 @@ class SafeFetcher:
                     del self._robots_users[origin]
 
     def _prune_robots_locked(self, timestamp):
-        if (timestamp < self._next_robots_cleanup
+        if (timestamp < self._policy.next_cleanup
                 and len(self._robots_locks) <= _ROBOTS_ORIGINS):
             return
-        self._next_robots_cleanup = timestamp + _MAX_CRAWL_DELAY
+        self._policy.next_cleanup = timestamp + _MAX_CRAWL_DELAY
         for origin in list(self._robots_locks):
             if origin in self._robots_users:
                 continue
@@ -602,7 +666,9 @@ class SafeFetcher:
     def _check_robots_locked(self, url, origin):
         timestamp = time.monotonic()
         if timestamp < self._robots_retry_at.get(origin, 0):
-            raise TransientFetchError('robots.txt временно недоступен.', self._robots_retry_at[origin] - timestamp)
+            message = ('Сайт временно недоступен. Повторный запрос отложен.'
+                       if origin in self._robots else 'robots.txt временно недоступен.')
+            raise TransientFetchError(message, self._robots_retry_at[origin] - timestamp)
         self._robots_retry_at.pop(origin, None)
         if origin not in self._robots or timestamp - self._robots_checked_at.get(origin, 0) >= _ROBOTS_TTL:
             result = self._raw(origin + '/robots.txt', 500 * 1024, truncate=True)
@@ -664,7 +730,7 @@ class SafeFetcher:
 
         if not statistics_publisher_url(url, portal_url):
             raise FetchError('Адрес статистического документа вне сайта издателя.')
-        result = self._raw(url, self.max_bytes, respect_robots=True,
+        result = self._raw(url, min(self.max_bytes, self._binary_limit), respect_robots=True,
                            redirect_allowed=lambda target: statistics_publisher_url(target, portal_url))
         if result.status != 200:
             self._status_error(result, 'Источник статистики', 'документ не получен')
@@ -692,11 +758,12 @@ class SafeFetcher:
 
     def _status_error(self, result, label, ending):
         message = f'{label} ответил HTTP {result.status}; {ending}.'
-        if result.status == 429:
+        if result.status == 429 or (result.status >= 500 and result.retry_after):
             parsed = urlsplit(result.url)
             origin = f'{parsed.scheme}://{parsed.netloc.removesuffix(":443" if parsed.scheme == "https" else ":80")}'
-            if self.market_policy:
-                self._robots_retry_at[origin] = time.monotonic() + (result.retry_after or 60)
+            with self._robots_registry_lock:
+                self._robots_retry_at[origin] = max(self._robots_retry_at.get(origin, 0),
+                                                    time.monotonic() + (result.retry_after or 60))
             raise TransientFetchError(message, result.retry_after or 60)
         if result.status in (408, 425) or result.status >= 500:
             raise TransientFetchError(message)

@@ -129,6 +129,31 @@ def smoke(directory):
             overlay.stop()
             tabs.setEnabled(True)
             result['busy_overlay'] = result['busy_overlay'] and not overlay.isVisible() and not overlay.spinner.timer.isActive()
+            # Exercise the actual timer, tabs and cancellation control in the packaged process.
+            import time
+            from sales_manager.storage import now
+            signature = json.dumps(window.countries, ensure_ascii=False)
+            run = store.execute("""INSERT INTO job_runs(kind,status,reason,countries,created_at,updated_at)
+                VALUES('market','complete','source_cooldown_exhausted',?,?,?)""", (signature, now(), now()))
+            due = time.time() + 3600
+            store.execute("""INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,?,?,'deferred')""",
+                          (run, 'diagnostic-wait', json.dumps(dict(phase='search', provider='gdelt', ready_at=due))))
+            result['no_automatic_restart'] = window._recovery_run() is None
+            window._market_started_scope = tuple(window.countries)
+            window._session_research_runs[run] = ('market', tuple(window.countries), None)
+            window._market_run_id = run
+            window.restore_research_notices()
+            window.schedule_recovery()
+            result['deferred_market_accessible'] = (window.recovery_timer.isActive()
+                and window.market_cancel_followup.isVisible() and window.country_button.isEnabled()
+                and not overlay.isVisible() and not overlay.spinner.timer.isActive())
+            tabs.setCurrentIndex(1)
+            tabs.setCurrentIndex(2)
+            tabs.setCurrentIndex(0)
+            window.grab().save(str(destination / 'deferred-market.png'))
+            window.market_cancel_followup.click()
+            result['deferred_market_cancelled'] = (not window.recovery_timer.isActive()
+                and store.one('SELECT reason FROM job_runs WHERE id=?', (run,))['reason'] == 'user')
             result['previous_launch_persistence'] = store.get_setting('diagnostics.persistence') == 'ok'
             from sales_manager.storage.settings_save import apply_settings
             result['legacy_dpapi_migrated'] = (not (profile / 'credentials').exists()
@@ -154,7 +179,8 @@ def smoke(directory):
                                 and result['legacy_dpapi_migrated']
                                 and result['credential_storage'] and result.get('credential_cleanup', True)
                                 and result['application_icon'] and result['ui_icons']
-                                and result['market_ui'] and result['busy_overlay']
+                                and result['market_ui'] and result['busy_overlay'] and result['no_automatic_restart']
+                                and result['deferred_market_accessible'] and result['deferred_market_cancelled']
                                 and result['schema_version'] == result['required_schema_version'])
         except Exception as exc:
             result.update(ok=False, error=type(exc).__name__ + ': ' + str(exc))
@@ -360,8 +386,6 @@ def market_smoke(arguments):
                       countries_with_ranked_evidence=[country for country in options.countries if country in represented],
                       rows=[{field: row[field] for field in ('id', 'name', 'demand_percent', 'confidence', 'source_ids')}
                             for row in rows])
-        result['paused_overlay'] = (window.busy_overlay.isVisible() and window.busy_overlay.cancel_button.isEnabled()
-                                    and 'приостановлен' in window.busy_overlay.message.text().casefold())
         if cancelled is not None:
             result['cancel_to_finish_ms'] = round(1000 * (time.monotonic() - cancelled), 2)
         if options.cancel_after is None:
@@ -394,7 +418,7 @@ def market_smoke(arguments):
             background and result['resumed_saved_run'] and coverage['live_sources'])
         ok = bool(result['regions_selected'] and result['started_by_button'] and status_ok
                   and result['market_empty_at_launch'] and result['empty_after_region_change']
-                  and (result['paused_overlay'] if background else result['overlay_closed']) and diagnostic
+                  and result['overlay_closed'] and not window.busy_overlay.spinner.timer.isActive() and diagnostic
                   and all(result['log_events'][event] for event in ('app.start', 'market.start', 'market.finish'))
                   and (cancelled is not None or worked and rows and all(row['source_ids'] for row in rows))
                   and all(0 <= value <= 100 for value in values)

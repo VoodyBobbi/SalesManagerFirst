@@ -82,13 +82,13 @@ def test_old_gigachat_response_cannot_restore_balance_after_change(window, qtbot
         qtbot.waitUntil(lambda: not window._credential_saving)
     assert window.store.get_setting('ai.balance') is None
     assert window.store.get_setting('ai.checked_at') == ''
-    assert window.ai_status.text().startswith('Не работает')
+    assert window._ai_probe.is_set() and window.ai_status.text() == 'Остановка…'
     release.set()
     qtbot.waitUntil(lambda: not window.workers, timeout=5000)
     assert window.store.get_setting('ai.balance') is None
     assert window.store.get_setting('ai.checked_at') == ''
     assert window.store.get_setting('ai.models') == []
-    assert 'ошибка прежнего подключения' not in window.ai_status.text()
+    assert window.ai_status.text() == 'Не проверен'
 
 
 def test_queued_check_with_old_generation_does_not_issue_requests(window, monkeypatch, qtbot):

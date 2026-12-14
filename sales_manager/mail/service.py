@@ -20,7 +20,7 @@ from email.message import EmailMessage
 from email.utils import format_datetime, formataddr, getaddresses, make_msgid, parseaddr, parsedate_to_datetime
 
 import truststore
-from sales_manager.core.diagnostics import log_exception
+from sales_manager.core.diagnostics import log_exception, log_transport
 
 from sales_manager.storage import now
 from sales_manager.core.contacts import (ascii_domain, company_emails, email_purpose, is_contact_email,
@@ -291,6 +291,7 @@ class MailService:
         self._network_lock = threading.Lock()
         self._active_connections = set()
         self._cancel = None
+        self._verification_deadline = None
 
     @contextmanager
     def _cancellable(self, cancel):
@@ -306,6 +307,8 @@ class MailService:
     def _check_cancelled(self):
         if self._cancel is not None and self._cancel.is_set():
             raise MailCancelled('Работа с почтой отменена.')
+        if self._verification_deadline is not None and time.monotonic() >= self._verification_deadline:
+            raise MailCancelled('Истекло время проверки Gmail.')
 
     def _activate(self, connection):
         if self._cancel is not None:
@@ -410,7 +413,11 @@ class MailService:
                     if sock is not None:
                         sock.close()
 
-        threading.Thread(target=connect, daemon=True).start()
+        try:
+            threading.Thread(target=connect, daemon=True, name='gmail-connect').start()
+        except RuntimeError:
+            _CONNECTION_SLOTS.release()
+            raise
         try:
             while not ready.wait(0.1):
                 self._check_cancelled()
@@ -563,20 +570,36 @@ class MailService:
                 if isinstance(stored, list) else [])
 
     def verify_connection(self, values, password, cancel=None):
-        with self._lock, self._cancellable(cancel):
-            candidate = dict(zip(self.account_fields, values, strict=True))
-            account, password = self._validate_account(candidate, password)
-            previous = self.store.one('SELECT * FROM mail_accounts WHERE id=1')
-            if previous and all(previous[field] == account[field] for field in self.account_fields):
-                account['sent_folder'] = previous['sent_folder']
-                saved_password = ''.join(self.secrets.get('mail_password').split())
-                account['connected'] = previous['connected'] and saved_password == password
-            sent = self._probe_connection(account, password)
-            self._check_cancelled()
-            return sent
+        deadline = getattr(cancel, 'deadline', time.monotonic() + 30)
+        while not self._lock.acquire(timeout=.1):
+            if cancel and cancel.is_set():
+                raise MailCancelled('Проверка Gmail отменена.')
+            if time.monotonic() >= deadline:
+                raise MailCancelled('Истекло время проверки Gmail.')
+        try:
+            self._verification_deadline = deadline
+            with self._cancellable(cancel or threading.Event()):
+                return self._verify_mail_account(values, password)
+        finally:
+            self._verification_deadline = None
+            self._lock.release()
+
+    def _verify_mail_account(self, values, password):
+        candidate = dict(zip(self.account_fields, values, strict=True))
+        account, password = self._validate_account(candidate, password)
+        previous = self.store.one('SELECT * FROM mail_accounts WHERE id=1')
+        if previous and all(previous[field] == account[field] for field in self.account_fields):
+            account['sent_folder'] = previous['sent_folder']
+            saved_password = ''.join(self.secrets.get('mail_password').split())
+            account['connected'] = previous['connected'] and saved_password == password
+        sent = self._probe_connection(account, password)
+        self._check_cancelled()
+        return sent
 
     def _probe_connection(self, account, password):
         imap = smtp = None
+        started = time.monotonic()
+        server = GMAIL_IMAP_HOST
         try:
             imap = self._imap(account, password)
             status, _ = imap.select(_mailbox_argument('INBOX', imap), readonly=True)
@@ -586,6 +609,9 @@ class MailService:
                 raise RuntimeError('IMAP Gmail ограничил доступ к входящим письмам.')
             sent = self._sent_folder(imap) or account.get('sent_folder', '')
             self._check_cancelled()
+            log_transport('gmail', 'IMAP', started, host=server, status='ok')
+            started = time.monotonic()
+            server = GMAIL_SMTP_HOST
             smtp = self._smtp(account, password)
             code, reply = smtp.mail(account['email'])
             self._check_cancelled()
@@ -594,10 +620,16 @@ class MailService:
             if code != 250:
                 raise RuntimeError(_smtp_limit_message(reply)
                                    or 'SMTP Gmail ограничил отправку с этого адреса.')
+            log_transport('gmail', 'SMTP', started, host=server, status='ok', smtp_status=code)
             return sent
+        except RuntimeError as exc:
+            log_transport('gmail', 'IMAP' if server == GMAIL_IMAP_HOST else 'SMTP', started,
+                          host=server, error=exc)
+            raise
         except (imaplib.IMAP4.error, smtplib.SMTPException, OSError) as exc:
+            log_transport('gmail', 'IMAP' if server == GMAIL_IMAP_HOST else 'SMTP', started,
+                          host=server, error=exc)
             self._check_cancelled()
-            server = account['smtp_host'] if imap else account['imap_host']
             if isinstance(exc, ssl.SSLError):
                 reason = 'ошибка защищённого соединения или сертификата'
             elif isinstance(exc, socket.gaierror):

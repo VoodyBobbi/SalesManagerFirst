@@ -327,17 +327,25 @@ def test_missing_saved_recipient_requires_explicit_replacement(window, qtbot):
 
 
 def test_keyed_controls_explain_unavailability_without_activation_checkbox(window, monkeypatch, qtbot):
+    from sales_manager.research.service import ResearchService
+    window.research = ResearchService(window.store, window.secrets)
     assert not hasattr(window, 'free_confirmed')
     calls = []
-    monkeypatch.setattr(app.ResearchService, 'test_provider', lambda self, name, **_: calls.append(name)
-                        or 'Бесплатный режим не подтверждён.', raising=False)
+    def blocked(self, name, **_):
+        calls.append(name)
+        return {'failed': True, 'settings': {f'search.{name}_status': {
+            'status': 'Отключён: оплата не проверена', 'message': 'Бесплатный режим не подтверждён.',
+            'checked_at': now()}}}
+    monkeypatch.setattr(app.ResearchService, 'test_provider', blocked, raising=False)
     for name in ('serper', 'exa', 'jina'):
         assert window.source_checks[name].isEnabled()
         assert not window.source_keys[name].isReadOnly()
         window.source_keys[name].setText('synthetic-key')
         window.test_search(name)
         qtbot.waitUntil(lambda: not window.workers)
-        assert window.source_status[name].text().startswith('Не работает')
+        label = window.source_status[name]
+        assert 'Бесплатный' in label.text() or 'не подтверждён' in label.toolTip()
+        assert label.text() != 'Работает'
     assert calls == ['serper', 'exa', 'jina']
 
 

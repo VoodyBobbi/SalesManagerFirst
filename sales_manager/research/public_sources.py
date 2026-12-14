@@ -10,7 +10,7 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
-from .geography import canonical_countries
+from .geography import COUNTRY_LANGUAGES, canonical_countries
 from .safe_http import FetchError, validate_url
 
 # Published portals, not a promise that an individual request succeeds.
@@ -80,30 +80,85 @@ def research_page_address(url):
     if not _origin(url):
         return False
     parts = urlsplit(url)
-    return not _DENIED.search(parts.path + '?' + parts.query)
+    return not _DENIED.search(unquote(parts.path + '?' + parts.query))
+
+
+def statistics_portal_identity(url):
+    """Collapse locale aliases without merging different offices on a shared host."""
+    parts = urlsplit(validate_url(url))
+    path = parts.path.strip('/')
+    language, _, rest = path.partition('/')
+    locales = {*COUNTRY_LANGUAGES.values(), 'en'}
+    if language.lower().split('-')[0] in locales and re.fullmatch(r'[a-z]{2}(?:-[a-z]{2})?', language, re.I):
+        path = rest
+    if re.fullmatch(r'index(?:[_.-][a-z]{2})?\.(?:html?|php|aspx?)', path, re.I):
+        path = ''
+    query = '&'.join(pair for pair in parts.query.split('&') if pair and not re.fullmatch(
+        r'(?:lang|language|locale)=[a-z]{2,3}(?:[-_][a-z]{2})?', pair, re.I))
+    return (parts.hostname.removeprefix('www.'), path, query)
 
 
 _STAT_TOPIC = re.compile(
-    r'рознич|оптов|продаж|торговл|потреблен|товарооборот|закупк|'
-    r'retail|wholesale|sales|trade|consumption|purchases|turnover', re.I)
+    r'рознич|оптов|продаж|торговл|потреблен|товарооборот|закупк|реализаци[ия]\s+товар|'
+    r'retail|wholesale|sales|trade|consumption|purchases|turnover|'
+    r'ганд[ао]л|розніч|сауда|соода|առևտր|վաճառք|ticarət|satış|'
+    r'comer[țţt]|vânzări|савдо|фурӯш|söwda|satuw|savdo|sotuv', re.I)
 _STAT_CATALOG = re.compile(
     r'публикац|издани|статистик|сборник|открытые данные|таблиц|каталог|бюллетен|'
     r'publications?|datasets?|statistic|catalog|yearbook|bulletin|tables?|open[- ]?data|'
     r'news|новости|download|скачать', re.I)
-_STAT_FILE = re.compile(r'\.(?:xlsx?|csv|pdf)$', re.I)
+_STAT_FILE = re.compile(r'\.(?:xlsx?|csv|tsv|pdf)$', re.I)
 _STAT_FEED = re.compile(r'(?:^|/)(?:rss|atom|feeds?)(?:\.xml|\.rss)?(?:/|$)|\.rss$', re.I)
-_STAT_GOODS = re.compile(r'\b(?:товар(?:ы|ов|ам|ами|а|н\w*)?|продукци\w*|products?|goods|commodit(?:y|ies)|merchandise)\b', re.I)
+_STAT_GOODS = re.compile(
+    r'\b(?:товар(?:ы|ов|ам|ами|а|н\w*)?|продукци\w*|products?|goods|commodit(?:y|ies)|merchandise|'
+    r'тавар\w*|тауар\w*|ապրանք\w*|məhsul\w*|mallar\w*|mărfuri\w*|produse\w*|молҳо\w*|'
+    r'haryt\w*|mahsulot\w*|tovar\w*)\b', re.I)
+_STAT_SERIES = re.compile(r'dynamic[-_ ]?tables?|time[-_ ]?series|динамическ\w+\s+ряд|'
+                          r'годовы\w*\s+таблиц|annual[-_ ]?tables?|наборы данных|datasets?', re.I)
+_STAT_RETAIL = re.compile(r'рознич|розніч|retail|pərakəndə|бөлшек|чекене|մանրածախ|'
+                          r'cu amănuntul|чакана|bölek', re.I)
+_STAT_BREAKDOWN = re.compile(
+    r'по (?:видам|(?:отдельным )?товарным группам|группам товаров)|'
+    r'by (?:type[s]? of )?(?:product|commodit|goods|item)|'
+    r'по (?:асортименту|отдельным товарам)|(?:məhsul|mal) növləri|'
+    r'тауар (?:түрлері|топтары)|товарлардын түрлөрү|pe (?:grupe|tipuri) de (?:produse|mărfuri)', re.I)
+_STAT_FORMAT = re.compile(r'(?:xlsx?|csv|tsv|pdf|excel|download|скачать)', re.I)
 _STAT_BACKGROUND = re.compile(r'методик|методич|методолог|methodolog|guidelines?|classif(?:ication|ier)|классификатор|(?:^|/)about(?:/|$)', re.I)
-_STAT_INDIRECT = re.compile(r'индекс|indices|index(?:es)?|внешн\w*\s+торговл|external trade|foreign trade', re.I)
+_STAT_INDIRECT = re.compile(
+    r'индекс|indeks|indices|\bindex(?:es)?\b(?!\.)|внешн\w*.{0,30}торговл|'
+    r'(?:(?:external|foreign)[- ](?:trade|market)|xarici ticarət|сыртқы.{0,12}сауда|тышкы соода)|'
+    r'удельн\w* вес|xüsusi çəkisi|\bshares?\b|в разрезе регионов|по территори\w*|districts?|'
+    r'запас[ыа]|inventor(?:y|ies)|stocks?\b|per capita|на душу|bir nəfərinə|rayonlar', re.I)
+
+
+def _distribution_label(node, label):
+    """Some catalogs put an XLS button and the series name in different cells."""
+    for parent in node.parents:
+        if parent.name in ('body', 'table', 'ul', 'ol'):
+            break
+        if (parent.name in ('li', 'tr') or parent.get('role') == 'row'
+                or any(re.search(r'(?:^|[-_]|table)row$', css, re.I) for css in parent.get('class', ()))):
+            cells = list(parent.stripped_strings)
+            # Keep the descriptive cell, excluding dates, file sizes and format controls.
+            description = next((cell for cell in cells if len(re.findall(r'[^\W\d_]', cell)) >= 5
+                                and not _STAT_FORMAT.fullmatch(cell)), '')
+            return description or label
+    return label
 
 
 def statistics_publisher_url(url, portal_url):
     """Keep downloads within the HTTPS publisher named by the source directory."""
+    try:
+        url, portal_url = validate_url(url), validate_url(portal_url)
+    except FetchError:
+        return False
     origin, publisher = _origin(url), _origin(portal_url)
-    if not origin or not publisher or origin[0] != 'https' or publisher[0] != 'https':
+    if (not origin or not publisher or origin[0] != 'https' or publisher[0] != 'https'
+            or origin[2] != 443 or publisher[2] != 443):
         return False
     root = publisher[1].removeprefix('www.')
-    return (origin[1] == root or origin[1].endswith('.' + root)) and research_page_address(url)
+    return ('.' in root and (origin[1] == root or origin[1].endswith('.' + root))
+            and research_page_address(url) and research_page_address(portal_url))
 
 
 def _distribution_links(soup):
@@ -147,19 +202,18 @@ def statistics_links(html, page_url, portal_url, limit):
             if re.search(r'(rss|atom)\+xml', str(node.get('type', '')), re.I):
                 continue
             languages = str(node.get('hreflang', '')).lower().split('-')
-            label = ' '.join((node.get_text(' ', strip=True), str(node.get('title', '')))).strip()
+            label = ' '.join(dict.fromkeys((node.get_text(' ', strip=True), str(node.get('title', ''))))).strip()
             if not label and node.name == 'a' and (img := node.find('img', alt=True)):
                 label = str(img.get('alt', ''))
-            language = languages[0] in ('en', 'ru') or label.casefold() in (
+            language = languages[0] in ('en', 'ru') or label.casefold().split(' ')[0] in (
                 'english', 'русский', 'en', 'ru', 'eng', 'рус')
             if language and page_language in ('en', 'ru'):
                 continue
-            declared = node.has_attr('download') or bool(re.search(
+            format_label = _STAT_FORMAT.fullmatch(label)
+            declared = bool(format_label or node.has_attr('download') or re.search(
                 r'pdf|excel|spreadsheet|csv', str(node.get('type', '')), re.I))
-            if not label or declared or _STAT_FILE.search(str(node['href']).split('?', 1)[0]):
-                container = node.find_parent(('li', 'tr'))
-                if container:
-                    label = container.get_text(' ', strip=True)
+            if not label or format_label:
+                label = _distribution_label(node, label)
             yield node['href'], label[:240], declared, language
 
     for href, label, declared, language in advertised_links():
@@ -183,10 +237,22 @@ def statistics_links(html, page_url, portal_url, limit):
         # A product breakdown is evidence; a methodological guide or an
         # aggregate trade index can have the same words in its title.
         goods = bool(_STAT_GOODS.search(subject))
-        download = declared or document or bool(re.search(r'/download(?:/|$)', path, re.I))
+        download = declared or document or bool(re.search(r'/(?:download|file)(?:/|$)', path, re.I))
+        tabular = download and not path.lower().endswith('.pdf')
+        # A section heading inherited from the path is weaker than an actual
+        # retail breakdown in the title. Prefer data to a general yearbook.
+        direct = bool(_STAT_TOPIC.search(label))
+        retail = bool(_STAT_RETAIL.search(label))
+        series = bool(_STAT_SERIES.search(subject))
+        indirect = bool(_STAT_INDIRECT.search(subject))
         year = max(re.findall(r'(?<!\d)20\d\d(?!\d)', subject), default='')
-        score = (not _STAT_BACKGROUND.search(subject), topic and goods, language, topic,
-                 not _STAT_INDIRECT.search(subject), download and topic, download, catalog, year)
+        breakdown = bool(_STAT_BREAKDOWN.search(label))
+        announcement = bool(re.search(r'/(?:news|press|actualites)/|новост[ьи]', subject, re.I))
+        score = (not _STAT_BACKGROUND.search(subject),
+                 not indirect and (direct or topic) and goods and (retail or breakdown),
+                 not indirect and breakdown, language, not indirect and series,
+                 not indirect and direct and not announcement, not indirect and topic and not announcement,
+                 not indirect and direct, topic and goods, retail, tabular, download, catalog, year)
         if url not in candidates or score > candidates[url][0]:
             candidates[url] = score, label, language
     result = []

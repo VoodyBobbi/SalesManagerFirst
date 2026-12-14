@@ -11,6 +11,32 @@ from sales_manager.research.market import market_assessment_facts, market_eviden
 from sales_manager.storage import Store
 
 
+@pytest.mark.parametrize('content_type,prefix,allowed', [
+    ('application/pdf', b'%PDF-', True),
+    ('application/octet-stream', b'PK\x03\x04', True),
+    ('text/html', b'%PDF-', False),
+    ('application/pdf', b'<html>', False),
+])
+def test_market_archive_replays_only_verified_large_statistics(tmp_path, monkeypatch, content_type, prefix, allowed):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'packaging'))
+    from check_market_live import DocumentArchive, SnapshotError
+    directory = tmp_path / 'responses'
+    directory.mkdir()
+    body = prefix + b'x' * 2_000_000
+    (directory / 'table.txt').write_bytes(body)
+    entry = dict(bytes=len(body), snapshot='table.txt', content_type=content_type, status=200)
+    archive = DocumentArchive(tmp_path, tmp_path, [])
+    url = 'https://survey.example/table'
+    with pytest.raises(SnapshotError):
+        archive._replay(entry, url, 2_000_000, binary_limit=5_000_000)
+    options = dict(binary_limit=5_000_000, redirect_allowed=lambda target: target == url)
+    if allowed:
+        assert archive._replay(entry, url, 2_000_000, **options).content == body
+    else:
+        with pytest.raises(SnapshotError):
+            archive._replay(entry, url, 2_000_000, **options)
+
+
 def test_market_diagnostic_replays_documents_without_network(tmp_path, monkeypatch):
     import json
     from sales_manager.core import diagnostics

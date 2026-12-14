@@ -89,9 +89,9 @@ def test_bottom_status_bar_stays_hidden_and_legacy_progress_bar_is_removed(windo
     ('complete', 10, False, 'Поиск завершён.'),
     ('complete', 4, False, 'Поиск завершён.'),
     ('complete_partial', 4, False, 'Поиск завершён.'),
-    ('paused', 4, True, 'Поиск приостановлен.'),
+    ('paused', 4, True, 'Найдено товаров:'),
     ('complete', 4, True, 'Работа прервана.'),
-    ('failed', 4, True, 'Поиск приостановлен.'),
+    ('failed', 4, True, 'Найдено товаров:'),
 ])
 def test_restored_market_summary_is_short_and_uses_real_saved_source_count(window, monkeypatch, qtbot, status, count, pending, prefix):
     run_id = saved_market(window, monkeypatch, status, count, pending)
@@ -248,7 +248,7 @@ def test_keyed_provider_controls_match_billing_policy(window, name):
     window.update_search_usage()
     assert window.source_checks[name].isEnabled()
     assert not window.source_keys[name].isReadOnly()
-    assert window.source_status[name].text().startswith('Не работает')
+    assert window.source_status[name].text() == 'Не проверен'
     assert 'бесплатного' in window.source_checks[name].toolTip()
 
 

@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from weakref import WeakValueDictionary
 
 from .extraction import (discover_feed_links, domain_of, emails_in, is_directory, is_marketplace, legal_id_roles,
                          marketplace_seller_hint, mentioned_organizations, parse_market_page, parse_page,
@@ -25,16 +26,17 @@ from .normalization import (CATEGORIES, COUNTRIES, PRODUCTS, buyer_application_k
 from sales_manager.core.contacts import email_purpose, normalize_email
 from sales_manager.core.diagnostics import log_exception, log_market, log_transport
 from .providers import (ANONYMOUS_KEYED_PROVIDERS, ExaProvider, FirecrawlProvider, GDELTProvider, OverpassProvider,
-                        InvalidResponseError, ProviderError, QuotaError, SearchResult, TransientProviderError, WikidataProvider, json_http,
+                        InvalidResponseError, LocalCapacityError, ProviderError, QuotaError, SearchResult, TransientProviderError, WikidataProvider, json_http,
                         TavilyProvider, SerperProvider, JinaProvider, MediaWikiProvider, RSSProvider, UncertainDispatchError,
                         KEYED_PROVIDERS, NoSourcesError, MissingKeyError, InvalidKeyError, PublicPagesProvider,
-                        ComtradeProvider, OVERPASS_HOSTS, RateLimitError, buyer_query_relevant, overpass_elements,
+                        ComtradeProvider, OVERPASS_ENDPOINTS, OVERPASS_HOSTS, RateLimitError, buyer_query_relevant, overpass_elements,
                         cancel_provider_http)
-from .safe_http import FetchError, SafeFetcher, TransientFetchError, _bounded_call, validate_url
+from .safe_http import FetchError, OriginPolicy, SafeFetcher, TransientFetchError, _bounded_call, validate_url
 from .statistics import (STATISTICS_SOURCES, AnnualIndicator, ContractRegister, ExchangeRegister, PublishedSalesReport,
                          RetailIndexReport, STATISTICS_SNAPSHOT_PREFIXES, TradeWorkbookRegister, exchange_facts,
                          exchange_market_date, exchange_sessions, exchange_trades,
-                         DiscoveredTable, discovered_table_facts, statistics_candidates, statistics_facts,
+                         DISCOVERED_SNAPSHOT_DAYS, DiscoveredTable, discovered_table_facts, series_label,
+                         verified_discovered_facts, statistics_candidates, statistics_facts,
                          statistics_kind, statistics_profile,
                          statistics_snapshot_current, statistics_snapshot_period,
                          trade_workbook_facts)
@@ -93,6 +95,10 @@ MARKET_PASS_SECONDS = 300
 BUYER_SITE_SECONDS = 24
 SOURCE_PAUSE_RECOVERY_HOURS = 24
 MARKET_PASS_REQUESTS = 800
+# At most 32 catalog tasks per country (320 for all ten markets). Split
+# expansion among offices so additional domains don't multiply a whole crawl.
+STATISTICS_PORTAL_LIMIT = 4
+STATISTICS_BRANCHES = {1: (4, 2, 1, 1), 2: (2, 2, 1, 1), 3: (1, 2, 1, 1), 4: (1, 2, 1, 1)}
 MARKET_RESERVE_LIMIT = 12
 MARKET_CONFIRMATION_LIMIT = 12
 MARKET_RETRY_GRACE = 6
@@ -111,11 +117,57 @@ _QUANTIFIED_MARKET_HINT = re.compile(
     r'million|billion|units|tonnes|percent|prozent|stück|millions?|millones?|milhões?)\b)', re.I)
 _PROVIDER_HTTP_SLOTS = threading.BoundedSemaphore(MARKET_SOURCE_WORKERS)
 _BUYER_HTTP_SLOTS = threading.BoundedSemaphore(8)
+SOURCE_PROBE_WORKERS = 2
+_PROBE_HTTP_SLOTS = threading.BoundedSemaphore(SOURCE_PROBE_WORKERS)
+SOURCE_PROBE_SECONDS = 18
 _TAVILY_ACCESS_LOCK = threading.RLock()
 _TAVILY_DISPATCHES = Counter()
 _TAVILY_ACCESS_CHECKS = set()
 _GDELT_REQUEST_LOCK = threading.Lock()
 _GDELT_REQUEST_CLOCK = {}
+
+
+class _ProviderTraffic:
+    """Share limits within a Store session. Reopening must revalidate robots.txt."""
+    _guard = threading.Lock()
+    _profiles = WeakValueDictionary()
+
+    def __init__(self):
+        self.origins = OriginPolicy()
+        self.clock = {}
+        self.locks = {}
+
+    @classmethod
+    def for_store(cls, store):
+        key = id(store)
+        with cls._guard:
+            profile = cls._profiles.get(key)
+            if profile is None:
+                profile = cls._profiles[key] = cls()
+            return profile
+
+    @contextmanager
+    def reserve(self, host, check):
+        with self._guard:
+            lock = self.locks.setdefault(host, threading.Lock())
+        while not lock.acquire(timeout=.1):
+            check()
+        try:
+            check()
+            yield
+        finally:
+            lock.release()
+
+
+def _saved_status(value):
+    if not isinstance(value, dict):
+        return {}
+    deadline = value.get('retry_until', 0)
+    if type(deadline) not in (float, int) or not 0 <= deadline < math.inf:
+        return {**value, 'retry_until': 0}
+    return value
+
+
 _BUYER_ROLE_QUERIES = {
     'be': ('купіць', 'аптовы гандаль', 'закупкі'),
     'kk': ('сатып алу', 'көтерме сауда', 'өндіріс'),
@@ -168,16 +220,17 @@ def current_demand_excerpt(product, text):
 class ResearchService:
     def __init__(self, store, secrets):
         self.store, self.secrets = store, secrets
-        self.fetcher = SafeFetcher()
+        self._traffic = _ProviderTraffic.for_store(store)
+        self.fetcher = SafeFetcher(policy=self._traffic.origins)
         self._lock = threading.Lock()
         self._request_lock = threading.RLock()
         self._cancel = threading.Event()
         self._requests = 0
         self._limit = 100
-        self._provider_clock = {}
-        self._provider_locks = {}
+        self._provider_clock = self._traffic.clock
         self._overpass_retry_at = {}
         self._force_refresh = False
+        self._directory_offices = {}
         self._responded = set()
         self._unavailable = set()
         self._operation = threading.local()
@@ -227,7 +280,7 @@ class ResearchService:
             self._operation.recovery = False
 
     def _semantic_service(self, setting):
-        if (getattr(self._operation, 'recovery', False)
+        if (getattr(self._operation, 'recovery', False) or getattr(self._cancel, 'source_recovery', False)
                 or not self.store.get_setting(setting, True) or not self.secrets.get('gigachat_key')):
             return None
         if not getattr(self, 'ai', None):
@@ -259,7 +312,7 @@ class ResearchService:
         if self._market_abort:
             raise Paused('Работа остановлена из-за ошибки исследования.')
         if (deadline := getattr(self, '_probe_deadline', None)) and time.monotonic() >= deadline:
-            raise ProviderError('Превышено время проверки источника.')
+            raise LocalCapacityError('Истекло время проверки источника.', retry_after=0, reason='probe_deadline')
 
     def _checkpoint(self):
         with self._request_lock:
@@ -309,48 +362,92 @@ class ResearchService:
             while not _GDELT_REQUEST_LOCK.acquire(timeout=.1):
                 self._check_cancelled()
             try:
-                pause = self.store.get_setting('search.gdelt_pause', {})
+                pause = _saved_status(self.store.get_setting('search.gdelt_pause', {}))
                 if (remaining := pause.get('retry_until', 0) - time.time()) > 0:
                     error = RateLimitError if pause.get('rate_limited') else TransientProviderError
                     raise error('GDELT временно отложен после ошибки сервиса.',
-                                retry_after=remaining, cooldown_active=True)
+                                retry_after=remaining, cooldown_active=True, reason='gdelt_cooldown')
                 try:
                     result = self._request_json(method, url, key, host, provider, interval, overpass, **kwargs)
-                except TransientProviderError as exc:
-                    failures = min(pause.get('failures', 0) + 1, 5)
-                    delay = max(exc.retry_after or 0, 300 * 2 ** (failures - 1))
+                except LocalCapacityError:
+                    raise
+                except ProviderError as exc:
+                    if not isinstance(exc, TransientProviderError) and not exc.server_retry_after:
+                        raise
+                    stamp = time.time()
+                    rate_limited = isinstance(exc, RateLimitError)
+                    network = exc.diagnostic_reason in ('network_error', 'transport_timeout', 'dns_error',
+                                                        'connection_refused')
+                    cause = 'network' if network else 'rate_limit' if rate_limited else 'server'
+                    consecutive = (pause.get('cause') == cause and stamp - pause.get('retry_until', 0) <= 600)
+                    prior = pause.get('failures')
+                    failures = min(prior + 1, 5) if consecutive and type(prior) is int and prior > 0 else 1
+                    backoff = min(300, 30 * 2 ** (failures - 1)) if network else 300 * 2 ** (failures - 1)
+                    delay = (max(exc.retry_after or 0, backoff) if isinstance(exc, TransientProviderError)
+                             else exc.server_retry_after)
                     self.store.set_setting('search.gdelt_pause', {
-                        'retry_until': time.time() + delay, 'failures': failures,
-                        'rate_limited': isinstance(exc, RateLimitError)})
+                        'retry_until': stamp + delay, 'failures': failures, 'cause': cause,
+                        'reason': exc.diagnostic_reason, 'http_status': exc.http_status, 'rate_limited': rate_limited})
+                    log_transport(host, 'cooldown', time.monotonic(), error=exc, failures=failures,
+                                  retry_seconds=delay, server_retry_after=exc.server_retry_after)
                     exc.retry_after = delay
                     raise
                 if pause:
                     self.store.set_setting('search.gdelt_pause', {})
+                    log_transport(host, 'recovered', time.monotonic(), status='ok')
                 return result
             finally:
                 _GDELT_REQUEST_LOCK.release()
-        if provider == 'wikidata' and getattr(self, '_active_kind', None) == 'market':
-            # Optional terminology lookups (including Comtrade enrichment)
-            # share the endpoint's cooldown with normal Wikidata work.
-            state = self.provider_status('wikidata')
-            if (remaining := state.get('retry_until', 0) - time.time()) > 0:
-                raise RateLimitError('Wikidata временно отложен.', retry_after=remaining)
+        if provider == 'tavily':
+            # Tavily has its own credential-bound reservation and settlement protocol.
+            return self._request_json(method, url, key, host, provider, interval, overpass, **kwargs)
+        # Acquire before reading the deadline. A diagnostic check and a real
+        # search must not both dispatch just as a provider refuses a request.
+        # Serialize requests to the same API operation. Distinct operations
+        # can finish independently and share the host-wide start interval.
+        with self._traffic.reserve(urlsplit(url)[:3], self._check_cancelled):
+            setting = ('search.overpass_mirror.' if overpass else 'search.endpoint_pause.') + host
+            pause = _saved_status(self.store.get_setting(setting, {}))
+            if (remaining := pause.get('retry_until', 0) - time.time()) > 0:
+                error = RateLimitError if pause.get('rate_limited') else TransientProviderError
+                raise error('Этот сервер Overpass временно отложен.' if overpass else
+                            'Повторный запрос отложен по требованию источника.', retry_after=remaining,
+                            reason='overpass_mirror_cooldown' if overpass else 'endpoint_cooldown', cooldown_active=True)
+            terminology = provider == 'wikidata' and getattr(self, '_active_kind', None) == 'market'
+            if terminology:
+                state = self.provider_status('wikidata')
+                if (remaining := state.get('retry_until', 0) - time.time()) > 0:
+                    raise RateLimitError('Wikidata временно отложен.', retry_after=remaining, cooldown_active=True)
             try:
-                return self._request_json(method, url, key, host, provider, interval, overpass, **kwargs)
-            except RateLimitError as exc:
+                result = self._request_json(method, url, key, host, provider, interval, overpass, **kwargs)
+            except LocalCapacityError:
+                raise
+            except ProviderError as exc:
+                if exc.cooldown_active:
+                    raise
                 if exc.diagnostic_reason == 'maxlag':
                     exc.retry_after = max(5, exc.retry_after)
-                self._record_status('wikidata', exc)
+                if terminology and isinstance(exc, RateLimitError):
+                    self._record_status('wikidata', exc)
+                if not (overpass or isinstance(exc, RateLimitError) or exc.server_retry_after):
+                    raise
+                delay = max(60, exc.retry_after) if overpass else exc.retry_after
+                self.store.set_setting(setting, dict(retry_until=time.time() + delay,
+                                                     reason=exc.diagnostic_reason, http_status=exc.http_status,
+                                                     rate_limited=isinstance(exc, RateLimitError)))
+                log_transport(host, 'mirror_cooldown' if overpass else 'cooldown', time.monotonic(),
+                              error=exc, retry_seconds=delay, server_retry_after=exc.server_retry_after)
                 raise
-        return self._request_json(method, url, key, host, provider, interval, overpass, **kwargs)
+            if pause and self.store.get_setting(setting) == pause:
+                self.store.set_setting(setting, {})
+                log_transport(host, 'recovered', time.monotonic(), status='ok')
+            return result
 
     def _request_json(self, method, url, key, host, provider, interval, overpass, **kwargs):
         self._check_cancelled()
         clock = _GDELT_REQUEST_CLOCK if provider == 'gdelt' else self._provider_clock
-        with self._request_lock:
-            host_lock = self._provider_locks.setdefault(host, threading.Lock())
         while True:
-            with host_lock:
+            with self._traffic.reserve('clock:' + host, self._check_cancelled):
                 timestamp = time.monotonic()
                 wait = clock.get(host, timestamp - interval) + interval - timestamp
                 if wait <= 0:
@@ -522,30 +619,24 @@ class ResearchService:
             # Give up the wait promptly on cancellation. A timed-out
             # transport holds its slot until exit. Keep the SQLite and vault
             # checks on the caller, which closes its connection on shutdown.
-            failure = TransientProviderError('Превышено время ответа источника.',
-                                             reason='application_endpoint_deadline')
-            busy = TransientProviderError('Все сетевые операции источников временно заняты.',
-                                          reason='transport_pool_busy')
+            failure = LocalCapacityError('Превышено время ответа источника.',
+                                         retry_after=2, reason='application_endpoint_deadline')
+            busy = LocalCapacityError('Все сетевые операции источников временно заняты.',
+                                      retry_after=2, reason='transport_pool_busy')
             def timed_request():
                 self._market_http_attempt([method, url, kwargs.get('params'), kwargs.get('json'), kwargs.get('data')])
                 return request()
-            try:
-                slots = _BUYER_HTTP_SLOTS if probe_deadline or getattr(self, '_company_scope', None) else _PROVIDER_HTTP_SLOTS
-                overpass = urlsplit(url).hostname in OVERPASS_HOSTS
-                if overpass:
-                    # Preserve time for the second mirror in the manual probe.
-                    timeout = 8 if probe_deadline else 9
-                else:
-                    timeout = 13 if getattr(self, '_company_scope', None) else 30
-                preparation = {'before_start': verify_binding} if tavily_binding is not None else {}
-                return _bounded_call(slots, 'research-provider-http',
-                                     timed_request,
-                                     min(probe_deadline or math.inf, time.monotonic() + timeout),
-                                     self._check_cancelled, busy, failure, **preparation)
-            except Paused:
-                if self._market_deadline is not None:
-                    cancel_provider_http()
-                raise
+            slots = (_PROBE_HTTP_SLOTS if probe_deadline else _BUYER_HTTP_SLOTS
+                     if getattr(self, '_company_scope', None) else _PROVIDER_HTTP_SLOTS)
+            if urlsplit(url).hostname in OVERPASS_HOSTS:
+                # Preserve time for the second mirror in the manual probe.
+                timeout = 8 if probe_deadline else 9
+            else:
+                timeout = 13 if getattr(self, '_company_scope', None) else 30
+            preparation = {'before_start': verify_binding} if tavily_binding is not None else {}
+            return _bounded_call(slots, 'research-provider-http', timed_request,
+                                 min(probe_deadline or math.inf, time.monotonic() + timeout),
+                                 self._check_cancelled, busy, failure, **preparation)
         # Provider SDK calls are synchronous. Watch the same cancellation event
         # used by the UI and close the active HTTP pool so a stalled request does
         # not keep the visible search dialog open until its full network timeout.
@@ -602,6 +693,14 @@ class ResearchService:
                 if source_urls(name, configured=urls):
                     providers[name] = factory(name, urls, self._page)
             elif name == 'overpass':
+                for endpoint in OVERPASS_ENDPOINTS:
+                    mirror = 'search.overpass_mirror.' + urlsplit(endpoint).hostname
+                    saved = _saved_status(self.store.get_setting(mirror, {}))
+                    remaining = saved.get('retry_until', 0) - time.time()
+                    if remaining > 0:
+                        self._overpass_retry_at[endpoint] = time.monotonic() + remaining
+                    else:
+                        self._overpass_retry_at.pop(endpoint, None)
                 providers[name] = factory(self._json, retry_at=self._overpass_retry_at)
                 if isinstance(providers[name], ADAPTERS[name].factory):
                     providers[name].use_get = True
@@ -631,10 +730,10 @@ class ResearchService:
                                 retry_until=technical.get('retry_until', 0))
         return report
 
-    def _research_providers(self):
-        providers = self._providers()
+    def _research_providers(self, *, keys=None):
+        providers = self._providers() if keys is None else self._providers(keys=keys)
         if 'tavily' not in providers and self.store.get_setting('search.tavily_enabled', True):
-            key = self.secrets.get('tavily_key')
+            key = self.secrets.get('tavily_key') if keys is None else keys.get('tavily')
             if self._can_refresh_access('tavily', key):
                 # The usage endpoint is read-only; _search verifies the proof
                 # before a request can spend credits.
@@ -673,6 +772,7 @@ class ResearchService:
                  if isinstance(result.get(key), (list, dict))}
         log_transport(host, method, started, status='ok', records=sizes,
                       http_status=getattr(result, 'http_status', None), **fields)
+        self._operation.last_http_status = getattr(result, 'http_status', None)
         return result
 
     def _verify_access(self, name, key, *, probe=False):
@@ -711,6 +811,8 @@ class ResearchService:
                         self.store.get_setting('search.tavily_debits.' + scope[1], {}))
             try:
                 record = verify_free_access(name, key, self._access_request)
+            except LocalCapacityError:
+                raise
             except ProviderError as exc:
                 self._check_cancelled()
                 failed = {}
@@ -745,16 +847,24 @@ class ResearchService:
 
     def _record_status(self, name, error=None, *, access_key=None, retry_access=False,
                        result_count=None, search_key=None):
+        if isinstance(error, LocalCapacityError):
+            return
         key = self.secrets.get(name + '_key') if access_key is None and name in KEYED_PROVIDERS else access_key
         if search_key is not None:
             key = search_key
         empty = result_count == 0
+        proof = self.store.get_setting(f'search.{name}_free_access', {})
         status = {'status': error.status if error else 'Нет результатов' if empty else 'Работает',
                   'message': str(error) if error else 'Источник ответил, но результатов не найдено.' if empty else 'Источник ответил.',
                   'retry_until': time.time() + error.retry_after if error else 0,
-                  'quota': self.store.get_setting(f'search.{name}_free_access', {}).get('remaining'), 'checked_at': now(),
+                  'quota': proof.get('remaining') if isinstance(proof, dict) else None, 'checked_at': now(),
                   'key_hash': credential_hash(key) if key is not None else '',
                   'operation_verified': error is None and result_count is not None}
+        if error:
+            status.update(reason=error.diagnostic_reason, http_status=error.http_status,
+                          server_retry_after=error.server_retry_after)
+        elif getattr(self._operation, 'last_http_status', None) is not None:
+            status['http_status'] = self._operation.last_http_status
         if access_key is not None:
             status['access_verification'] = True
             status['retry_access'] = retry_access
@@ -781,18 +891,27 @@ class ResearchService:
                 return {'status': 'Отключён', 'message': 'Источник отключён в настройках.', 'retry_until': 0, 'quota': None}
             if name in ('catalog', 'procurement') and not source_urls(name, configured=self.store.get_setting(f'search.{name}_urls', [])):
                 return {'status': 'Не настроен', 'message': 'Публичные источники не настроены.', 'retry_until': 0, 'quota': None}
-        status = self.store.get_setting(f'search.{name}_status', {})
+        status = _saved_status(self.store.get_setting(f'search.{name}_status', {}))
         if name == 'gdelt':
             # The provider-wide pause is saved by the request layer; surface it
             # even when the last recorded status predates the pause.
-            pause = self.store.get_setting('search.gdelt_pause', {})
-            pause = pause if isinstance(pause, dict) else {}
+            pause = _saved_status(self.store.get_setting('search.gdelt_pause', {}))
             if pause.get('retry_until', 0) > time.time():
                 rate_limited = bool(pause.get('rate_limited'))
                 status = {**status, 'status': RateLimitError.status if rate_limited else ProviderError.status,
                           'message': ('GDELT временно ограничил запросы.' if rate_limited
                                       else 'GDELT временно недоступен после ошибки сервиса.'),
-                          'retry_until': pause['retry_until'], 'checked_at': status.get('checked_at')}
+                          'retry_until': pause['retry_until'], 'checked_at': status.get('checked_at'),
+                          'reason': pause.get('reason'), 'http_status': pause.get('http_status'),
+                          'operation_verified': False}
+        if name == 'overpass':
+            pauses = [_saved_status(self.store.get_setting('search.overpass_mirror.' + host, {}))
+                      for host in OVERPASS_HOSTS]
+            first = min(pauses, key=lambda p: p.get('retry_until', 0))
+            if first.get('retry_until', 0) > time.time():
+                return {**status, **first, 'operation_verified': False,
+                        'status': RateLimitError.status if first.get('rate_limited') else ProviderError.status,
+                        'message': 'Все доступные серверы Overpass временно отложены.'}
         if name in KEYED_PROVIDERS:
             key = self.secrets.get(name + '_key') if keys is None else keys.get(name, '')
             key = key if isinstance(key, str) else ''
@@ -802,7 +921,7 @@ class ResearchService:
             proof = self.store.get_setting(f'search.{name}_free_access', {})
             proof = proof if isinstance(proof, dict) else {}
             if name in ANONYMOUS_KEYED_PROVIDERS and not free_access_allowed(name, key, proof):
-                anonymous = self.store.get_setting(f'search.{name}_anonymous_status', {})
+                anonymous = _saved_status(self.store.get_setting(f'search.{name}_anonymous_status', {}))
                 public_status = anonymous or (status if status.get('key_hash') == credential_hash('') else unchecked)
                 if not key:
                     return public_status
@@ -830,8 +949,9 @@ class ResearchService:
                 if (proof.get('key_hash') != current_key or proof.get('generation', '') != self._tavily_generation()):
                     return {**unchecked, 'message': 'Нажмите «Проверить»: бесплатный режим ещё не подтверждён.'}
                 if proof.get('allowed') is True:
-                    if (status.get('access_verification') and status.get('status') in ('Работает', 'Нет результатов')
-                            and not status.get('operation_verified')):
+                    if not free_access_allowed(name, key, proof):
+                        return {**unchecked, 'message': 'Бесплатный доступ требует повторной проверки.'}
+                    if not status.get('operation_verified'):
                         return {**status, 'status': 'Доступ подтверждён',
                                 'message': 'Проверены авторизация и бесплатная квота. Поисковый запрос не выполнялся.',
                                 'quota': proof.get('remaining')}
@@ -980,6 +1100,7 @@ class ResearchService:
             if not free_access_allowed(name, access_key, access):
                 raise self._billing_error(name, access)
         start_requests = getattr(self._operation, 'requests', 0)
+        self._operation.last_http_status = None
         self._operation.source_cache = False
         options = {'countries': scope} if name == 'gdelt' and getattr(provider, 'MARKET_NAMES', None) else {}
         if exclude_domains and isinstance(provider, ExaProvider):
@@ -1043,7 +1164,8 @@ class ResearchService:
         staged = {} if cancel is not None else None
         key, spec, anonymous = '', None, False
         self._operation.probe_settings = staged
-        self._probe_deadline = time.monotonic() + 18 if staged is not None else None
+        self._operation.last_http_status = None
+        self._probe_deadline = getattr(cancel, 'deadline', time.monotonic() + SOURCE_PROBE_SECONDS)
         try:
             name = name.casefold().strip()
             self._cancel = cancel or threading.Event()
@@ -1103,8 +1225,8 @@ class ResearchService:
                     raise error
                 raise ProviderError('Доступ источника не подтверждён.')
             anonymous = name in ANONYMOUS_KEYED_PROVIDERS and not getattr(provider, 'key', '')
-            if anonymous:
-                state = self.provider_status(name, keys={name: ''})
+            if name != 'gdelt':
+                state = self.provider_status(name, keys={name: '' if anonymous else key})
                 seconds = state.get('retry_until', 0) - time.time()
                 if state['status'] == RateLimitError.status and seconds > 0:
                     if staged is not None:
@@ -1122,12 +1244,15 @@ class ResearchService:
                 results = []
                 checked = False
                 for url in provider.urls:
+                    self._check_cancelled()
                     try:
                         document = self._document(url)
                         results = parse_feed(document['text'], document['url'])
                         checked = True
                         if results:
                             break
+                    except LocalCapacityError:
+                        raise
                     except (FetchError, ProviderError) as exc:
                         errors.append(str(exc))
                 if not checked:
@@ -1135,6 +1260,7 @@ class ResearchService:
             elif name in ('catalog', 'procurement') and isinstance(provider, PublicPagesProvider):
                 results = []
                 for url in provider.urls:
+                    self._check_cancelled()
                     try:
                         result = provider.read(url, '')
                         # A login page or generic HTML response is not a
@@ -1161,6 +1287,8 @@ class ResearchService:
                 suffix += ' ' + access['reason']
             message = f'Соединение проверено. Источник вернул результатов: {len(results)}.{suffix}'
             return {'message': message, 'settings': staged} if staged is not None else message
+        except LocalCapacityError:
+            raise
         except (FetchError, ProviderError) as exc:
             if staged is None:
                 raise
@@ -1269,6 +1397,7 @@ class ResearchService:
                 'rss_input': input_kind, 'article_prefix': prefix, 'selected_countries': countries}
         if input_kind == 'statistics_portal':
             task['channel'] = input_kind
+            task['statistics_portal'] = url
         return task
 
     def find_companies(self, product_id, countries, emit=lambda message: None, cancel=None, manual_url=None):
@@ -2082,12 +2211,13 @@ class ResearchService:
             return ('site', domain_of(task.get('url') or task.get('result', {}).get('url', '')))
         return None
 
-    def _company_provider_ready_at(self, name, provider):
-        state = self.provider_status(name)
+    def _company_provider_ready_at(self, name, provider, *, keys=None):
+        state = self.provider_status(name) if keys is None else self.provider_status(name, keys=keys)
         ready = state.get('retry_until', 0) if (
-            state.get('status') == RateLimitError.status or state.get('access_verification')) else 0
+            state.get('status') == RateLimitError.status or state.get('access_verification')
+            or state.get('server_retry_after')) else 0
         if name == 'gdelt':
-            ready = max(ready, self.store.get_setting('search.gdelt_pause', {}).get('retry_until', 0))
+            ready = max(ready, _saved_status(self.store.get_setting('search.gdelt_pause', {})).get('retry_until', 0))
         if isinstance(provider, OverpassProvider):
             delay = provider.retry_delay()
             if delay:
@@ -2096,14 +2226,14 @@ class ResearchService:
                 return time.time() + delay
         return ready
 
-    def company_recovery_at(self, run_id):
-        """Earliest saved task that can be dispatched within the retry grace."""
+    def company_recovery_at(self, run_id, *, keys=None):
+        """Return the earliest executable task within the session's recovery horizon."""
         run = self.store.one('SELECT countries FROM job_runs WHERE id=?', (run_id,))
         countries = set(saved_research_countries(run['countries'])) if run else set()
         if not countries:
             return None
-        providers = self._research_providers()
-        cooldown = {('source', name): self._company_provider_ready_at(name, provider)
+        providers = self._research_providers() if keys is None else self._research_providers(keys=keys)
+        cooldown = {('source', name): self._company_provider_ready_at(name, provider, keys=keys)
                     for name, provider in providers.items()}
         ready = []
         rows = self.store.query("""SELECT status,payload FROM job_queue WHERE run_id=?
@@ -2133,13 +2263,14 @@ class ResearchService:
                 elif name == 'gdelt' and isinstance(providers[name], GDELTProvider) and not providers[name].topic_for(task['query']):
                     continue
             ready.append(deadline)
-        return min((deadline for deadline in ready if deadline <= time.time() + MARKET_RETRY_GRACE), default=None)
+        horizon = time.time() + SOURCE_PAUSE_RECOVERY_HOURS * 3600
+        return min((deadline for deadline in ready if deadline <= horizon), default=None)
 
     def _market_queue_failure(self, row, payload, source, exc, blocked):
         transient = isinstance(exc, (TransientProviderError, TransientFetchError, InvalidResponseError))
         market = self._active_kind == 'market'
         lane = row.get('_lane')
-        if not market and isinstance(exc, TransientProviderError) and exc.cooldown_active:
+        if isinstance(exc, TransientProviderError) and exc.cooldown_active:
             ready = time.time() + max(.01, exc.retry_after)
             payload.update(ready_at=ready, outcome='deferred')
             if lane:
@@ -2153,10 +2284,10 @@ class ResearchService:
         delay = getattr(exc, 'retry_after', 0) or 2
         delay = max(0, delay) if math.isfinite(delay) else 60
         if source != 'gdelt' and isinstance(exc, (TransientProviderError, InvalidResponseError)) and not isinstance(exc, RateLimitError):
-            delay = min(delay, 4)
+            delay = max(min(delay, 4), exc.server_retry_after)
         retry = transient and attempt < TASK_RETRY_LIMIT
         failures = 0
-        if transient and lane and lane[0] in ('adapter', 'source'):
+        if transient and not isinstance(exc, LocalCapacityError) and lane and lane[0] in ('adapter', 'source'):
             self._market_adapter_failures[lane] += 1
             failures = self._market_adapter_failures[lane]
             payload.update(adapter_failure_streak=failures, adapter_attempted_at=time.time())
@@ -2177,9 +2308,12 @@ class ResearchService:
         if not retry and payload.get('rss_input'):
             self._unavailable.add('rss:partial')
         lane_ready_at = 0
-        if lane and (isinstance(exc, RateLimitError) or (isinstance(exc, TransientFetchError) and exc.retry_after)
+        if lane and (isinstance(exc, RateLimitError) or getattr(exc, 'server_retry_after', 0)
+                     or (isinstance(exc, TransientFetchError) and exc.retry_after)
                      or (source == 'gdelt' and transient and delay > MARKET_RETRY_GRACE)):
-            lane_ready_at = payload['ready_at']
+            # A final refusal (e.g. 403 + Retry-After) retires only this task.
+            # Its server-imposed wait still applies to the remaining tasks.
+            lane_ready_at = payload.get('ready_at') or time.time() + exc.server_retry_after
         if failures >= MARKET_ADAPTER_FAILURES and (market or failures < ADAPTER_MAX_FAILURES):
             lane_ready_at = max(lane_ready_at, time.time() + MARKET_ADAPTER_BACKOFF)
             self._market_count('adapter_backoffs')
@@ -2554,6 +2688,7 @@ class ResearchService:
             self._responded = set()
             self._unavailable = set()
             self._attempted_sources = set()
+            self._directory_offices = {}
             search_turns = {}
             market_turns = Counter()
             previous_phase = None
@@ -2620,6 +2755,9 @@ class ResearchService:
             # resumed, while continuing to block it within an individual pass.
             with self.store.db as db:
                 planned = {task.get('provider') for task in tasks if task.get('provider') in providers}
+                if existing and not getattr(self._cancel, 'source_recovery', False):
+                    db.execute("""UPDATE job_queue SET status='pending',error='' WHERE run_id=?
+                        AND status='skipped' AND error='Исчерпаны повторные проверки источника'""", (run_id,))
                 db.executemany('INSERT OR IGNORE INTO job_source_coverage(run_id,provider) VALUES(?,?)',
                                [(run_id, name) for name in planned])
                 db.executemany("UPDATE job_queue SET status='pending',error='' WHERE run_id=? AND status IN ('done','skipped') "
@@ -2705,7 +2843,8 @@ class ResearchService:
                     lane = self._market_source_lane(payload) if source_pool else self._company_source_lane(payload)
                     if lane:
                         streak = payload['adapter_failure_streak']
-                        if (streak >= ADAPTER_MAX_FAILURES and time.time() >= max(
+                        if (not getattr(self._cancel, 'source_recovery', False)
+                                and streak >= ADAPTER_MAX_FAILURES and time.time() >= max(
                                 payload['adapter_attempted_at'] + MARKET_ADAPTER_BACKOFF,
                                 payload.get('ready_at', 0), payload.get('lane_ready_at', 0))):
                             streak = 0
@@ -2726,7 +2865,7 @@ class ResearchService:
                     if deadline > time.time():
                         cooldown[('adapter' if source_pool else 'source', name)] = deadline
                 if source_pool and 'gdelt' in providers:
-                    pause = self.store.get_setting('search.gdelt_pause', {})
+                    pause = _saved_status(self.store.get_setting('search.gdelt_pause', {}))
                     lane = ('adapter' if source_pool else 'source', 'gdelt')
                     cooldown[lane] = max(cooldown.get(lane, 0), pause.get('retry_until', 0))
                 for saved in self.store.query("""SELECT payload FROM job_queue WHERE run_id=?
@@ -2772,6 +2911,16 @@ class ResearchService:
                             row['_market_country'] = self._market_task_country(row['_payload'])
                         loaded_id = max(loaded_id, row['id'])
                     pending.extend(incoming)
+                    if getattr(self._cancel, 'source_recovery', False):
+                        exhausted = [row for row in pending if self._market_adapter_failures.get(
+                            row.get('_lane'), 0) >= ADAPTER_MAX_FAILURES]
+                        if exhausted:
+                            with self.store.db as db:
+                                db.executemany("""UPDATE job_queue SET status='skipped',
+                                    error='Исчерпаны повторные проверки источника' WHERE id=?""",
+                                               [(row['id'],) for row in exhausted])
+                            skipped_ids = {row['id'] for row in exhausted}
+                            pending = [row for row in pending if row['id'] not in skipped_ids]
                     priority = {'buyer_profile': 4 if company_pool else 0, 'company': 1,
                                 'discovery': 1, 'market_page': 1, 'fit_review': 5 if company_pool else 3}
                     pending.sort(key=lambda row: (4 if row['_payload'].get('rss_remaining') or row['_payload'].get('cursor') else
@@ -3673,31 +3822,52 @@ class ResearchService:
         self._market_count('index_additional_publications', max(0, len(ordered) - MARKET_INDEX_LIMIT))
         return ordered
 
+    def _statistics_directory(self, provider, directory):
+        # All countries share a directory task lane. Even a forced refresh
+        # should download and parse the directory just once during a pass.
+        if directory not in self._directory_offices:
+            key = _key('statistics-directory:v4:', directory)
+            offices = None if self._force_refresh else self._cache(key)
+            if not isinstance(offices, dict):
+                document = provider.fetch(directory)
+                offices = (RSSProvider.statistical_offices(directory, document['text'])
+                           if statistics_publisher_url(document['url'], directory) else {})
+                if offices:
+                    self._put_cache(key, offices, ttl=7 * 86400)
+            self._directory_offices[directory] = offices
+        return self._directory_offices[directory]
+
     def _market_input(self, run_id, provider, task, emit):
         url, kind, country = task['query'], task['rss_input'], task['country']
         countries = task['selected_countries']
         if kind == 'statistics_directory':
+            if country not in countries:
+                raise FetchError('Страна отсутствует в области исследования.')
             unavailable = None
+            addresses = []
             for directory in RSSProvider.STATISTICS_DIRECTORIES:
-                key = _key('statistics-directory:v2:', directory)
-                offices = None if self._force_refresh else self._cache(key)
-                if not offices:
-                    try:
-                        document = provider.fetch(directory)
-                    except TransientFetchError as exc:
-                        unavailable = exc
-                        continue
-                    except FetchError:
-                        continue
-                    if not statistics_publisher_url(document['url'], directory):
-                        continue
-                    offices = RSSProvider.statistical_offices(directory, document['text'])
-                    if offices:
-                        self._put_cache(key, offices, ttl=7 * 86400)
-                if country in offices:
-                    self._enqueue(run_id, self._market_feed_task(offices[country], 'statistics_portal', country, countries))
-                    return False
+                self._check_cancelled()
+                try:
+                    entries = self._statistics_directory(provider, directory).get(country, ())
+                    if isinstance(entries, (tuple, list)):
+                        addresses.extend(entries)
+                except TransientFetchError as exc:
+                    unavailable = exc
+                except FetchError:
+                    continue
+            offices = RSSProvider.office_addresses(country, addresses)
+            selected = offices[:STATISTICS_PORTAL_LIMIT]
+            if selected:
+                log_market('statistics_directory', run_id, country=country,
+                           confirmed=len(offices), scheduled=len(selected))
+                for address in selected:
+                    child = self._market_feed_task(address, 'statistics_portal', country, countries)
+                    child['statistics_offices'] = len(selected)
+                    self._enqueue(run_id, child)
+                return False
             if unavailable is not None:
+                if self._restore_discovered(country, countries, datetime.now(timezone.utc).date(), emit, unavailable):
+                    return False
                 raise unavailable
             raise FetchError(f'В официальных справочниках не удалось подтвердить адрес ведомства для страны {country}.')
         if kind == 'statistics_portal':
@@ -3771,7 +3941,8 @@ class ResearchService:
         if not statistics_publisher_url(raw.url, portal):
             raise FetchError('Адрес документа вне сайта издателя статистики.')
         mime, content = raw.media_type, raw.content
-        document = {'url': raw.url, 'title': '', 'text': '', 'published_at': '', 'links': [], 'facts': {}}
+        document = {'url': raw.url, 'title': '', 'text': '', 'published_at': '', 'links': [], 'facts': {},
+                    'sha256': hashlib.sha256(content).hexdigest()}
         if content.startswith(b'%PDF-'):
             document['text'] = statistics_pdf_text(content, self._check_cancelled)
             return document
@@ -3784,14 +3955,15 @@ class ResearchService:
             if '<table' not in raw.text.lower():
                 return document
             mime, content = 'text/html', raw.text.encode('utf-8')
-        elif mime in ('text/csv', 'application/csv') or urlsplit(raw.url).path.casefold().endswith('.csv'):
+        elif (mime in ('text/csv', 'application/csv', 'text/tab-separated-values')
+              or urlsplit(raw.url).path.casefold().endswith(('.csv', '.tsv'))):
             if raw.charset:
                 content = raw.text.encode('utf-8')
             mime = 'text/csv'
         elif not content.startswith((b'PK\x03\x04', b'\xd0\xcf\x11\xe0')):
             raise FetchError('Формат опубликованного статистического документа не поддерживается.')
         document['facts'] = discovered_table_facts(content, raw.url, country, as_of, media_type=mime,
-                                                  official_publisher=True)
+                                                  official_publisher=True, checkpoint=self._check_cancelled)
         return document
 
     def _market_statistics_portal(self, run_id, task, emit):
@@ -3801,18 +3973,30 @@ class ResearchService:
         if country not in countries or not statistics_publisher_url(url, portal):
             raise FetchError('Статистический источник не соответствует выбранному рынку.')
         as_of = datetime.now(timezone.utc).date()
-        key = _key('statistics-portal:v2:', [url, portal, country, as_of.isoformat()])
+        key = _key('statistics-portal:v3:', [url, portal, country, as_of.isoformat()])
         document = None if self._force_refresh else self._cache(key)
         cached = document is not None
+        source = DiscoveredTable(url, country, task.get('statistics_title') or url, portal,
+                                 task.get('statistics_title') or '', task.get('statistics_parent') or '')
         if not cached:
-            document = self._read_portal_resource(url, portal, country, as_of)
+            try:
+                document = self._read_portal_resource(url, portal, country, as_of)
+            except TransientFetchError as exc:
+                if not self._restore_discovered(country, countries, as_of, emit, exc, source):
+                    raise
+                return False
             self._put_cache(key, document, ttl=86400)
         final_url = document['url']
+        if not statistics_publisher_url(final_url, portal):
+            raise FetchError('Адрес документа вне сайта издателя статистики.')
         title = document['title'] or task.get('statistics_title') or final_url
         if document['facts']:
-            source = DiscoveredTable(final_url, country, title)
             provenance = f'Документ статистики · {final_url}\nПортал статистики · {portal}'
-            self._save_statistical_source(source, document['facts'], countries, cached, emit, provenance=provenance)
+            if not cached:
+                self._store_statistics_snapshot(replace(source, title=title), final_url, document['facts'], provenance,
+                                                sha256=document.get('sha256', ''))
+            self._save_statistical_source(replace(source, url=final_url, title=title), document['facts'],
+                                          countries, cached, emit, provenance=provenance)
         else:
             self._source_responded('rss', cached=cached)
             if document['text']:
@@ -3820,14 +4004,18 @@ class ResearchService:
                     published_at=document['published_at'], metadata={'official_statistics': True,
                     'provider': 'rss', 'selected_countries': countries}), emit)
         depth = task.get('statistics_depth', 0)
-        budgets = (4, 2, 1, 1)
+        offices = task.get('statistics_offices', 1)
+        budgets = STATISTICS_BRANCHES.get(offices, STATISTICS_BRANCHES[1])
         if depth < len(budgets):
             remaining = budgets[depth]
+            labels = Counter(series_label(link['title']) for link in document['links'])
             for link in document['links']:
                 if link['url'] in (url, portal, final_url):
                     continue
                 child = self._market_feed_task(link['url'], 'statistics_portal', country, countries)
-                child.update(statistics_portal=portal, statistics_depth=depth + 1, statistics_title=link['title'])
+                label = link['title'] if labels[series_label(link['title'])] == 1 else ''
+                child.update(statistics_portal=portal, statistics_depth=depth + 1, statistics_title=label,
+                             statistics_parent=final_url if depth else '', statistics_offices=offices)
                 if self._enqueue(run_id, child):
                     remaining -= 1
                     if not remaining:
@@ -3852,8 +4040,9 @@ class ResearchService:
         try:
             probe_deadline = getattr(self, '_probe_deadline', None)
             if probe_deadline:
-                failure = TransientFetchError('Превышено время проверки источника.')
-                raw = _bounded_call(_PROVIDER_HTTP_SLOTS, 'source-probe', lambda: self.fetcher.fetch_document(url),
+                failure = LocalCapacityError('Превышено время проверки источника.', retry_after=0,
+                                             reason='probe_deadline')
+                raw = _bounded_call(_PROBE_HTTP_SLOTS, 'source-probe', lambda: self.fetcher.fetch_document(url),
                                     probe_deadline, self._check_cancelled, failure, failure)
             else:
                 raw = self.fetcher.fetch_document(url)
@@ -3902,8 +4091,9 @@ class ResearchService:
             try:
                 probe_deadline = getattr(self, '_probe_deadline', None)
                 if probe_deadline:
-                    failure = TransientFetchError('Превышено время проверки источника.')
-                    raw = _bounded_call(_BUYER_HTTP_SLOTS, 'public-source-probe', lambda: self.fetcher.fetch(url),
+                    failure = LocalCapacityError('Превышено время проверки источника.', retry_after=0,
+                                                 reason='probe_deadline')
+                    raw = _bounded_call(_PROBE_HTTP_SLOTS, 'public-source-probe', lambda: self.fetcher.fetch(url),
                                         probe_deadline, self._check_cancelled, failure, failure)
                 else:
                     raw = self.fetcher.fetch(_market_url(url) if market else url)
@@ -3919,7 +4109,8 @@ class ResearchService:
                 page = parse_page(raw.text, raw.url, country)
                 page['market_text'] = article_text(raw.text)
                 page['external_links'] = external_links(raw.text, raw.url, publication=page.get('publication', False))
-                page['source_id'] = self.store.put_source(raw.url, page['title'], page['text'])
+                if not probe_deadline:
+                    page['source_id'] = self.store.put_source(raw.url, page['title'], page['text'])
             if public_source_host(raw.url, portal_hints):
                 product_listing = bool(directory_query and matches_product(directory_query, page['title']))
                 page['public_navigation'] = navigation_links(raw.text, raw.url, query=directory_query,
@@ -3992,14 +4183,65 @@ class ResearchService:
                 self._enqueue(run_id, {**task, 'discovered_feed': True})
                 domains.add(domain)
 
-    def _statistics_snapshot(self, table, as_of):
+    def _restore_discovered(self, country, countries, as_of, emit, error, source=None):
+        """Recover exactly one series, a confirmed portal, or a country's missing directories."""
+        if source is not None and source.url != source.portal:
+            saved = self._statistics_snapshot(source, as_of)
+            if saved:
+                self._use_statistics_snapshot(source, saved, countries, emit, error)
+            return bool(saved)
+        prefix = source.key_prefix if source else f'discovered:{country}:'
+        keys = self.store.query("""SELECT source_key FROM statistics_snapshots
+            WHERE country=? AND kind='discovered_table' AND instr(source_key,?)=1
+            AND period IN (?,?) AND provenance LIKE 'Документ статистики · %'
+            GROUP BY source_key ORDER BY MAX(fetched_at) DESC,source_key LIMIT 32""",
+            (country, prefix, str(as_of.year), str(as_of.year - 1)))
+        recovered = set()
+        for row in keys:
+            self._check_cancelled()
+            key = row['source_key']
+            table = source
+            if table is None:
+                saved = self.store.latest_statistics_snapshot(country, 'discovered_table', key)
+                if not saved:
+                    continue
+                portal = next((line.removeprefix('Портал статистики · ') for line in saved['provenance'].splitlines()
+                               if line.startswith('Портал статистики · ')), '')
+                if not statistics_publisher_url(saved['document_url'], portal):
+                    continue
+                table = DiscoveredTable(portal, country, saved['title'], portal)
+            if not re.fullmatch(re.escape(table.key_prefix) + '[0-9a-f]{64}', key):
+                continue
+            saved = self._statistics_snapshot(table, as_of, source_key=key)
+            if saved and saved['document_url'] not in recovered:
+                self._use_statistics_snapshot(table, saved, countries, emit, error)
+                recovered.add(saved['document_url'])
+        return bool(recovered)
+
+    def _statistics_snapshot(self, table, as_of, *, source_key=None):
         """Return the newest stored extraction only while it still fits the period."""
         kind = statistics_kind(table)
         if not kind:
             return None
-        saved = self.store.latest_statistics_snapshot(table.country, kind, table.url)
+        key = source_key or (table.source_key if isinstance(table, DiscoveredTable) else table.url)
+        saved = self.store.latest_statistics_snapshot(table.country, kind, key)
         if saved is None or not statistics_snapshot_current(kind, saved.get('period', ''), as_of):
             return None
+        if isinstance(table, DiscoveredTable):
+            try:
+                timestamp = datetime.fromisoformat(saved['fetched_at'])
+                if timestamp.tzinfo is None:
+                    return None
+                fetched = timestamp.astimezone(timezone.utc).date()
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not (as_of - timedelta(days=DISCOVERED_SNAPSHOT_DAYS) <= fetched <= as_of
+                    and saved['source_key'] == key and statistics_publisher_url(saved['document_url'], table.portal)
+                    and saved['provenance'].splitlines()[0] == 'Документ статистики · ' + saved['document_url']):
+                return None
+            saved['facts'] = verified_discovered_facts(saved['facts'], table.country, as_of)
+            if statistics_snapshot_period(table, saved['facts']) != saved['period']:
+                return None
         return saved
 
     def _snapshot_provenance(self, saved):
@@ -4012,22 +4254,34 @@ class ResearchService:
 
     def _use_statistics_snapshot(self, table, saved, countries, emit, error):
         self._market_count('statistics_snapshot_uses')
-        log_market('statistics_snapshot', self._active_run_id, country=table.country,
-                   source=saved['source_key'], url=saved['document_url'], period=saved['period'],
+        log_market('statistics_snapshot', getattr(self, '_active_run_id', None), country=table.country,
+                   source=saved['source_key'], host=urlsplit(saved['document_url']).hostname, period=saved['period'],
                    error=type(error).__name__)
         # Keep the exact document when its address still identifies this source.
-        profile = statistics_profile(saved['document_url'])
-        target = replace(table, url=saved['document_url']) if type(profile) is type(table) else table
+        target = table
+        if isinstance(table, DiscoveredTable):
+            target = replace(table, url=saved['document_url'], title=saved['title'])
+        elif type(statistics_profile(saved['document_url'])) is type(table):
+            target = replace(table, url=saved['document_url'])
         self._save_statistical_source(target, saved['facts'], countries, True, emit,
                                       provenance=self._snapshot_provenance(saved))
 
-    def _store_statistics_snapshot(self, table, document, facts, provenance):
+    def _store_statistics_snapshot(self, table, document, facts, provenance, *, sha256=''):
         kind, period = statistics_kind(table), statistics_snapshot_period(table, facts)
         if not kind or not period or not document:
             return
+        key = table.url
+        if isinstance(table, DiscoveredTable):
+            if (not statistics_snapshot_current(kind, period, datetime.now(timezone.utc).date())
+                    or not statistics_publisher_url(document, table.portal)):
+                return
+            key = table.source_key
+            previous = self.store.latest_statistics_snapshot(table.country, kind, key)
+            if previous and previous['document_url'] != document:
+                log_market('statistics_document_changed', getattr(self, '_active_run_id', None), source=key)
         self.store.save_statistics_snapshot(
-            source_key=table.url, country=table.country, kind=kind, document_url=document,
-            title=table.title, period=period, facts=facts, provenance=provenance)
+            source_key=key, country=table.country, kind=kind, document_url=document,
+            title=table.title, period=period, facts=facts, provenance=provenance, sha256=sha256)
 
     def _market_retail_input(self, url, country, countries, emit):
         table = statistics_profile(url)

@@ -113,7 +113,7 @@ def test_office_directory_uses_reporter_fields_and_agency_link():
         </table><table><tr><td>KGZ</td><td>Kyrgyz Republic</td>
         <td><a href="https://other.example/">Unrelated table</a></td></tr></table>'''
     assert RSSProvider.statistical_offices(directory, html) == {
-        'Армения': 'https://office.example.org/arm', 'Россия': 'https://office.example.org/ru'}
+        'Армения': ('https://office.example.org/arm',), 'Россия': ('https://office.example.org/ru',)}
 
 
 def test_cis_office_directory_groups_agency_heading_and_matching_website():
@@ -126,7 +126,24 @@ def test_cis_office_directory_groups_agency_heading_and_matching_website():
         <p><a href="http://unrelated.uz/">https://office.example.org</a></p></td></tr>
         <tr><td><p><b>Armenia and Georgia</b></p>
         <p><a href="https://shared.am/">https://shared.am/</a></p></td></tr></table>'''
-    assert RSSProvider.statistical_offices(directory, html) == {'Кыргызстан': 'https://portal.example.org/en/'}
+    assert RSSProvider.statistical_offices(directory, html) == {'Кыргызстан': ('https://portal.example.org/en/',)}
+
+
+def test_directory_retains_all_countries_and_independent_agencies():
+    from sales_manager.research.geography import REGIONS, COUNTRY_LANGUAGES
+    header = '<table><tr><th>Code</th><th>Name</th><th>National Implementing Agency</th></tr>'
+    rows, expected = [], {}
+    for country, region in REGIONS.items():
+        host = region.iso.lower() + '.example.org'
+        local = f'https://{host}/{COUNTRY_LANGUAGES[country]}/'
+        urls = [f'http://www.{host}/', f'https://{host}:443/', f'https://{host}/en/', local,
+                f'https://bank.{host}/']
+        links = ''.join(f'<a href="{url}">Agency</a>' for url in reversed(urls))
+        rows.append(f'<tr><td>{region.iso3}</td><td>{country}</td><td>{links}</td></tr>')
+        expected[country] = (local, urls[-1])
+    for ordering in (rows, reversed(rows)):
+        assert RSSProvider.statistical_offices(RSSProvider.STATISTICS_DIRECTORIES[0],
+                                              header + ''.join(ordering) + '</table>') == expected
 
 
 def test_default_market_inputs_cover_all_regions_and_scope_domestic_feeds():

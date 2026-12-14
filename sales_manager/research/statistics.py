@@ -2,6 +2,7 @@
 from collections import defaultdict
 from contextlib import contextmanager
 import csv
+import hashlib
 import math
 import re
 from dataclasses import dataclass, replace
@@ -23,7 +24,25 @@ from pypdf.errors import PdfReadError
 from .normalization import clean_text, market_product_kind
 from .geography import recognized_countries
 from .market_numbers import parse_number
-from .safe_http import FetchError
+from .safe_http import FetchError, validate_url
+
+
+# A date of retrieval does not establish a reporting period. Both must hold.
+DISCOVERED_SNAPSHOT_DAYS = 180
+
+
+def series_label(value):
+    """Keep dimensions, units and period qualifiers, drop changing download chrome."""
+    label = ' '.join(normalize('NFKC', value).casefold().split())
+    return re.sub(r'(?:\s*(?:\(\s*)?(?:\d+(?:[.,]\d+)?\s*(?:[km]i?b|[км]б)|'
+                  r'xlsx?|csv|pdf|скачать|download)(?:\s*\))?[\s|·]*)+$', '', label).strip(' .|-')
+
+
+def _series_address(url):
+    parts = urlsplit(validate_url(url))
+    query = '&'.join(pair for pair in parts.query.split('&') if pair and not re.match(
+        r'(?:utm_\w+|fbclid|gclid|yclid)=', pair, re.I))
+    return f'{parts.hostname.removeprefix("www.")}{parts.path}?{query}'
 
 
 @dataclass(frozen=True)
@@ -31,6 +50,31 @@ class DiscoveredTable:
     url: str
     country: str
     title: str
+    portal: str = ''
+    link_title: str = ''
+    parent: str = ''
+
+    @property
+    def key_prefix(self):
+        from .public_sources import statistics_portal_identity
+        host, path, query = statistics_portal_identity(self.portal or self.url)
+        section = hashlib.sha256(f'{path}?{query}'.encode()).hexdigest() + ':' if path or query else ''
+        return f'discovered:{self.country}:{host}:{section}'
+
+    @property
+    def source_key(self):
+        label = series_label(self.link_title)
+        # A generic download button can't identify a series across releases.
+        words = re.findall(r'[^\W\d_]+', label)
+        if len(words) < 2 or not set(words).difference({
+                'download', 'скачать', 'pdf', 'xls', 'xlsx', 'csv', 'подробнее', 'read', 'more',
+                'document', 'file', 'table', 'data', 'report', 'full', 'view', 'open', 'excel',
+                'файл', 'открыть', 'отчет', 'отчёт', 'таблица', 'данные'}):
+            identity = _series_address(self.url)
+        else:
+            parent = _series_address(self.parent) if self.parent else ''
+            identity = f'{parent}\n{label}'
+        return self.key_prefix + hashlib.sha256(identity.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -211,7 +255,7 @@ def statistics_kind(source):
                               ('annual_indicator', AnnualIndicator),
                               ('contract_register', ContractRegister),
                               ('exchange_register', ExchangeRegister),
-                              ('trade_workbook', TradeWorkbookRegister)):
+                              ('trade_workbook', TradeWorkbookRegister), ('discovered_table', DiscoveredTable)):
         if isinstance(source, source_type):
             return name
     return ''
@@ -221,6 +265,11 @@ def statistics_snapshot_period(source, facts):
     """The statistical period of a successful extraction, independent of source."""
     if not facts:
         return ''
+    if isinstance(source, DiscoveredTable):
+        periods = [item.get('period') for items in facts.values() for item in items]
+        if not periods or not all(isinstance(p, str) and re.fullmatch(r'20\d{2}', p) for p in periods):
+            return ''
+        return max(periods)
     period = next(iter(facts.values()))[0].get('period') or ''
     if isinstance(source, PublishedSalesReport) and '/' in period:
         return period.split('/', 1)[1]
@@ -229,6 +278,9 @@ def statistics_snapshot_period(source, facts):
 
 def statistics_snapshot_current(kind, period, as_of):
     """Use stored data only while it still describes the required period."""
+    if kind == 'discovered_table':
+        return bool(isinstance(period, str) and re.fullmatch(r'20\d{2}', period)
+                    and as_of.year - 1 <= int(period) <= as_of.year)
     if kind in ('retail_index', 'retail_table', 'annual_indicator', 'contract_register'):
         if not re.fullmatch(r'20\d{2}', period):
             return False
@@ -247,6 +299,26 @@ def statistics_snapshot_current(kind, period, as_of):
         window = 10 if kind == 'trade_workbook' else 7
         return first <= last and as_of - timedelta(days=window) <= last <= as_of
     return False
+
+
+def verified_discovered_facts(facts, country, as_of):
+    """Rebuild the measurement from the stored row, never trust edited JSON values."""
+    verified = {}
+    if not isinstance(facts, dict):
+        return verified
+    for name, items in facts.items():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if (not isinstance(item, dict) or item.get('country') != country
+                    or not statistics_snapshot_current('discovered_table', item.get('period'), as_of)
+                    or not isinstance(item.get('excerpt'), str) or len(item['excerpt']) > 512
+                    or type(item.get('value')) not in (int, float) or item.get('measured') is not True):
+                continue
+            parsed = _discovered_sales_row(item['excerpt'])
+            if parsed and parsed[0] == name and all(item.get(k) == v for k, v in parsed[1].items()):
+                verified.setdefault(name, []).append(parsed[1])
+    return verified
 
 
 def _statistical_document(source, url):
@@ -459,8 +531,13 @@ _MAX_CONTRACT_ROWS = 50_000
 def _xlsx(content, unpacked_limit=16_000_000):
     with ZipFile(BytesIO(content)) as archive:
         files = archive.infolist()
-        if len(files) > 240 or sum(part.file_size for part in files) > unpacked_limit:
+        if (len(files) > 240 or sum(part.file_size for part in files) > unpacked_limit
+                or len({part.filename for part in files}) != len(files)
+                or any(part.flag_bits & 1 for part in files)):
             raise FetchError('Превышен допустимый объём статистической таблицы.')
+        # read_only streams worksheet XML but loads strings, styles and metadata eagerly.
+        if sum(part.file_size for part in files if not part.filename.startswith('xl/worksheets/')) > 16_000_000:
+            raise FetchError('Превышен допустимый объём метаданных таблицы.')
     workbook = openpyxl.load_workbook(BytesIO(content), read_only=True, data_only=True, keep_links=False)
     try:
         yield workbook
@@ -468,7 +545,8 @@ def _xlsx(content, unpacked_limit=16_000_000):
         workbook.close()
 
 
-def _cells(content):
+def _cells(content, *, checkpoint=lambda: None, unpacked_limit=16_000_000):
+    checkpoint()
     if content.startswith(_OLE_SIGNATURE):
         try:
             import xlrd
@@ -480,6 +558,7 @@ def _cells(content):
             raise FetchError('Не удалось открыть статистическую таблицу XLS.') from exc
         try:
             for index in range(min(workbook.nsheets, _MAX_SHEETS)):
+                checkpoint()
                 sheet = workbook.sheet_by_index(index)
                 yield [sheet.row_values(row, end_colx=_MAX_COLUMNS) for row in range(min(sheet.nrows, _MAX_ROWS))]
         except xlrd.XLRDError as exc:
@@ -487,11 +566,17 @@ def _cells(content):
         finally:
             workbook.release_resources()
         return
-    with _xlsx(content) as workbook:
+    with _xlsx(content, unpacked_limit=unpacked_limit) as workbook:
         for sheet in workbook.worksheets[:_MAX_SHEETS]:
-            yield list(sheet.iter_rows(max_row=min(sheet.max_row or _MAX_ROWS, _MAX_ROWS),
-                                       max_col=min(sheet.max_column or _MAX_COLUMNS, _MAX_COLUMNS),
-                                       values_only=True))
+            checkpoint()
+            rows = []
+            for n, row in enumerate(sheet.iter_rows(max_row=min(sheet.max_row or _MAX_ROWS, _MAX_ROWS),
+                                                     max_col=min(sheet.max_column or _MAX_COLUMNS, _MAX_COLUMNS),
+                                                     values_only=True)):
+                if n % 64 == 0:
+                    checkpoint()
+                rows.append(row)
+            yield rows
 
 
 def _annual_columns(row):
@@ -513,23 +598,24 @@ _UNIT_HEADING = re.compile(r'unit(?: of measure)?|единица измерен�
 _SALES_HEADING = r'(?:retail (?:sales|trade turnover)|sales(?: volume)?|объем (?:розничных )?продаж|(?:розничные )?продажи|оборот розничной торговли)'
 _PRODUCT_SALES_TITLE = re.compile(
     r'(?:[\d.]+\s+)?(?:'
-    r'(?:volume of )?retail (?:sales|trade turnover) by (?:types? of )?(?:goods?|products?|product groups?)'
-    r'|(?:объем )?(?:розничных продаж|розничные продажи|оборот розничной торговли) '
-    r'по (?:видам товаров|товарным группам|отдельным товарным группам))'
+    r'(?:(?:volume|structure) of )?retail (?:sales|trade turnover),? by (?:types? of )?(?:goods?|products?|product groups?)'
+    r'|(?:объем )?(?:розничных продаж|розничные продажи|(?:оборот )?розничной торговли) '
+    r'по (?:видам товаров|товарным группам|отдельным товарным группам)'
+    r'|pərakəndə ticarət dövriyyəsi(?:nin strukturu)?,? məhsul növləri üzrə)'
 )
 _DISCOVERED_ROW = re.compile(r'Таблица продаж · ([^·\n]+) · (20\d\d) · ([^·\n]+) · ([\d., \u00a0\u202f]+) · ([^·\n]+)')
 
 
 def _sales_unit(unit, country):
     from .market import CURRENCY_PATTERNS, LOCAL_CURRENCY_PATTERNS, _scale_multiplier
-    scaled = re.fullmatch(r'(?:(тыс\.?|млн\.?|млрд\.?|thousand|million|billion|mln\.)\s*)?(.+)',
+    scaled = re.fullmatch(r'(?:(тыс\.?|млн\.?|млрд\.?|thousand|million|billion|mln\.|min(?=\s))\s*)?(.+)',
                           clean_text(unit).strip('()[] '), re.I)
     if not scaled:
         return None
     units = {'units': r'шт\.?|штук[аи]?|units?|pieces', 'kg': r'kg|кг'}
     patterns = [*units.items(), *CURRENCY_PATTERNS.items(), *LOCAL_CURRENCY_PATTERNS.get(country, {}).items()]
     code = next((name for name, pattern in patterns if re.fullmatch(pattern, scaled[2], re.I)), '')
-    return (code, _scale_multiplier(scaled[1])) if code else None
+    return (code, 1000 if scaled[1] == 'min' else _scale_multiplier(scaled[1])) if code else None
 
 
 def _discovered_sales_row(excerpt):
@@ -539,10 +625,11 @@ def _discovered_sales_row(excerpt):
     if not fields:
         return None
     country, year, label, amount, unit = fields.groups()
-    if re.search(r'(?:[,;/&+]|\b(?:и|and|other|total|прочие|итого|всего)\b)', label, re.I):
+    if re.search(r'(?:[,;/&+]|\b(?:и|and|və|other|total|прочие|итого|всего)\b)', label, re.I):
         return None
-    product = (market_product_kind(label) or localized_product_kind(label, COUNTRY_LANGUAGES.get(country))
-               or localized_product_kind(label, 'en'))
+    name = re.sub(r'\s+pərakəndə satışı$', '', label, flags=re.I)
+    product = (market_product_kind(name) or localized_product_kind(name, COUNTRY_LANGUAGES.get(country))
+               or localized_product_kind(name, 'en'))
     measurement = _sales_unit(unit, country)
     numeric = float(amount) if re.fullmatch(r'\d+(?:\.\d+)?', amount) else parse_number(amount)
     if not product or not measurement or numeric is None or numeric <= 0:
@@ -555,13 +642,14 @@ def _discovered_sales_row(excerpt):
                          country=country, published_at='', excerpt=excerpt, measured=True)
 
 
-def _document_tables(content, media_type, url):
+def _document_tables(content, media_type, url, checkpoint):
     if content.startswith((b'PK\x03\x04', _OLE_SIGNATURE)):
-        yield from _cells(content)
+        yield from _cells(content, checkpoint=checkpoint, unpacked_limit=32_000_000)
         return
     if 'html' in media_type or content.lstrip().startswith(b'<'):
         soup = BeautifulSoup(content, 'html.parser')
         for table in soup.find_all('table', limit=_MAX_SHEETS):
+            checkpoint()
             rows = []
             if caption := table.find('caption', recursive=False):
                 rows.append([caption.get_text(' ', strip=True)])
@@ -673,16 +761,27 @@ def _official_annual_sales_rows(rows, country, as_of):
         return
     labels = [i for i, cell in enumerate(row[:first]) if re.fullmatch(
         r'наименование показателей|items?|indicators?', clean_text(cell)) or _PRODUCT_HEADING.fullmatch(clean_text(cell))]
+    # A single blank stub column is unambiguous only under an exact sales
+    # title, one unit and a strictly increasing year header.
+    if not labels and not any(clean_text(value) for value in row[:first] if value):
+        labels = [i for i in range(first) if any(len(values) > i and isinstance(values[i], str)
+                  and values[i].strip() for values in rows[index + 1:])]
+        if len(labels) != 1 or any(cell not in (None, '') for values in rows[index + 1:]
+                                   for i, cell in enumerate(values[:first]) if i != labels[0]):
+            return
     if not labels:
         return
     # Join titles split across rows in parallel language columns.
     preamble = rows[:index]
     headings = [' '.join(clean_text(row[i]) for row in preamble[:count] if len(row) > i and row[i])
                 for i in labels for count in (2, 3)]
-    title_cells = [clean_text(cell) for row in preamble[:3] for cell in row if cell]
+    title_cells = [clean_text(cell) for row in preamble for cell in row if cell]
     if not any(_PRODUCT_SALES_TITLE.fullmatch(title) for title in [*headings, *title_cells]):
         return
     context = ' '.join(clean_text(cell) for row in preamble for cell in row if cell)
+    if re.search(r'[%‰]|\b(?:forecasts?|projected|прогноз\w*|индекс\w*|indeks\w*|indices|'
+                 r'(?:volume|price|sales|turnover) index|index of)\b', context):
+        return
     if any(name != country and re.search(pattern, context, re.I) for name, pattern in COUNTRY_PATTERNS.items()):
         return
     units = {}
@@ -699,22 +798,26 @@ def _official_annual_sales_rows(rows, country, as_of):
             yield _sales_excerpt(country, latest, row[label_column], row[column], unit)
 
 
-def discovered_table_facts(content, url, country, as_of, *, media_type='', official_publisher=False):
+def discovered_table_facts(content, url, country, as_of, *, media_type='', official_publisher=False,
+                           checkpoint=lambda: None):
     """Extract dimensioned sales rows without guessing geography, units or missing values."""
     facts, conflicts = {}, set()
     try:
-        for rows in _document_tables(content, media_type, url):
+        for rows in _document_tables(content, media_type, url, checkpoint):
             excerpts = list(_sales_rows(rows, country, as_of))
             if official_publisher and not any(excerpts):
                 excerpts = _official_annual_sales_rows(rows, country, as_of)
-            for excerpt in excerpts:
+            for index, excerpt in enumerate(excerpts):
+                if index % 64 == 0:
+                    checkpoint()
                 if parsed := _discovered_sales_row(excerpt):
                     product, fact = parsed
                     key = (product, fact['period'], fact['unit'])
                     if key in facts and fact != facts[key]:
                         conflicts.add(key)
                     facts[key] = fact
-    except (csv.Error, BadZipFile, DefusedXmlException, ParseError, ValueError, KeyError, IndexError, OSError) as exc:
+    except (csv.Error, BadZipFile, DefusedXmlException, ParseError, ValueError, TypeError, KeyError,
+            IndexError, OverflowError, NotImplementedError, OSError) as exc:
         raise FetchError('Не удалось прочитать опубликованную таблицу.') from exc
     output = defaultdict(list)
     for key, fact in facts.items():

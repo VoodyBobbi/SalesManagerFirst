@@ -106,7 +106,8 @@ def test_refused_source_probe_releases_its_button(window, monkeypatch):
     monkeypatch.setattr(window, 'submit', lambda *_args, **_kwargs: None)
     window.source_checks['gdelt'].click()
     assert window.source_checks['gdelt'].isEnabled() and window.source_checks['rss'].isEnabled()
-    assert window.source_status['gdelt'].text() == 'Не работает · Источник недоступен'
+    assert window.source_status['gdelt'].text() == 'Не удалось запустить проверку.'
+    assert not window.store.get_setting('search.gdelt_status')
     assert not window._source_probes and window.tabs.isEnabled()
 
 
@@ -185,14 +186,14 @@ def test_pause_from_current_session_can_be_cancelled_on_its_tab(window, kind, ta
         VALUES(?,?,'complete_partial',?,?,?,?)""",
         (kind, pid, 'source_cooldown' if tab else 'discovery_limited',
          json.dumps(window.countries, ensure_ascii=False), now(), now()))
+    retry_at = time.time() + 3600
     window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,'waiting',?,'deferred')",
-                         (run, '{"ready_at":9999999999}'))
+                         (run, json.dumps({'ready_at': retry_at})))
     window.restore_research_notices()
     assert window.busy_overlay.isHidden()
     if tab:
         assert 'Нажмите «Найти компании»' in window.company_research_notice.text()
-        retry_at = time.time() + 10
-        monkeypatch.setattr(window.research, 'company_recovery_at', lambda _: retry_at, raising=False)
+        monkeypatch.setattr(window.research, 'company_recovery_at', lambda _, **kw: retry_at, raising=False)
         monkeypatch.setattr(window.research, 'resume_market', lambda *_: None, raising=False)
     else:
         assert window.market_research_notice.isHidden()
@@ -202,17 +203,22 @@ def test_pause_from_current_session_can_be_cancelled_on_its_tab(window, kind, ta
     monkeypatch.setattr(window.research, 'resume_companies' if tab else 'resume_market', resume, raising=False)
     window.start_research(kind, run_id=run)
     qtbot.waitUntil(lambda: not window.workers)
-    if tab:
-        assert window._recovery_run()[0]['ready_at'] == retry_at
+    assert window._recovery_run()[0]['ready_at'] == retry_at
+    assert window.recovery_timer.isActive()
+    control = window.company_cancel_followup if tab else window.market_cancel_followup
+    notice = window.company_research_notice if tab else window.market_research_notice
     window.tabs.setCurrentIndex(2)
-    assert window.busy_overlay.isHidden()
+    assert window.busy_overlay.isHidden() and not control.isVisible()
     window.tabs.setCurrentIndex(tab)
-    assert window.busy_overlay.isVisible() and 'приостановлен' in window.busy_overlay.message.text()
-    assert window.busy_overlay.cancel_button.isEnabled()
+    assert window.busy_overlay.isHidden() and window.country_button.isEnabled()
+    assert not window.busy_overlay.spinner.timer.isActive()
+    assert control.isVisible() and control.isEnabled() and 'автоматически' in notice.text()
+    assert (window.company_start if tab else window.market_start).isEnabled()
     if tab:
         assert window.company_empty.isHidden()
-    window.busy_overlay.cancel_button.click()
+    control.click()
     assert window.busy_overlay.isHidden()
+    assert control.isHidden() and not window.recovery_timer.isActive()
     assert window.store.one('SELECT reason FROM job_runs WHERE id=?', (run,))['reason'] == 'user'
     assert window._recovery_run() is None
 
@@ -227,7 +233,7 @@ def test_company_cooldown_without_executable_work_does_not_recover(window, monke
     window.store.execute("INSERT INTO job_queue(run_id,task_key,payload,status) VALUES(?,'waiting',?,'deferred')",
                          (run_id, '{"phase":"search","provider":"overpass"}'))
     window._session_research_runs[run_id] = ('companies', tuple(window.countries), product_id)
-    monkeypatch.setattr(window.research, 'company_recovery_at', lambda _: None, raising=False)
+    monkeypatch.setattr(window.research, 'company_recovery_at', lambda _, **kw: None, raising=False)
     monkeypatch.setattr(window.research, 'resume_market', lambda *_: None, raising=False)
     monkeypatch.setattr(window, 'start_research', lambda *args, **kwargs: pytest.fail('Started blocked recovery'))
     window.restore_research_notices()

@@ -35,8 +35,8 @@ def test_public_statistics_probe_requires_stored_evidence_and_checks_every_resul
     with closing(Store(tmp_path / 'sources.sqlite3')) as store:
         service = ResearchService(store, SimpleNamespace(get=lambda name, default='': default))
         def directory(url):
-            assert url == directories[0]
-            return FetchResult(url, 200, page.encode(), 'text/html')
+            assert url in directories
+            return FetchResult(url, 200, page.encode() if url == directories[0] else b'<table/>', 'text/html')
 
         def resource(url, portal):
             assert portal == headquarters
@@ -49,6 +49,21 @@ def test_public_statistics_probe_requires_stored_evidence_and_checks_every_resul
         monkeypatch.setattr(service.fetcher, 'fetch_document', directory)
         monkeypatch.setattr(service.fetcher, 'fetch_statistics_resource', resource)
         found, = probe['discovery_checks'](service, [country])
+        saved = store.one("SELECT * FROM statistics_snapshots WHERE kind='discovered_table'")
+        assert saved['document_url'] == publication and saved['period'] == str(year)
+        task = service._market_feed_task(headquarters + 'new-edition.csv', 'statistics_portal', country, [country])
+        task.update(statistics_portal=headquarters, statistics_title='Dataset of retail sales by product')
+        def offline(*_):
+            raise DnsFetchError('DNS')
+        monkeypatch.setattr(service, '_read_portal_resource', offline)
+        service._market_statistics_portal(1, task, lambda _: None)
+        assert store.one("SELECT url FROM sources WHERE text LIKE '%Проверенный снимок из хранилища%'")['url'] == publication
+        with pytest.raises(DnsFetchError):
+            service._market_statistics_portal(1, {**task, 'statistics_title': 'Other series'}, lambda _: None)
+        store.execute('UPDATE statistics_snapshots SET fetched_at=?',
+                      ((datetime.now(timezone.utc) - timedelta(days=181)).isoformat(),))
+        with pytest.raises(DnsFetchError):
+            service._market_statistics_portal(1, task, lambda _: None)
     assert found['status'] == 'pass', found
     assert found['fetched_links'] == [publication]
     evidence, = found['documents'].values()

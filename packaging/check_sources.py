@@ -10,8 +10,8 @@ from time import monotonic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sales_manager.research.registry import ADAPTERS
-from sales_manager.research.providers import ANONYMOUS_KEYED_PROVIDERS
-from sales_manager.research.service import ResearchService
+from sales_manager.research.providers import ANONYMOUS_KEYED_PROVIDERS, ProviderError
+from sales_manager.research.service import ResearchService, SOURCE_PROBE_WORKERS
 from sales_manager.storage import Store
 
 
@@ -32,11 +32,17 @@ def probe(name):
         service = ResearchService(store, EmptySecrets())
         started = monotonic()
         try:
-            result = service.test_provider(name, cancel=Event())
+            try:
+                result = service.test_provider(name, cancel=Event())
+            except ProviderError as exc:
+                return {'provider': name, 'status': 'Проверка не завершена', 'live': True, 'ok': False,
+                        'reason': exc.diagnostic_reason, 'message': str(exc),
+                        'seconds': round(monotonic() - started, 2)}
             setting = f'search.{name}_anonymous_status' if name in ANONYMOUS_KEYED_PROVIDERS else f'search.{name}_status'
             status = result['settings'].get(setting, {})
             return {'provider': name, 'status': status.get('status', 'Неактивен'), 'live': True,
-                    'ok': status.get('status') == 'Работает', 'message': result['message'],
+                    'ok': bool(status.get('operation_verified')), 'message': result['message'],
+                    'reason': status.get('reason'), 'http_status': status.get('http_status'),
                     'seconds': round(monotonic() - started, 2)}
         finally:
             store.close()
@@ -47,7 +53,7 @@ if __name__ == '__main__':
     parser.add_argument('output', nargs='?', type=Path)
     parser.add_argument('--sources', nargs='+', choices=tuple(ADAPTERS), default=tuple(ADAPTERS))
     args = parser.parse_args()
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=SOURCE_PROBE_WORKERS) as pool:
         rows = list(pool.map(probe, args.sources))
     report = json.dumps(rows, ensure_ascii=False, indent=2)
     if args.output:

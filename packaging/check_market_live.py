@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sales_manager.research import ResearchService
 from sales_manager.research.market import market_evidence
 from sales_manager.research.providers import ANONYMOUS_KEYED_PROVIDERS, KEYED_PROVIDERS, KEYLESS_PROVIDERS, ProviderError, RSSProvider
-from sales_manager.research.safe_http import FetchError, FetchResult, TransientFetchError, validate_url
+from sales_manager.research.safe_http import (FetchError, FetchResult, TransientFetchError,
+                                               statistics_body_limit, validate_url)
 from sales_manager.storage import Store
 
 
@@ -85,7 +86,7 @@ class DocumentArchive:
                 if self.replay_root:
                     if not entry or entry.get('missing'):
                         raise SnapshotError('Нет сохранённого ответа: ' + url)
-                    result = self._replay(entry, url, limit, **kwargs)
+                    result = self._replay(entry, url, limit, binary_limit=service.fetcher._binary_limit, **kwargs)
                     request['replayed'] = True
                 else:
                     result = original_raw(url, limit, respect_robots, truncate, **kwargs)
@@ -106,7 +107,7 @@ class DocumentArchive:
 
         service.fetcher._raw = read_document
 
-    def _replay(self, entry, url, limit, *, statistical_document=False, redirect_allowed=None):
+    def _replay(self, entry, url, limit, *, statistical_document=False, redirect_allowed=None, binary_limit=None):
         if 'error' in entry:
             name, _, message = entry['error'].partition(': ')
             if name in ('TransientFetchError', 'DnsFetchError'):
@@ -115,9 +116,15 @@ class DocumentArchive:
         base = (self.replay_root / 'responses').resolve()
         try:
             path = (base / entry['snapshot']).resolve()
-            if path.parent != base or path.stat().st_size > limit:
+            ceiling = binary_limit if redirect_allowed and binary_limit and entry.get('status') == 200 else limit
+            if path.parent != base or path.stat().st_size > ceiling:
                 raise SnapshotError('Некорректный путь или размер сохранённого ответа.')
-            body = path.read_bytes()
+            with path.open('rb') as stream:
+                prefix = stream.read(8)
+                allowed = statistics_body_limit(prefix, entry.get('content_type', ''), limit, ceiling)
+                body = prefix + stream.read(max(0, allowed + 1 - len(prefix)))
+            if len(body) > allowed:
+                raise SnapshotError('Сохранённый ответ превышает лимит своего формата.')
         except (KeyError, OSError, TypeError, ValueError) as exc:
             raise SnapshotError('Не удалось прочитать сохранённый ответ: ' + url) from exc
         if (len(body) != entry.get('bytes', len(body)) or

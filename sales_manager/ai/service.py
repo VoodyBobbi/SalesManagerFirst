@@ -558,9 +558,9 @@ class AIService:
         try:
             response = self._send_with_tls_retry(method, url, **kwargs)
         except (RuntimeError, httpx.RequestError) as exc:
-            log_transport('gigachat', operation, started, error=exc)
+            log_transport('gigachat', operation, started, error=exc, host=urlsplit(url).hostname)
             raise
-        log_transport('gigachat', operation, started, status=response.status_code)
+        log_transport('gigachat', operation, started, status=response.status_code, host=urlsplit(url).hostname)
         return response
 
     def _send_with_tls_retry(self, method, url, **kwargs):
@@ -663,15 +663,20 @@ class AIService:
             raise RuntimeError('GigaChat: некорректный ответ авторизации. Повторите позже.') from exc
 
     def test(self, expected_generation=None, *, cancel=None, persist=True):
+        deadline = getattr(cancel, 'deadline', time.monotonic() + 20)
         def checkpoint():
             if cancel and cancel.is_set():
                 raise RuntimeError('Проверка GigaChat отменена.')
-        with self._lock:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Истекло время проверки GigaChat.')
+        while not self._lock.acquire(timeout=.1):
+            checkpoint()
+        try:
             checkpoint()
             generation = self.store.get_setting('ai.connection_generation', '')
             if expected_generation is not None and generation != expected_generation:
                 return 'Результат прежнего подключения пропущен.'
-            with self.market_transport(checkpoint, time.monotonic() + 20):
+            with self.market_transport(checkpoint, deadline):
                 data = self._request('GET', '/models')
                 checkpoint()
                 balance = self._request('GET', '/balance')
@@ -702,6 +707,8 @@ class AIService:
                     db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                                (key, json.dumps(value, ensure_ascii=False)))
             return message
+        finally:
+            self._lock.release()
 
     def _card(self, product_id, company_id, require_fit=True):
         product = self.store.one('SELECT * FROM products WHERE id=?', (product_id,))

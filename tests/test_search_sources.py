@@ -497,9 +497,9 @@ def test_mediawiki_references_not_claimed_official():
     ('https://api.gdeltproject.org/api/v2/doc/doc', 200, 'Please limit requests to one every 5 seconds',
      'gdelt_rate_limit', 180),
     ('https://overpass.private.coffee/api/interpreter', 200, '<p>runtime error: Unix_Socket::7</p>',
-     'overpass_backend_unavailable', 120),
+     'overpass_backend_unavailable', 180),
     ('https://ru.wikipedia.org/w/api.php', 403, 'Scripts should use an informative User-Agent',
-     'user_agent_rejected', 120),
+     'user_agent_rejected', 180),
 ])
 def test_provider_diagnostics_keep_wire_status_and_safe_reason(monkeypatch, url, status, body, reason, retry_after):
     from sales_manager.core import diagnostics
@@ -516,6 +516,8 @@ def test_provider_diagnostics_keep_wire_status_and_safe_reason(monkeypatch, url,
         with pytest.raises(ProviderError) as error:
             json_http('GET', url)
     assert error.value.http_status == status
+    # Even on an application-level refusal the server's explicit delay
+    # takes precedence over our shorter transient-error backoff.
     assert error.value.retry_after == retry_after
     with patch.object(diagnostics.logger, 'info') as write:
         diagnostics.log_transport(httpx.URL(url).host, 'GET', time.monotonic(), error=error.value)

@@ -3,6 +3,7 @@ import atexit
 import json
 import math
 import re
+import socket
 import ssl
 import threading
 import time
@@ -22,7 +23,7 @@ from .geography import (COUNTRY_ENGLISH, COUNTRY_LANGUAGES, COUNTRY_NAMES, COUNT
                         REGIONS, canonical_countries, recognized_countries)
 from .safe_http import USER_AGENT, FetchError, validate_url
 from .statistics import STATISTICS_SOURCES
-from .public_sources import research_page_address, source_urls
+from .public_sources import research_page_address, source_urls, statistics_portal_identity
 from .trade_reference import reporter_codes, commodity_code
 from .localized_market import local_product_name
 
@@ -50,6 +51,7 @@ WIKIMEDIA_USER_AGENT = (
 class ProviderError(RuntimeError):
     status = 'Недоступен'
     http_status = None
+    server_retry_after = 0
     def __init__(self, message, status=None, retry_after=120, *, reason=None, cooldown_active=False):
         super().__init__(message)
         self.status = status or type(self).status
@@ -77,6 +79,9 @@ class QuotaError(ProviderError):
 
 class TransientProviderError(ProviderError):
     """A request can be repeated after the provider cooldown."""
+
+class LocalCapacityError(TransientProviderError):
+    """The application could not complete a check within its local resource budget."""
 
 class RateLimitError(TransientProviderError):
     status = 'Временное ограничение'
@@ -154,7 +159,7 @@ def retry_seconds(value, default=60):
     except (TypeError, ValueError):
         try:
             delay = parsedate_to_datetime(value).timestamp() - time.time()
-        except (TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError, OSError):
             return default
     return max(1, delay) if math.isfinite(delay) else default
 
@@ -334,7 +339,7 @@ def json_http(method, url, **kwargs):
                 raise MissingKeyError('Firecrawl не разрешает поиск без ключа с этого IP.',
                                       reason='anonymous_access_rejected')
             data = bytearray()
-            for chunk in response.iter_bytes():
+            for chunk in response.iter_bytes(chunk_size=65536):
                 data.extend(chunk)
                 if len(data) > 6_000_000:
                     raise ProviderError('Ответ источника превышает допустимый размер.', reason='body_too_large')
@@ -343,7 +348,7 @@ def json_http(method, url, **kwargs):
                     value = _event_stream_response(data, kwargs.get('json', {}).get('id'))
                 else:
                     value = json.loads(data)
-            except (ValueError, UnicodeError):
+            except (ValueError, UnicodeError, RecursionError):
                 _check_non_json(status, data, response.headers, gdelt=gdelt, overpass=overpass)
             check_response(status, {} if public_search else value, response.headers)
             if not isinstance(value, dict):
@@ -366,13 +371,19 @@ def json_http(method, url, **kwargs):
             return _ResponseData(value, status)
     except ProviderError as exc:
         exc.http_status = status
-        if gdelt and isinstance(exc, TransientProviderError) and not isinstance(exc, RateLimitError):
-            exc.retry_after = max(120, exc.retry_after)
+        if status is not None and (header := response.headers.get('retry-after')):
+            exc.server_retry_after = retry_seconds(header, default=0)
+            exc.retry_after = max(exc.retry_after, exc.server_retry_after)
         raise
     except httpx.HTTPError as exc:
         cause = exc
         seen = set()
+        reason = 'transport_timeout' if isinstance(exc, httpx.TimeoutException) else 'network_error'
         while cause is not None and id(cause) not in seen:
+            if isinstance(cause, socket.gaierror):
+                reason = 'dns_error'
+            elif isinstance(cause, ConnectionRefusedError):
+                reason = 'connection_refused'
             if isinstance(cause, ssl.SSLCertVerificationError):
                 failure = CertificateProviderError('Источник не прошёл проверку сертификата TLS.',
                                                    reason='tls_certificate_verification')
@@ -383,9 +394,10 @@ def json_http(method, url, **kwargs):
             cause = cause.__cause__ or cause.__context__
         message = ('Превышено время ответа источника.' if isinstance(exc, httpx.TimeoutException)
                    else 'Сетевое соединение с источником не установлено.')
-        failure = TransientProviderError(message, retry_after=120 if gdelt else 2,
-                                         reason='transport_timeout' if isinstance(exc, httpx.TimeoutException)
-                                         else 'network_error')
+        if isinstance(exc, httpx.PoolTimeout):
+            failure = LocalCapacityError('Пул соединений занят.', retry_after=2, reason='transport_pool_busy')
+        else:
+            failure = TransientProviderError(message, retry_after=2, reason=reason)
         failure.http_status = status
         failure.request_not_sent = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
         raise failure from exc
@@ -742,7 +754,7 @@ class OverpassProvider:
 
     def probe(self):
         return self._run_statement('[out:json][timeout:6][maxsize:33554432];'
-                                   'node(55.750,37.610,55.752,37.612)[shop];out tags 3;',
+                                   'nwr["shop"]["name"](55.749,37.607,55.756,37.617);out tags 3;',
                                    'Россия', mirrors=2)
 
     def retry_delay(self):
@@ -760,11 +772,19 @@ class OverpassProvider:
                 else:
                     data = self.request('POST', endpoint, data={'data': statement})
                 return overpass_elements(data)
+            except LocalCapacityError as exc:
+                # An endpoint deadline still leaves time to try the other server.
+                if exc.diagnostic_reason != 'application_endpoint_deadline':
+                    raise
+                error = exc
             except ProviderError as exc:
                 error = exc
-                self._retry_at[endpoint] = time.monotonic() + max(60, exc.retry_after)
+                delay = exc.retry_after if exc.cooldown_active else max(60, exc.retry_after)
+                self._retry_at[endpoint] = time.monotonic() + delay
         else:
             if error is not None:
+                if self.retry_delay():
+                    error.retry_after = self.retry_delay()
                 raise error
             raise RateLimitError('Зеркала Overpass временно недоступны.',
                                  retry_after=max(.01, self.retry_delay()), reason='overpass_mirror_cooldown',
@@ -1042,8 +1062,46 @@ class RSSProvider:
                 if shown.removeprefix('www.') == actual.removeprefix('www.'):
                     yield names[0], link['href']
 
+    @staticmethod
+    def office_addresses(country, addresses):
+        language = COUNTRY_LANGUAGES.get(country)
+        origins = {}
+        for href in addresses:
+            if not isinstance(href, str):
+                continue
+            try:
+                address = urlsplit(validate_url(href.strip()))
+            except FetchError:
+                continue
+            host = address.hostname
+            if (address.port not in (None, 443 if address.scheme == 'https' else 80)
+                    or not re.search(r'\.[a-z][a-z0-9-]+$', host)):
+                continue
+            # Compare www aliases, but send requests to a hostname the directory actually names.
+            url = address._replace(scheme='https', netloc=host).geturl()
+            if not research_page_address(url):
+                continue
+            identity = statistics_portal_identity(url)
+            origin = identity[0]
+            path = address.path.strip('/').casefold()
+            local = path.split('/')[0].split('-')[0] == language or bool(
+                re.search(rf'(?:^|&)(?:lang|language|locale)={language}(?:&|$)', address.query, re.I))
+            priority = 0 if local else 1 if not path else 2
+            rank = (priority, origin, len(path), path, bool(address.query), host != origin, url)
+            if identity not in origins or rank < origins[identity]:
+                origins[identity] = rank
+        # Preserve every confirmed office in the cache. Put one entry per host
+        # first so an agency with many sections cannot crowd out its peers.
+        first, sections = {}, []
+        for rank in sorted(origins.values()):
+            if rank[1] in first:
+                sections.append(rank[-1])
+            else:
+                first[rank[1]] = rank[-1]
+        return (*first.values(), *sections)
+
     @classmethod
-    def statistical_offices(cls, directory, html):
+    def statistical_offices(cls, directory, html) -> dict[str, tuple[str, ...]]:
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, 'html.parser')
         if directory == cls.STATISTICS_DIRECTORIES[0]:
@@ -1054,16 +1112,9 @@ class RSSProvider:
             return {}
         offices = {}
         for country, href in entries:
-            try:
-                address = urlsplit(validate_url(href.strip()))
-            except FetchError:
-                continue
-            if address.port or not re.search(r'\.[a-z][a-z0-9-]+$', address.hostname):
-                continue
-            url = address._replace(scheme='https').geturl()
-            if research_page_address(url):
-                offices.setdefault(country, set()).add(url)
-        return {country: next(iter(urls)) for country, urls in offices.items() if len(urls) == 1}
+            offices.setdefault(country, []).append(href)
+        return {country: urls for country, entries in sorted(offices.items())
+                if (urls := cls.office_addresses(country, entries))}
 
     name = 'rss'
     # Feeds explicitly published for aggregation on /rss/ or /info/rss.
